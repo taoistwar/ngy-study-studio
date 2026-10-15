@@ -1,0 +1,1098 @@
+import type { ApiResponse, ASRHistory, FileRecord, LongAudioASRResult, PaginatedResponse, Record } from "@/types";
+import axios, { AxiosError } from "axios";
+
+// API基础URL - Electron中指向本地后端
+const API_BASE_URL = "http://localhost:7860/api";
+
+const api = axios.create({
+  baseURL: API_BASE_URL,
+  timeout: 600000, // 10 minutes for long audio ASR processing
+});
+
+// Error handling helper
+const handleApiError = (error: unknown): never => {
+  if (axios.isAxiosError(error)) {
+    const axiosError = error as AxiosError<{ detail?: string }>;
+    const detail = axiosError.response?.data?.detail;
+    if (detail) {
+      throw new Error(detail);
+    }
+    if (axiosError.message) {
+      throw new Error(axiosError.message);
+    }
+  }
+  if (error instanceof Error) {
+    throw error;
+  }
+  throw new Error("Unknown error");
+};
+
+// ==================== 文件管理 API ====================
+
+export interface Folder {
+  id: string;
+  name: string;
+  parent_id: string | null;
+  created_at: string;
+  children?: Folder[];
+}
+
+export interface FolderTreeResponse {
+  folders: Folder[];
+  all_folders: Folder[];
+}
+
+export const fileApi = {
+  // 获取文件列表
+  getList: async (
+    page: number = 1,
+    pageSize: number = 20,
+    folderId?: string | null,
+    options?: {
+      search?: string;
+      searchId?: string;
+      fileType?: string;
+      fileCategory?: string;
+      media_type?: 'audio' | 'video';
+      sortBy?: string;
+      sortOrder?: 'asc' | 'desc';
+    }
+  ): Promise<PaginatedResponse<FileRecord>> => {
+    const params: Record<string, string | number> = { page, page_size: pageSize };
+    if (folderId !== undefined) {
+      params.folder_id = folderId || "null";
+    }
+    if (options?.search !== undefined && options.search !== '') {
+      params.search = options.search;
+    }
+    if (options?.searchId !== undefined && options.searchId !== '') {
+      params.search_id = options.searchId;
+    }
+    if (options?.fileType) {
+      params.file_type = options.fileType;
+    }
+    if (options?.fileCategory) {
+      params.file_category = options.fileCategory;
+    }
+    if (options?.media_type) {
+      params.media_type = options.media_type;
+    }
+    if (options?.sortBy) {
+      params.sort_by = options.sortBy;
+    }
+    if (options?.sortOrder) {
+      params.sort_order = options.sortOrder;
+    }
+    const response = await api.get(`/files`, { params });
+    return response.data;
+  },
+
+  // 获取所有目录的原始文件列表（用于媒体合并）
+  getAllParents: async (
+    page: number = 1,
+    pageSize: number = 20,
+    options?: { search?: string; media_type?: 'audio' | 'video' }
+  ): Promise<PaginatedResponse<FileRecord>> => {
+    const params: Record<string, string | number> = { page, page_size: pageSize };
+    if (options?.search !== undefined && options.search !== '') {
+      params.search = options.search;
+    }
+    if (options?.media_type) {
+      params.media_type = options.media_type;
+    }
+    const response = await api.get(`/files/all-parents`, { params });
+    return response.data;
+  },
+
+  // 获取文件详情
+  get: async (fileId: string): Promise<FileRecord> => {
+    const response = await api.get(`/files/${fileId}`);
+    return response.data;
+  },
+
+  // 更新文件元数据（如描述）
+  update: async (fileId: string, body: { description?: string | null }): Promise<FileRecord> => {
+    const response = await api.patch(`/files/${fileId}`, body);
+    return response.data;
+  },
+
+  // 上传文件，folderId 为左侧目录树当前选中的目录（null/未传为根目录）
+  upload: async (file: File, folderId?: string | null, description?: string | null): Promise<FileRecord> => {
+    const formData = new FormData();
+    formData.append("file", file);
+    if (description != null && String(description).trim() !== "") {
+      formData.append("description", String(description).trim());
+    }
+    const params = new URLSearchParams();
+    if (folderId !== undefined && folderId !== null && folderId !== "") {
+      params.set("folder_id", folderId);
+    }
+    const query = params.toString();
+    const url = query ? `/files/upload?${query}` : "/files/upload";
+    const response = await api.post(url, formData, {
+      headers: { "Content-Type": "multipart/form-data" },
+    });
+    return response.data;
+  },
+
+  // 批量上传文件，每个文件可有独立描述（descriptions 与 files 顺序一致）
+  uploadBatch: async (
+    files: File[],
+    folderId?: string | null,
+    descriptions?: (string | null)[],
+  ): Promise<{
+    results: Array<{
+      id?: string;
+      original_filename: string;
+      file_size?: number;
+      duration?: number;
+      description?: string | null;
+      already_exists?: boolean;
+      message?: string;
+      error?: string;
+    }>;
+  }> => {
+    const formData = new FormData();
+    files.forEach((file) => formData.append("files", file));
+    const descList = descriptions ?? files.map(() => null);
+    formData.append("descriptions", JSON.stringify(descList.map((d) => d ?? "")));
+    const params = new URLSearchParams();
+    if (folderId !== undefined && folderId !== null && folderId !== "") {
+      params.set("folder_id", folderId);
+    }
+    const query = params.toString();
+    const url = query ? `/files/upload-batch?${query}` : "/files/upload-batch";
+    const response = await api.post(url, formData, {
+      headers: { "Content-Type": "multipart/form-data" },
+    });
+    return response.data;
+  },
+
+  // 删除文件
+  delete: async (fileId: string): Promise<ApiResponse> => {
+    const response = await api.delete(`/files/${fileId}`);
+    return response.data;
+  },
+
+  // 批量删除文件
+  batchDelete: async (fileIds: string[]): Promise<ApiResponse<{ deleted_count: number }>> => {
+    const response = await api.post(`/files/batch-delete`, { file_ids: fileIds });
+    return response.data;
+  },
+
+  // 批量移动文件
+  batchMove: async (fileIds: string[], folderId?: string | null): Promise<ApiResponse<{ moved_count: number }>> => {
+    const response = await api.post(`/files/batch-move`, { file_ids: fileIds, folder_id: folderId });
+    return response.data;
+  },
+
+  // 获取子文件
+  getChildren: async (fileId: string, fileCategory?: "child" | "related"): Promise<FileRecord[]> => {
+    const params = fileCategory ? { file_category: fileCategory } : {};
+    const response = await api.get(`/files/${fileId}/children`, { params });
+    return response.data;
+  },
+
+  // 删除所有子文件
+  deleteChildren: async (fileId: string): Promise<ApiResponse<{ deleted_files: number; deleted_history: number }>> => {
+    const response = await api.delete(`/files/${fileId}/children`);
+    return response.data;
+  },
+
+  // 拆分音频（snapSearchSec：达到上限时向前回搜秒数，对齐停顿，0 为硬切）
+  split: async (
+    fileId: string,
+    maxDuration: number = 300,
+    snapSearchSec: number = 2.5
+  ): Promise<ApiResponse> => {
+    const response = await api.post(`/files/${fileId}/split`, {
+      max_duration: maxDuration,
+      snap_search_sec: snapSearchSec,
+    });
+    return response.data;
+  },
+
+  // 剪切音频
+  trim: async (fileId: string, startTime: number, endTime: number): Promise<ApiResponse<{ new_file_id: string; duration: number }>> => {
+    const response = await api.post(`/files/${fileId}/trim`, { start_time: startTime, end_time: endTime });
+    return response.data;
+  },
+
+  // 格式转换
+  convert: async (fileId: string, targetFormat: string, bitrate: string = "192k"): Promise<ApiResponse> => {
+    const response = await api.post(`/files/${fileId}/convert`, { target_format: targetFormat, bitrate });
+    return response.data;
+  },
+
+  // 获取音频流URL
+  getStreamUrl: (fileId: string): string => {
+    return `${API_BASE_URL.replace("/api", "")}/media/${fileId}`;
+  },
+
+  // 获取歌词/字幕文件解析内容（仅 lyrics / subtitles 类型）
+  getContent: async (
+    fileId: string
+  ): Promise<{ content: string; lines: { time: number; text: string }[]; format: "lrc" | "srt" }> => {
+    const response = await api.get(`/files/${fileId}/content`);
+    return response.data;
+  },
+
+  // 翻译歌词/字幕为多种目标语言，返回新生成的文件列表
+  translate: async (
+    fileId: string,
+    body: {
+      provider_id: string;
+      model_id: string;
+      source_language: string;
+      target_languages: string[];
+      bilingual?: boolean;
+    }
+  ): Promise<{ files: { id: string; original_filename: string }[] }> => {
+    const response = await api.post(`/files/${fileId}/translate`, body);
+    return response.data;
+  },
+
+  // ==================== 文件夹 API ====================
+
+  // 获取文件夹树
+  getFolderTree: async (): Promise<FolderTreeResponse> => {
+    const response = await api.get(`/files/folders/tree`);
+    return response.data;
+  },
+
+  // 获取文件夹列表
+  getFolders: async (parentId?: string | null): Promise<Folder[]> => {
+    const params: Record<string, string> = {};
+    if (parentId !== undefined) {
+      params.parent_id = parentId || "null";
+    }
+    const response = await api.get(`/files/folders/list`, { params });
+    return response.data;
+  },
+
+  // 创建文件夹
+  createFolder: async (name: string, parentId?: string | null): Promise<Folder> => {
+    const response = await api.post(`/files/folders`, { name, parent_id: parentId });
+    return response.data;
+  },
+
+  // 获取文件夹详情
+  getFolder: async (folderId: string): Promise<Folder> => {
+    const response = await api.get(`/files/folders/${folderId}`);
+    return response.data;
+  },
+
+  // 更新文件夹
+  updateFolder: async (folderId: string, name: string): Promise<ApiResponse> => {
+    const response = await api.put(`/files/folders/${folderId}`, { name });
+    return response.data;
+  },
+
+  // 删除文件夹（递归删除子文件夹和文件）
+  deleteFolder: async (folderId: string): Promise<ApiResponse<{ deleted_folders: number; deleted_files: number; deleted_children: number; deleted_history: number }>> => {
+    const response = await api.delete(`/files/folders/${folderId}`);
+    return response.data;
+  },
+
+  // 移动文件夹到新父级（parentId 为 null 表示根目录）
+  moveFolder: async (folderId: string, parentId?: string | null): Promise<ApiResponse> => {
+    const response = await api.put(`/files/folders/${folderId}/move`, { parent_id: parentId });
+    return response.data;
+  },
+
+  // 移动文件到文件夹
+  moveFile: async (fileId: string, folderId?: string | null): Promise<ApiResponse> => {
+    const response = await api.post(`/files/${fileId}/move`, { folder_id: folderId });
+    return response.data;
+  },
+};
+
+// ==================== ASR 识别 API ====================
+
+export const asrApi = {
+  // 离线识别 - 已有文件（支持长音频自动拆分）
+  recognizeFile: async (
+    fileId: string,
+    modelName: string = "Qwen3-ASR-1.7B",
+    maxSplitDuration?: number,
+    options?: { generateLyrics?: boolean; generateSubtitle?: boolean },
+    fileType?: "audio" | "video"
+  ): Promise<LongAudioASRResult> => {
+    try {
+      const payload: {
+        model_name: string;
+        max_split_duration?: number;
+        generate_lyrics?: boolean;
+        generate_subtitle?: boolean;
+      } = { model_name: modelName };
+      if (maxSplitDuration) {
+        payload.max_split_duration = maxSplitDuration;
+      }
+      if (options?.generateLyrics) {
+        payload.generate_lyrics = true;
+      }
+      if (options?.generateSubtitle) {
+        payload.generate_subtitle = true;
+      }
+
+      let url = `/asr/offline/${fileId}`;
+      if (fileType === "audio") {
+        url = `/asr/offline/audio/${fileId}`;
+      } else if (fileType === "video") {
+        url = `/asr/offline/video/${fileId}`;
+      }
+
+      const response = await api.post(url, payload);
+      return response.data;
+    } catch (error) {
+      handleApiError(error);
+    }
+  },
+
+  // 获取长音频合并识别结果
+  getMergedResult: async (fileId: string): Promise<LongAudioASRResult> => {
+    try {
+      const response = await api.get(`/asr/offline/${fileId}/merged`);
+      return response.data;
+    } catch (error) {
+      handleApiError(error);
+    }
+  },
+
+  // 实时识别 - HTTP上传
+  recognizeRealtime: async (file: File, modelName: string = "Qwen3-ASR-1.7B"): Promise<ASRHistory> => {
+    try {
+      const formData = new FormData();
+      formData.append("file", file);
+      formData.append("model_name", modelName);
+      const response = await api.post(`/asr/realtime/upload`, formData, {
+        headers: { "Content-Type": "multipart/form-data" },
+      });
+      return response.data;
+    } catch (error) {
+      handleApiError(error);
+    }
+  },
+
+  // 实时识别 WebSocket
+  createRealtimeConnection: (onMessage: (data: { text: string; is_final: boolean }) => void): WebSocket => {
+    const ws = new WebSocket(`${API_BASE_URL.replace("http", "ws")}/asr/realtime`);
+    ws.onmessage = (event) => {
+      const data = JSON.parse(event.data);
+      onMessage(data);
+    };
+    return ws;
+  },
+};
+
+// ==================== TTS API ====================
+
+export interface TTSSpeaker {
+  id: string;
+  name: string;
+}
+
+export interface TTSVoice {
+  id: string;
+  name: string;
+  type: "builtin" | "cloned" | "designed";
+  ref_audio_file_id?: string | null;
+  ref_text?: string | null;
+  instruct?: string | null;
+  created_at?: string;
+}
+
+export interface TTSPreviewText {
+  id: string;
+  text: string;
+  sort_order: number;
+  created_at: string;
+}
+
+export interface TTSPreviewStatusItem {
+  voice_id: string;
+  preview_text_id: string;
+  file_id: string;
+}
+
+export const ttsApi = {
+  getSpeakers: async (): Promise<{ speakers: TTSSpeaker[] }> => {
+    const response = await api.get("/tts/speakers");
+    return response.data;
+  },
+
+  getVoices: async (): Promise<{ voices: TTSVoice[] }> => {
+    const response = await api.get("/tts/voices");
+    return response.data;
+  },
+
+  cloneVoice: async (params: {
+    name: string;
+    ref_audio_file_id: string;
+    ref_text?: string;
+  }): Promise<TTSVoice> => {
+    const response = await api.post("/tts/voices/clone", {
+      name: params.name,
+      ref_audio_file_id: params.ref_audio_file_id,
+      ref_text: params.ref_text ?? "",
+    });
+    return response.data;
+  },
+
+  designVoice: async (params: { name: string; instruct: string }): Promise<TTSVoice> => {
+    const response = await api.post("/tts/voices/design", {
+      name: params.name,
+      instruct: params.instruct,
+    });
+    return response.data;
+  },
+
+  deleteVoice: async (voiceId: string): Promise<void> => {
+    await api.delete(`/tts/voices/${voiceId}`);
+  },
+
+  generate: async (params: {
+    text: string;
+    voice_id: string;
+    language?: string;
+    folder_id?: string | null;
+    parent_id?: string | null;
+  }): Promise<FileRecord> => {
+    const response = await api.post("/tts/generate", {
+      text: params.text,
+      voice_id: params.voice_id,
+      language: params.language ?? "Chinese",
+      folder_id: params.folder_id ?? undefined,
+      parent_id: params.parent_id ?? undefined,
+    });
+    return response.data;
+  },
+
+  /** Dubbing: generate audio from subtitle (.srt) or lyrics (.lrc) with voice, aligned by start time. */
+  dub: async (params: {
+    subtitle_file_id?: string | null;
+    lyrics_file_id?: string | null;
+    voice_id: string;
+    language?: string;
+    folder_id?: string | null;
+  }): Promise<FileRecord> => {
+    const response = await api.post("/tts/dub", {
+      subtitle_file_id: params.subtitle_file_id ?? undefined,
+      lyrics_file_id: params.lyrics_file_id ?? undefined,
+      voice_id: params.voice_id,
+      language: params.language ?? "Chinese",
+      folder_id: params.folder_id ?? undefined,
+    });
+    return response.data;
+  },
+
+  // ---------- TTS voice preview ----------
+  previewTexts: {
+    list: async (): Promise<{ items: TTSPreviewText[] }> => {
+      const response = await api.get("/tts/preview-texts");
+      return response.data;
+    },
+    create: async (params: { text: string; sort_order?: number }): Promise<TTSPreviewText> => {
+      const response = await api.post("/tts/preview-texts", {
+        text: params.text,
+        sort_order: params.sort_order ?? 0,
+      });
+      return response.data;
+    },
+    update: async (
+      id: string,
+      params: { text?: string; sort_order?: number }
+    ): Promise<TTSPreviewText> => {
+      const response = await api.put(`/tts/preview-texts/${id}`, params);
+      return response.data;
+    },
+    delete: async (id: string): Promise<void> => {
+      await api.delete(`/tts/preview-texts/${id}`);
+    },
+  },
+  getPreviewStatus: async (): Promise<{ items: TTSPreviewStatusItem[] }> => {
+    const response = await api.get("/tts/preview/status");
+    return response.data;
+  },
+  generatePreviewAudios: async (params: {
+    mode: "all" | "voice" | "one";
+    voice_id?: string;
+    preview_text_id?: string;
+  }): Promise<{ generated: number; skipped: number; errors?: Array<{ voice_id: string; preview_text_id: string; error: string }> }> => {
+    const response = await api.post("/tts/preview/generate", params);
+    return response.data;
+  },
+};
+
+// ==================== 大模型管理 API ====================
+
+export interface LlmModelItem {
+  id: string;
+  name: string;
+  reasoning?: boolean;
+  input?: string[];
+  cost?: Record<string, number>;
+  contextWindow?: number;
+  maxTokens?: number;
+}
+
+export interface LlmProvider {
+  id: string;
+  name: string;
+  base_url: string;
+  api_key: string;
+  api_type: string;
+  models: LlmModelItem[];
+  created_at: string;
+}
+
+export const llmApi = {
+  listProviders: async (): Promise<{ providers: LlmProvider[] }> => {
+    const response = await api.get("/llm/providers");
+    return response.data;
+  },
+
+  getProvider: async (providerId: string): Promise<LlmProvider> => {
+    const response = await api.get(`/llm/providers/${providerId}`);
+    return response.data;
+  },
+
+  createProvider: async (params: {
+    name: string;
+    base_url: string;
+    api_key: string;
+    api_type?: string;
+    models: LlmModelItem[] | Record<string, unknown>[];
+  }): Promise<LlmProvider> => {
+    const response = await api.post("/llm/providers", {
+      name: params.name,
+      base_url: params.base_url,
+      api_key: params.api_key,
+      api_type: params.api_type ?? "openai-completions",
+      models: params.models ?? [],
+    });
+    return response.data;
+  },
+
+  updateProvider: async (
+    providerId: string,
+    params: Partial<{
+      name: string;
+      base_url: string;
+      api_key: string;
+      api_type: string;
+      models: LlmModelItem[] | Record<string, unknown>[];
+    }>
+  ): Promise<LlmProvider> => {
+    const response = await api.put(`/llm/providers/${providerId}`, params);
+    return response.data;
+  },
+
+  deleteProvider: async (providerId: string): Promise<{ success: boolean }> => {
+    const response = await api.delete(`/llm/providers/${providerId}`);
+    return response.data;
+  },
+
+  /** 校验 Base URL 和 API Key 是否可用 */
+  validateProvider: async (params: { base_url: string; api_key: string }): Promise<{ success: boolean; message?: string }> => {
+    const response = await api.post("/llm/providers/validate", params);
+    return response.data;
+  },
+
+  /** 从提供方拉取可用模型列表 */
+  listModels: async (params: { base_url: string; api_key: string }): Promise<{ models: { id: string; name: string }[] }> => {
+    const response = await api.post("/llm/providers/list-models", params);
+    return response.data;
+  },
+};
+
+// ==================== 关于 / 数字分身 API ====================
+
+export const aboutApi = {
+  chat: async (params: {
+    provider_id?: string;
+    model_id?: string;
+    messages: { role: string; content: string }[];
+  }): Promise<{ reply: string }> => {
+    const response = await api.post("/about/chat", params);
+    return response.data;
+  },
+};
+
+// ==================== 课程 API ====================
+
+export interface CourseSet {
+  id: string;
+  name: string;
+  introduction: string;
+  created_at: string;
+}
+
+export interface CourseDirectory {
+  id: string;
+  course_set_id: string;
+  parent_id: string | null;
+  name: string;
+  created_at: string;
+  children?: CourseDirectoryTreeItem[];
+}
+
+export interface CourseDirectoryTreeItem {
+  id: string;
+  name: string;
+  created_at: string;
+  children: CourseDirectoryTreeItem[];
+}
+
+export interface Course {
+  id: string;
+  course_set_id: string;
+  directory_id: string;
+  name: string;
+  introduction: string;
+  /** @deprecated 使用 media_file_ids[0] */
+  media_file_id: string;
+  /** @deprecated 使用 subtitle_file_ids[0] */
+  subtitle_file_id: string | null;
+  /** @deprecated 使用 lyrics_file_ids[0] */
+  lyrics_file_id: string | null;
+  media_file_ids: string[];
+  subtitle_file_ids: string[];
+  lyrics_file_ids: string[];
+  created_at: string;
+  directory_path?: { id: string; name: string }[];
+}
+
+export const courseSetApi = {
+  list: async (): Promise<{ items: CourseSet[] }> => {
+    const response = await api.get("/courses/sets");
+    return response.data;
+  },
+  create: async (params: { name: string; introduction?: string }): Promise<CourseSet> => {
+    const response = await api.post("/courses/sets", params);
+    return response.data;
+  },
+  get: async (courseSetId: string): Promise<CourseSet> => {
+    const response = await api.get(`/courses/sets/${courseSetId}`);
+    return response.data;
+  },
+  update: async (courseSetId: string, params: { name?: string; introduction?: string }): Promise<CourseSet> => {
+    const response = await api.patch(`/courses/sets/${courseSetId}`, params);
+    return response.data;
+  },
+  delete: async (courseSetId: string): Promise<{ ok: boolean }> => {
+    const response = await api.delete(`/courses/sets/${courseSetId}`);
+    return response.data;
+  },
+};
+
+export const courseDirectoryApi = {
+  getTree: async (courseSetId: string): Promise<{ tree: CourseDirectoryTreeItem[] }> => {
+    const response = await api.get(`/courses/sets/${courseSetId}/directories/tree`);
+    return response.data;
+  },
+  create: async (params: { course_set_id: string; name: string; parent_id?: string | null }): Promise<CourseDirectory> => {
+    const response = await api.post("/courses/directories", params);
+    return response.data;
+  },
+  get: async (directoryId: string): Promise<CourseDirectory> => {
+    const response = await api.get(`/courses/directories/${directoryId}`);
+    return response.data;
+  },
+  update: async (directoryId: string, params: { name?: string; parent_id?: string | null }): Promise<CourseDirectory> => {
+    const response = await api.patch(`/courses/directories/${directoryId}`, params);
+    return response.data;
+  },
+  delete: async (directoryId: string): Promise<{ ok: boolean }> => {
+    const response = await api.delete(`/courses/directories/${directoryId}`);
+    return response.data;
+  },
+};
+
+export const courseApi = {
+  listBySet: async (courseSetId: string, directoryId?: string | null): Promise<{ items: Course[] }> => {
+    const params = directoryId ? { directory_id: directoryId } : {};
+    const response = await api.get(`/courses/sets/${courseSetId}/courses`, { params });
+    return response.data;
+  },
+  create: async (params: {
+    course_set_id: string;
+    directory_id: string;
+    name: string;
+    introduction?: string;
+    media_file_ids: string[];
+    subtitle_file_ids?: string[];
+    lyrics_file_ids?: string[];
+  }): Promise<Course> => {
+    const response = await api.post("/courses/courses", params);
+    return response.data;
+  },
+  get: async (courseId: string): Promise<Course> => {
+    const response = await api.get(`/courses/courses/${courseId}`);
+    return response.data;
+  },
+  update: async (
+    courseId: string,
+    params: {
+      name?: string;
+      introduction?: string;
+      directory_id?: string;
+      media_file_ids?: string[];
+      subtitle_file_ids?: string[];
+      lyrics_file_ids?: string[];
+    }
+  ): Promise<Course> => {
+    const response = await api.patch(`/courses/courses/${courseId}`, params);
+    return response.data;
+  },
+  delete: async (courseId: string): Promise<{ ok: boolean }> => {
+    const response = await api.delete(`/courses/courses/${courseId}`);
+    return response.data;
+  },
+};
+
+// ==================== 解读 API（按课程） ====================
+
+export interface InterpretationSentence {
+  index: number;
+  time: number;
+  text: string;
+}
+
+export interface InterpretationItem {
+  id: string;
+  course_id: string;
+  category: "interpretation" | "qa";
+  sentence_index: number | null;
+  sentence_text: string | null;
+  start_time: number | null;
+  question: string;
+  answer: string;
+  created_at: string;
+}
+
+export const interpretationApi = {
+  getSentences: async (courseId: string): Promise<{ sentences: InterpretationSentence[] }> => {
+    const response = await api.get(`/interpretation/courses/${courseId}/sentences`);
+    return response.data;
+  },
+
+  interpretSentence: async (
+    courseId: string,
+    params: { provider_id: string; model_id: string; sentence_index: number }
+  ): Promise<InterpretationItem> => {
+    const response = await api.post(`/interpretation/courses/${courseId}/interpret`, params);
+    return response.data;
+  },
+
+  listItems: async (courseId: string): Promise<{ items: InterpretationItem[] }> => {
+    const response = await api.get(`/interpretation/courses/${courseId}/items`);
+    return response.data;
+  },
+
+  updateItem: async (
+    courseId: string,
+    itemId: string,
+    params: { question?: string; answer?: string }
+  ): Promise<InterpretationItem> => {
+    const response = await api.patch(`/interpretation/courses/${courseId}/items/${itemId}`, params);
+    return response.data;
+  },
+
+  deleteItem: async (courseId: string, itemId: string): Promise<{ ok: boolean }> => {
+    const response = await api.delete(`/interpretation/courses/${courseId}/items/${itemId}`);
+    return response.data;
+  },
+
+  addQA: async (
+    courseId: string,
+    params: { provider_id: string; model_id: string; question: string; sentence_index?: number | null }
+  ): Promise<InterpretationItem> => {
+    const response = await api.post(`/interpretation/courses/${courseId}/qa`, params);
+    return response.data;
+  },
+};
+
+// ==================== 识别记录 API ====================
+
+const API_BASE = import.meta.env.VITE_API_BASE || "";
+
+export const historyApi = {
+  // 获取识别记录列表
+  getList: async (
+    page: number = 1,
+    pageSize: number = 20,
+    startDate?: string,
+    endDate?: string,
+    searchText?: string
+  ): Promise<PaginatedResponse<ASRHistory>> => {
+    const params: Record<string, string | number> = { page, page_size: pageSize };
+    if (startDate) params.start_date = startDate;
+    if (endDate) params.end_date = endDate;
+    if (searchText) params.search_text = searchText;
+    const response = await api.get(`/history`, { params });
+    return response.data;
+  },
+
+  // 获取识别记录详情
+  get: async (historyId: string): Promise<ASRHistory> => {
+    const response = await api.get(`/history/${historyId}`);
+    return response.data;
+  },
+
+  // 删除识别记录
+  delete: async (historyId: string): Promise<ApiResponse> => {
+    const response = await api.delete(`/history/${historyId}`);
+    return response.data;
+  },
+
+  // 获取文件的识别历史
+  getByFile: async (fileId: string): Promise<ASRHistory[]> => {
+    const response = await api.get(`/history/file/${fileId}`);
+    return response.data;
+  },
+
+  // 获取歌词文件下载URL
+  getLyricsDownloadUrl: (historyId: string): string => {
+    return `${API_BASE}/api/history/${historyId}/download/lyrics`;
+  },
+
+  // 获取字幕文件下载URL
+  getSubtitleDownloadUrl: (historyId: string): string => {
+    return `${API_BASE}/api/history/${historyId}/download/subtitle`;
+  },
+
+  // 更新识别记录文本
+  updateText: async (historyId: string, text: string): Promise<ApiResponse> => {
+    const response = await api.put(`/history/${historyId}`, { text });
+    return response.data;
+  },
+
+  // 更新歌词文件
+  updateLyrics: async (historyId: string, content: string): Promise<ApiResponse<{ lyrics_file_id: string; lyrics_file: string }>> => {
+    const response = await api.put(`/history/${historyId}/lyrics`, content, {
+      headers: { "Content-Type": "text/plain" },
+    });
+    return response.data;
+  },
+
+  // 更新字幕文件
+  updateSubtitle: async (historyId: string, content: string): Promise<ApiResponse<{ subtitle_file_id: string; subtitle_file: string }>> => {
+    const response = await api.put(`/history/${historyId}/subtitle`, content, {
+      headers: { "Content-Type": "text/plain" },
+    });
+    return response.data;
+  },
+
+  // 获取歌词内容
+  getLyricsContent: async (historyId: string): Promise<string> => {
+    const response = await api.get(`/history/${historyId}/download/lyrics`, {
+      responseType: 'text',
+    });
+    return response.data;
+  },
+
+  // 获取字幕内容
+  getSubtitleContent: async (historyId: string): Promise<string> => {
+    const response = await api.get(`/history/${historyId}/download/subtitle`, {
+      responseType: 'text',
+    });
+    return response.data;
+  },
+};
+
+// ==================== 帮助系统 API ====================
+
+export interface HelpDocItem {
+  id: string;
+  title: string;
+  path: string;
+  category?: string;
+  description?: string;
+}
+
+export interface HelpDocContent {
+  id: string;
+  title: string;
+  content: string;
+  path: string;
+  category?: string;
+  prev?: HelpDocItem;
+  next?: HelpDocItem;
+}
+
+export interface HelpDocList {
+  items: HelpDocItem[];
+  categories: Record<string, string>;
+}
+
+export interface HelpSearchResult {
+  items: HelpDocItem[];
+  query: string;
+  total: number;
+}
+
+export interface GlossaryItem {
+  term: string;
+  definition: string;
+  category?: string;
+}
+
+export interface FAQItem {
+  question: string;
+  answer: string;
+  category?: string;
+}
+
+export interface DocTreeNode {
+  id: string;
+  title: string;
+  order?: number;
+  children?: DocTreeNode[];
+}
+
+export const helpApi = {
+  // 获取文档列表
+  getDocs: async (): Promise<HelpDocList> => {
+    const response = await api.get(`/help/docs`);
+    return response.data;
+  },
+
+  // 获取文档内容
+  getDoc: async (docId: string): Promise<HelpDocContent> => {
+    const response = await api.get(`/help/docs/${docId}`);
+    return response.data;
+  },
+
+  // 搜索文档
+  search: async (query: string): Promise<HelpSearchResult> => {
+    const response = await api.get(`/help/search`, { params: { q: query } });
+    return response.data;
+  },
+
+  // 获取术语表
+  getGlossary: async (): Promise<{ items: GlossaryItem[]; categories: string[] }> => {
+    const response = await api.get(`/help/glossary`);
+    return response.data;
+  },
+
+  // 获取常见问题
+  getFAQ: async (): Promise<{ items: FAQItem[]; categories: string[] }> => {
+    const response = await api.get(`/help/faq`);
+    return response.data;
+  },
+
+  // 获取文档树
+  getDocTree: async (): Promise<DocTreeNode> => {
+    const response = await api.get(`/help/tree`);
+    return response.data;
+  },
+};
+
+// ==================== 媒体合并 API ====================
+
+export interface MergeRequest {
+  file_ids: string[];
+  output_format?: string;
+  output_filename?: string;
+  reencode?: boolean;
+  preserve_quality?: boolean;
+  audio_bitrate?: string;
+  video_bitrate?: string;
+  output_resolution?: string;
+}
+
+export interface MergeResponse {
+  success: boolean;
+  message: string;
+  task_id?: string;
+  output_file_id?: string;
+  output_path?: string;
+}
+
+export interface MergeProgress {
+  task_id: string;
+  status: 'pending' | 'processing' | 'completed' | 'failed' | 'cancelled';
+  progress: number;
+  message: string;
+  output_file_id?: string;
+  error?: string;
+}
+
+export interface MergeValidationResult {
+  valid: boolean;
+  message: string;
+  files: {
+    id: string;
+    name: string;
+    type: string;
+    size: number;
+    duration?: number;
+  }[];
+  errors: string[];
+}
+
+export interface SupportedFormats {
+  audio: {
+    extensions: string[];
+    description: string;
+  };
+  video: {
+    extensions: string[];
+    description: string;
+  };
+}
+
+export const mergeApi = {
+  // 开始合并任务
+  startMerge: async (request: MergeRequest): Promise<MergeResponse> => {
+    try {
+      const response = await api.post(`/merge/start`, request);
+      return response.data;
+    } catch (error) {
+      handleApiError(error);
+    }
+  },
+
+  // 获取合并进度
+  getProgress: async (taskId: string): Promise<MergeProgress> => {
+    try {
+      const response = await api.get(`/merge/progress/${taskId}`);
+      return response.data;
+    } catch (error) {
+      handleApiError(error);
+    }
+  },
+
+  // 取消合并任务
+  cancelMerge: async (taskId: string): Promise<{ success: boolean; message: string }> => {
+    try {
+      const response = await api.post(`/merge/cancel/${taskId}`);
+      return response.data;
+    } catch (error) {
+      handleApiError(error);
+    }
+  },
+
+  // 获取支持的格式
+  getSupportedFormats: async (): Promise<SupportedFormats> => {
+    try {
+      const response = await api.get(`/merge/supported-formats`);
+      return response.data;
+    } catch (error) {
+      handleApiError(error);
+    }
+  },
+
+  // 验证文件是否可以合并
+  validateFiles: async (fileIds: string[]): Promise<MergeValidationResult> => {
+    try {
+      const response = await api.post(`/merge/validate`, fileIds);
+      return response.data;
+    } catch (error) {
+      handleApiError(error);
+    }
+  },
+};
+
+export default api;

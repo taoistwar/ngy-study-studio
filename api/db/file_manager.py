@@ -1,0 +1,4013 @@
+"""
+File Management Subsystem for ASR Application.
+
+Features:
+- SQLite database for metadata storage
+- Audio file splitting with silence detection
+- Parent-child file relationships
+"""
+
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import uuid
+import wave
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+import numpy as np
+from nb_log import get_logger
+
+logger = get_logger(__name__, log_level_int=10)  # DEBUG，用于输出 SQL
+
+# Storage directories (project root is two levels up from api/db/)
+DATA_DIR = Path(__file__).parent.parent.parent / "data"
+FILES_DIR = DATA_DIR / "files"
+DB_PATH = DATA_DIR / "asr_app.db"
+
+
+def ensure_dirs():
+    """Ensure data directories exist."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    FILES_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def calculate_file_sha1(file_path: Path, chunk_size: int = 1024 * 1024) -> str:
+    """Calculate SHA1 hash for a file."""
+    hasher = hashlib.sha1()
+    with open(file_path, "rb") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+# ============== Database Models ==============
+
+
+@dataclass
+class FileRecord:
+    """Represents a file in the system."""
+
+    id: str
+    filename: str
+    original_filename: str
+    file_path: str
+    file_type: str  # 'audio', 'text', etc.
+    mime_type: str
+    file_size: int
+    file_category: str = "raw"  # 'raw', 'child', 'convert'
+    ref_id: Optional[str] = None  # Reference to original file ID
+    content_hash: Optional[str] = None  # SHA1 hash of file content
+    duration: Optional[float] = None  # For audio files
+    sample_rate: Optional[int] = None  # For audio files
+    channels: Optional[int] = None  # For audio files
+    is_lossless: Optional[bool] = None  # For audio files (True=lossless, False=lossy)
+    bitrate: Optional[str] = None  # For audio files (e.g., "128k", "320k")
+    folder_id: Optional[str] = None  # Reference to folder ID
+    created_at: str = field(default_factory=lambda: datetime.now().isoformat())
+    metadata: dict = field(default_factory=dict)
+    video_width: Optional[int] = None
+    video_height: Optional[int] = None
+    video_codec: Optional[str] = None
+    frame_rate: Optional[float] = None
+    video_bitrate: Optional[str] = None
+    audio_codec: Optional[str] = None
+    audio_bitrate: Optional[str] = None
+    description: Optional[str] = None  # 用户对该文件的描述
+
+
+@dataclass
+class FolderRecord:
+    """Represents a folder in the system."""
+
+    id: str
+    name: str
+    parent_id: Optional[str] = None  # Reference to parent folder ID
+    created_at: str = field(default_factory=lambda: datetime.now().isoformat())
+
+
+@dataclass
+class TtsVoiceRecord:
+    """Represents a TTS voice (builtin, cloned, or designed)."""
+
+    id: str
+    name: str
+    type: str  # 'builtin' | 'cloned' | 'designed'
+    ref_audio_file_id: Optional[str] = None
+    ref_text: Optional[str] = None
+    instruct: Optional[str] = None  # for type='designed': natural language voice description
+    created_at: str = ""
+
+
+@dataclass
+class TtsPreviewTextRecord:
+    """One preview text used for TTS voice preview audio generation."""
+
+    id: str
+    text: str
+    sort_order: int = 0
+    created_at: str = ""
+
+
+@dataclass
+class LlmProviderRecord:
+    """OpenAI-compatible LLM provider config."""
+
+    id: str
+    name: str
+    base_url: str
+    api_key: str
+    api_type: str
+    models_json: str  # JSON array of model objects
+    created_at: str = ""
+
+
+@dataclass
+class InterpretationItemRecord:
+    """One interpretation or Q&A item; tied to course (no longer to session)."""
+
+    id: str
+    course_id: str
+    category: str  # 'interpretation' | 'qa'
+    sentence_index: Optional[int] = None
+    sentence_text: Optional[str] = None
+    start_time: Optional[float] = None
+    question: str = ""
+    answer: str = ""
+    created_at: str = ""
+
+
+@dataclass
+class CourseSetRecord:
+    """Course set: top-level container with name and introduction."""
+
+    id: str
+    name: str
+    introduction: str
+    created_at: str = ""
+
+
+@dataclass
+class CourseDirectoryRecord:
+    """Course directory: tree node belonging to a course set."""
+
+    id: str
+    course_set_id: str
+    parent_id: Optional[str]
+    name: str
+    created_at: str = ""
+
+
+def _parse_course_file_ids(raw: Optional[str]) -> List[str]:
+    """Parse JSON array of file ids; return empty list if null/empty/invalid."""
+    if not raw or not raw.strip():
+        return []
+    try:
+        out = json.loads(raw)
+        return [str(x) for x in out] if isinstance(out, list) else []
+    except (json.JSONDecodeError, TypeError):
+        return []
+
+
+@dataclass
+class CourseRecord:
+    """Course: belongs to a course set and a directory; has media + subtitle or lyrics (each can be multiple)."""
+
+    id: str
+    course_set_id: str
+    directory_id: str
+    name: str
+    introduction: str
+    media_file_id: str  # legacy: first of media_file_ids
+    subtitle_file_id: Optional[str]  # legacy: first of subtitle_file_ids
+    lyrics_file_id: Optional[str]  # legacy: first of lyrics_file_ids
+    media_file_ids: List[str] = field(default_factory=list)
+    subtitle_file_ids: List[str] = field(default_factory=list)
+    lyrics_file_ids: List[str] = field(default_factory=list)
+    created_at: str = ""
+
+
+def _row_get(r, key: str, default=None):
+    """Get value from sqlite3.Row by key (Row has no .get method)."""
+    return r[key] if key in r.keys() else default
+
+
+def _row_to_course_record(r) -> CourseRecord:
+    """Build CourseRecord from DB row; support both legacy single-id and new JSON array columns."""
+    media_ids = _parse_course_file_ids(_row_get(r, "media_file_ids"))
+    sub_ids = _parse_course_file_ids(_row_get(r, "subtitle_file_ids"))
+    lyr_ids = _parse_course_file_ids(_row_get(r, "lyrics_file_ids"))
+    if not media_ids and _row_get(r, "media_file_id"):
+        media_ids = [r["media_file_id"]]
+    if not sub_ids and _row_get(r, "subtitle_file_id"):
+        sub_ids = [r["subtitle_file_id"]]
+    if not lyr_ids and _row_get(r, "lyrics_file_id"):
+        lyr_ids = [r["lyrics_file_id"]]
+    return CourseRecord(
+        id=r["id"],
+        course_set_id=r["course_set_id"],
+        directory_id=r["directory_id"],
+        name=r["name"],
+        introduction=r["introduction"] or "",
+        media_file_id=media_ids[0] if media_ids else (_row_get(r, "media_file_id") or ""),
+        subtitle_file_id=sub_ids[0] if sub_ids else _row_get(r, "subtitle_file_id"),
+        lyrics_file_id=lyr_ids[0] if lyr_ids else _row_get(r, "lyrics_file_id"),
+        media_file_ids=media_ids,
+        subtitle_file_ids=sub_ids,
+        lyrics_file_ids=lyr_ids,
+        created_at=r["created_at"] or "",
+    )
+
+
+# ============== Database Manager ==============
+
+
+class DatabaseManager:
+    """SQLite database manager for file metadata."""
+
+    def __init__(self, db_path: Path = DB_PATH):
+        ensure_dirs()
+        self.db_path = db_path
+        self._init_db()
+
+    def _get_conn(self) -> sqlite3.Connection:
+        """Get database connection."""
+        conn = sqlite3.connect(str(self.db_path))
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        # 以 DEBUG 级别打印每条执行的 SQL
+        conn.set_trace_callback(lambda sql: logger.debug("SQL: %s", (sql or "").strip()))
+        return conn
+
+    def _init_db(self):
+        """Initialize database tables."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+
+        # Folders table
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS folders (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                parent_id TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (parent_id) REFERENCES folders(id) ON DELETE CASCADE
+            )
+        """)
+
+        # Files table
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS files (
+                id TEXT PRIMARY KEY,
+                file_path TEXT NOT NULL,
+                file_type TEXT NOT NULL,
+                mime_type TEXT,
+                file_size INTEGER DEFAULT 0,
+                duration REAL,
+                sample_rate INTEGER,
+                channels INTEGER,
+                is_lossless BOOLEAN,
+                bitrate TEXT,
+                original_filename TEXT NOT NULL,
+                file_category TEXT DEFAULT 'raw',
+                ref_id TEXT,
+                content_hash TEXT,
+                folder_id TEXT,
+                created_at TEXT NOT NULL,
+                metadata TEXT DEFAULT '{}',
+                FOREIGN KEY (ref_id) REFERENCES files(id) ON DELETE SET NULL,
+                FOREIGN KEY (folder_id) REFERENCES folders(id) ON DELETE SET NULL
+            )
+        """)
+
+        # ASR history table
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS asr_history (
+                id TEXT PRIMARY KEY,
+                file_id TEXT,
+                text TEXT NOT NULL,
+                language TEXT,
+                model_name TEXT,
+                source_type TEXT,
+                created_at TEXT NOT NULL,
+                metadata TEXT DEFAULT '{}',
+                FOREIGN KEY (file_id) REFERENCES files(id) ON DELETE SET NULL
+            )
+        """)
+
+        # TTS voices table (builtin + cloned)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS tts_voices (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                type TEXT NOT NULL,
+                ref_audio_file_id TEXT,
+                ref_text TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (ref_audio_file_id) REFERENCES files(id) ON DELETE SET NULL
+            )
+        """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_tts_voices_type ON tts_voices(type)")
+
+        # TTS voice preview: preview texts and voice+text -> file mapping
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS tts_preview_texts (
+                id TEXT PRIMARY KEY,
+                text TEXT NOT NULL,
+                sort_order INTEGER DEFAULT 0,
+                created_at TEXT NOT NULL
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS tts_voice_preview_files (
+                voice_id TEXT NOT NULL,
+                preview_text_id TEXT NOT NULL,
+                file_id TEXT NOT NULL,
+                PRIMARY KEY (voice_id, preview_text_id),
+                FOREIGN KEY (voice_id) REFERENCES tts_voices(id) ON DELETE CASCADE,
+                FOREIGN KEY (preview_text_id) REFERENCES tts_preview_texts(id) ON DELETE CASCADE,
+                FOREIGN KEY (file_id) REFERENCES files(id) ON DELETE CASCADE
+            )
+        """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_tts_voice_preview_voice ON tts_voice_preview_files(voice_id)")
+
+        # LLM providers (OpenAI-compatible)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS llm_providers (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                base_url TEXT NOT NULL,
+                api_key TEXT NOT NULL,
+                api_type TEXT NOT NULL,
+                models_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
+
+        # Interpretation: old session-based tables (only for pre-migration DBs; migration replaces with course-based)
+        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='interpretation_items'")
+        if not cursor.fetchone():
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS interpretation_sessions (
+                    id TEXT PRIMARY KEY,
+                    media_file_id TEXT NOT NULL,
+                    subtitle_file_id TEXT,
+                    lyrics_file_id TEXT,
+                    background_text TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (media_file_id) REFERENCES files(id) ON DELETE CASCADE,
+                    FOREIGN KEY (subtitle_file_id) REFERENCES files(id) ON DELETE SET NULL,
+                    FOREIGN KEY (lyrics_file_id) REFERENCES files(id) ON DELETE SET NULL
+                )
+            """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS interpretation_items (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    sentence_index INTEGER NOT NULL,
+                    sentence_text TEXT NOT NULL,
+                    start_time REAL NOT NULL,
+                    interpretation_text TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (session_id) REFERENCES interpretation_sessions(id) ON DELETE CASCADE
+                )
+            """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS interpretation_qa (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    sentence_index INTEGER,
+                    question TEXT NOT NULL,
+                    answer TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (session_id) REFERENCES interpretation_sessions(id) ON DELETE CASCADE
+                )
+            """)
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_interpretation_items_session ON interpretation_items(session_id)"
+            )
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_interpretation_qa_session ON interpretation_qa(session_id)")
+
+        # Course system: course_sets, course_directories, courses
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS course_sets (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                introduction TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS course_directories (
+                id TEXT PRIMARY KEY,
+                course_set_id TEXT NOT NULL,
+                parent_id TEXT,
+                name TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (course_set_id) REFERENCES course_sets(id) ON DELETE CASCADE,
+                FOREIGN KEY (parent_id) REFERENCES course_directories(id) ON DELETE CASCADE
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS courses (
+                id TEXT PRIMARY KEY,
+                course_set_id TEXT NOT NULL,
+                directory_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                introduction TEXT NOT NULL DEFAULT '',
+                media_file_id TEXT NOT NULL,
+                subtitle_file_id TEXT,
+                lyrics_file_id TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (course_set_id) REFERENCES course_sets(id) ON DELETE CASCADE,
+                FOREIGN KEY (directory_id) REFERENCES course_directories(id) ON DELETE CASCADE,
+                FOREIGN KEY (media_file_id) REFERENCES files(id) ON DELETE CASCADE,
+                FOREIGN KEY (subtitle_file_id) REFERENCES files(id) ON DELETE SET NULL,
+                FOREIGN KEY (lyrics_file_id) REFERENCES files(id) ON DELETE SET NULL
+            )
+        """)
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_course_directories_course_set ON course_directories(course_set_id)"
+        )
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_course_directories_parent ON course_directories(parent_id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_courses_course_set ON courses(course_set_id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_courses_directory ON courses(directory_id)")
+
+        # Course multi-file: add media_file_ids, subtitle_file_ids, lyrics_file_ids (JSON arrays)
+        cursor.execute("PRAGMA table_info(courses)")
+        course_columns = {row[1] for row in cursor.fetchall()}
+        for col in ("media_file_ids", "subtitle_file_ids", "lyrics_file_ids"):
+            if col not in course_columns:
+                cursor.execute(f"ALTER TABLE courses ADD COLUMN {col} TEXT")
+                print(f"Added {col} column to courses table")
+        # Backfill rows where new columns are null (migrate from single-id columns)
+        cursor.execute(
+            "SELECT id, media_file_id, subtitle_file_id, lyrics_file_id FROM courses WHERE media_file_ids IS NULL OR media_file_ids = ''"
+        )
+        backfill_rows = cursor.fetchall()
+        for row in backfill_rows:
+            mid = row["media_file_id"] or ""
+            sid = row["subtitle_file_id"]
+            lid = row["lyrics_file_id"]
+            media_ids = json.dumps([mid] if mid else [])
+            sub_ids = json.dumps([sid] if sid else [])
+            lyr_ids = json.dumps([lid] if lid else [])
+            cursor.execute(
+                "UPDATE courses SET media_file_ids = ?, subtitle_file_ids = ?, lyrics_file_ids = ? WHERE id = ?",
+                (media_ids, sub_ids, lyr_ids, row["id"]),
+            )
+        if backfill_rows:
+            print("Backfilled course media_file_ids, subtitle_file_ids, lyrics_file_ids")
+
+        # Migrate interpretation from session-based to course-based (merge items+qa, drop sessions)
+        self._migrate_interpretation_to_course(conn)
+
+        # Add prompt_sent column to interpretation_items (legacy; no-op if table already migrated)
+        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='interpretation_items'")
+        if cursor.fetchone():
+            cursor.execute("PRAGMA table_info(interpretation_items)")
+            interp_columns = {row[1] for row in cursor.fetchall()}
+            if "prompt_sent" in interp_columns:
+                pass  # old table still has it; migration may have run or not
+            # if table has course_id, we're on new schema - no prompt_sent column
+
+        # Add instruct column for voice design (type=designed)
+        cursor.execute("PRAGMA table_info(tts_voices)")
+        tts_columns = {row[1] for row in cursor.fetchall()}
+        if "instruct" not in tts_columns:
+            cursor.execute("ALTER TABLE tts_voices ADD COLUMN instruct TEXT")
+            print("Added instruct column to tts_voices table")
+
+        # Migrate old schema if needed
+        self._migrate_from_old_schema(conn)
+
+        # Add content_hash column if it doesn't exist
+        cursor.execute("PRAGMA table_info(files)")
+        columns = {row[1] for row in cursor.fetchall()}
+        if "content_hash" not in columns:
+            cursor.execute("ALTER TABLE files ADD COLUMN content_hash TEXT")
+            print("Added content_hash column to files table")
+
+        # Add folder_id column if it doesn't exist
+        if "folder_id" not in columns:
+            cursor.execute("ALTER TABLE files ADD COLUMN folder_id TEXT")
+            print("Added folder_id column to files table")
+
+        video_columns = {
+            "video_width": "INTEGER",
+            "video_height": "INTEGER",
+            "video_codec": "TEXT",
+            "frame_rate": "REAL",
+            "video_bitrate": "TEXT",
+            "audio_codec": "TEXT",
+            "audio_bitrate": "TEXT",
+        }
+        for col_name, col_type in video_columns.items():
+            if col_name not in columns:
+                cursor.execute(f"ALTER TABLE files ADD COLUMN {col_name} {col_type}")
+                print(f"Added {col_name} column to files table")
+
+        if "description" not in columns:
+            cursor.execute("ALTER TABLE files ADD COLUMN description TEXT")
+            print("Added description column to files table")
+
+        # Create indexes (after ensuring all columns exist)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_files_ref_id ON files(ref_id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_files_file_category ON files(file_category)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_files_file_type ON files(file_type)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_files_folder_id ON files(folder_id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_folders_parent_id ON folders(parent_id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_asr_history_file_id ON asr_history(file_id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_files_content_hash ON files(content_hash)")
+
+        self._seed_tts_voices_if_empty(conn)
+
+        conn.commit()
+        conn.close()
+
+    def _migrate_interpretation_to_course(self, conn: sqlite3.Connection):
+        """Migrate interpretation from session-based to course-based: one interpretation_items with course_id, question, category, answer; drop sessions and qa table."""
+        cursor = conn.cursor()
+        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='interpretation_sessions'")
+        if not cursor.fetchone():
+            # No old tables; ensure interpretation_items exists with new schema
+            cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='interpretation_items'")
+            if not cursor.fetchone():
+                cursor.execute("""
+                    CREATE TABLE interpretation_items (
+                        id TEXT PRIMARY KEY,
+                        course_id TEXT NOT NULL,
+                        category TEXT NOT NULL,
+                        sentence_index INTEGER,
+                        sentence_text TEXT,
+                        start_time REAL,
+                        question TEXT NOT NULL DEFAULT '',
+                        answer TEXT NOT NULL DEFAULT '',
+                        created_at TEXT NOT NULL,
+                        FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
+                    )
+                """)
+                cursor.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_interpretation_items_course ON interpretation_items(course_id)"
+                )
+            return
+        cursor.execute("PRAGMA table_info(interpretation_items)")
+        interp_cols = {row[1] for row in cursor.fetchall()}
+        if "course_id" in interp_cols:
+            return  # already migrated
+        for col, typ in [
+            ("course_id", "TEXT"),
+            ("question", "TEXT DEFAULT ''"),
+            ("category", "TEXT DEFAULT 'interpretation'"),
+            ("answer", "TEXT DEFAULT ''"),
+        ]:
+            if col not in interp_cols:
+                cursor.execute(f"ALTER TABLE interpretation_items ADD COLUMN {col} TEXT DEFAULT ''")
+        cursor.execute(
+            "UPDATE interpretation_items SET question = COALESCE(prompt_sent, ''), category = 'interpretation', answer = COALESCE(interpretation_text, '')"
+        )
+        import uuid as _uuid
+        from datetime import datetime
+        from datetime import timezone as _tz
+
+        now = datetime.now(_tz.utc).isoformat()
+        session_to_course: dict = {}
+        cursor.execute(
+            "SELECT id, media_file_id, subtitle_file_id, lyrics_file_id, background_text FROM interpretation_sessions"
+        )
+        sessions_rows = cursor.fetchall()
+        if not sessions_rows:
+            # No sessions: just recreate interpretation_items with new schema (no data)
+            cursor.execute("""
+                CREATE TABLE interpretation_items_new (
+                    id TEXT PRIMARY KEY,
+                    course_id TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    sentence_index INTEGER,
+                    sentence_text TEXT,
+                    start_time REAL,
+                    question TEXT NOT NULL DEFAULT '',
+                    answer TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
+                )
+            """)
+            cursor.execute("DROP TABLE interpretation_items")
+            cursor.execute("ALTER TABLE interpretation_items_new RENAME TO interpretation_items")
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_interpretation_items_course ON interpretation_items(course_id)"
+            )
+            cursor.execute("DROP TABLE IF EXISTS interpretation_qa")
+            cursor.execute("DROP TABLE IF EXISTS interpretation_sessions")
+            print("Migrated interpretation to course-based schema (no sessions)")
+            return
+        cs_id = str(_uuid.uuid4())
+        cursor.execute(
+            "INSERT INTO course_sets (id, name, introduction, created_at) VALUES (?, ?, ?, ?)",
+            (cs_id, "导入课程集", "", now),
+        )
+        dir_id = str(_uuid.uuid4())
+        cursor.execute(
+            "INSERT INTO course_directories (id, course_set_id, parent_id, name, created_at) VALUES (?, ?, NULL, ?, ?)",
+            (dir_id, cs_id, "默认", now),
+        )
+        for row in sessions_rows:
+            sid, media_id, sub_id, lyr_id, bg = (
+                row["id"],
+                row["media_file_id"],
+                row["subtitle_file_id"],
+                row["lyrics_file_id"],
+                row["background_text"] or "",
+            )
+            cid = str(_uuid.uuid4())
+            cursor.execute(
+                """INSERT INTO courses (id, course_set_id, directory_id, name, introduction, media_file_id, subtitle_file_id, lyrics_file_id, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (cid, cs_id, dir_id, "导入课程", bg, media_id, sub_id, lyr_id, now),
+            )
+            session_to_course[sid] = cid
+        for sid, cid in session_to_course.items():
+            cursor.execute(
+                "UPDATE interpretation_items SET course_id = ?, question = COALESCE(prompt_sent, ''), category = 'interpretation', answer = COALESCE(interpretation_text, '') WHERE session_id = ?",
+                (cid, sid),
+            )
+        cursor.execute("SELECT id, session_id, sentence_index, question, answer, created_at FROM interpretation_qa")
+        for row in cursor.fetchall():
+            qid, sess_id, sent_idx, q, a, created = (
+                row["id"],
+                row["session_id"],
+                row["sentence_index"],
+                row["question"],
+                row["answer"],
+                row["created_at"] or now,
+            )
+            cid = session_to_course.get(sess_id)
+            if not cid:
+                continue
+            new_id = str(_uuid.uuid4())
+            cursor.execute(
+                """INSERT INTO interpretation_items (id, session_id, sentence_index, sentence_text, start_time, interpretation_text, prompt_sent, created_at, course_id, question, category, answer)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (new_id, sess_id, sent_idx, "", 0.0, "", "", created, cid, q or "", "qa", a or ""),
+            )
+        cursor.execute("""
+            CREATE TABLE interpretation_items_new (
+                id TEXT PRIMARY KEY,
+                course_id TEXT NOT NULL,
+                category TEXT NOT NULL,
+                sentence_index INTEGER,
+                sentence_text TEXT,
+                start_time REAL,
+                question TEXT NOT NULL DEFAULT '',
+                answer TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
+            )
+        """)
+        cursor.execute("""
+            INSERT INTO interpretation_items_new (id, course_id, category, sentence_index, sentence_text, start_time, question, answer, created_at)
+            SELECT id, course_id, category, sentence_index, sentence_text, start_time, question, answer, created_at
+            FROM interpretation_items WHERE course_id IS NOT NULL AND course_id != ''
+        """)
+        cursor.execute("DROP TABLE interpretation_items")
+        cursor.execute("ALTER TABLE interpretation_items_new RENAME TO interpretation_items")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_interpretation_items_course ON interpretation_items(course_id)")
+        cursor.execute("DROP TABLE IF EXISTS interpretation_qa")
+        cursor.execute("DROP TABLE IF EXISTS interpretation_sessions")
+        print("Migrated interpretation to course-based schema")
+
+    def _migrate_from_old_schema(self, conn: sqlite3.Connection):
+        """Migrate from old schema with records table."""
+        cursor = conn.cursor()
+
+        # Check if records table exists
+        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='records'")
+        if cursor.fetchone():
+            print("Migrating from old schema (removing records table)...")
+
+            # Drop records table (files will be kept, record_id column will be ignored)
+            cursor.execute("DROP TABLE IF EXISTS records")
+            print("Dropped records table")
+
+        # Check if file_contents table exists (very old schema)
+        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='file_contents'")
+        if cursor.fetchone():
+            print("Dropping old file_contents table...")
+            cursor.execute("DROP TABLE IF EXISTS file_contents")
+
+        # Remove record_id column from asr_history if it exists
+        cursor.execute("PRAGMA table_info(asr_history)")
+        columns = {row[1] for row in cursor.fetchall()}
+        if "record_id" in columns:
+            # SQLite doesn't support DROP COLUMN directly, need to recreate table
+            cursor.execute("""
+                CREATE TABLE asr_history_new (
+                    id TEXT PRIMARY KEY,
+                    file_id TEXT,
+                    text TEXT NOT NULL,
+                    language TEXT,
+                    model_name TEXT,
+                    source_type TEXT,
+                    created_at TEXT NOT NULL,
+                    metadata TEXT DEFAULT '{}',
+                    FOREIGN KEY (file_id) REFERENCES files(id) ON DELETE SET NULL
+                )
+            """)
+            cursor.execute("""
+                INSERT INTO asr_history_new (id, file_id, text, language, model_name, source_type, created_at, metadata)
+                SELECT id, file_id, text, language, model_name, source_type, created_at, metadata
+                FROM asr_history
+            """)
+            cursor.execute("DROP TABLE asr_history")
+            cursor.execute("ALTER TABLE asr_history_new RENAME TO asr_history")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_asr_history_file_id ON asr_history(file_id)")
+            print("Removed record_id from asr_history table")
+
+    def _seed_tts_voices_if_empty(self, conn: sqlite3.Connection):
+        """Seed 9 built-in TTS voices (CustomVoice) if tts_voices table is empty."""
+        cursor = conn.cursor()
+        cursor.execute("SELECT COUNT(*) FROM tts_voices")
+        if cursor.fetchone()[0] > 0:
+            return
+        builtin_voices = [
+            ("Vivian", "薇薇安 - 明亮清晰，适合快语速"),
+            ("Serena", "Serena - 温暖柔和，适合旁白/知识类"),
+            ("Uncle_Fu", "福叔 - 低沉稳重，适合正式叙述"),
+            ("Dylan", "Dylan - 北京话，口语感"),
+            ("Eric", "Eric - 成都话，轻松对话"),
+            ("Ryan", "Ryan - 英文男声，有节奏感"),
+            ("Aiden", "Aiden - 美式男声，阳光清晰"),
+            ("Ono_Anna", "Ono Anna - 日文，轻快礼貌"),
+            ("Sohee", "Sohee - 韩文，温暖细腻"),
+        ]
+        now = datetime.now().isoformat()
+        for voice_id, name in builtin_voices:
+            cursor.execute(
+                """
+                INSERT INTO tts_voices (id, name, type, ref_audio_file_id, ref_text, created_at)
+                VALUES (?, ?, 'builtin', NULL, NULL, ?)
+                """,
+                (voice_id, name, now),
+            )
+
+    def delete_child_files(self, parent_file_id: str) -> Tuple[int, int]:
+        """Delete all child files of a parent file and their ASR history.
+
+        Returns:
+            Tuple of (deleted_files_count, deleted_history_count)
+        """
+        children = self.get_child_files(parent_file_id)
+        deleted_files = 0
+        deleted_history = 0
+
+        conn = self._get_conn()
+        cursor = conn.cursor()
+
+        for child in children:
+            # Delete ASR history for this file
+            cursor.execute("DELETE FROM asr_history WHERE file_id = ?", (child.id,))
+            deleted_history += cursor.rowcount
+
+            # Delete physical file (use full path)
+            file_path = self.get_full_file_path(child.file_path)
+            if file_path.exists():
+                file_path.unlink()
+
+            # Delete file reference
+            cursor.execute("DELETE FROM files WHERE id = ?", (child.id,))
+            deleted_files += 1
+
+        conn.commit()
+        conn.close()
+
+        return deleted_files, deleted_history
+
+    # ============== File Operations ==============
+
+    @staticmethod
+    def get_full_file_path(relative_path: str) -> Path:
+        """Get full absolute path from relative path stored in database.
+
+        Args:
+            relative_path: Relative path stored in database (e.g., "379dd345.wav")
+
+        Returns:
+            Absolute Path object
+        """
+        # If it's already an absolute path (legacy data), return it directly
+        if os.path.isabs(relative_path):
+            return Path(relative_path)
+        # Otherwise, join with FILES_DIR
+        return FILES_DIR / relative_path
+
+    def _row_to_file(self, row: sqlite3.Row) -> FileRecord:
+        """Convert database row to FileRecord."""
+        # Convert SQLite BOOLEAN (0/1) to Python bool
+        is_lossless_raw = row["is_lossless"]
+        if is_lossless_raw is not None:
+            is_lossless = bool(is_lossless_raw)
+        else:
+            is_lossless = None
+
+        # Get stored file path (could be relative or absolute for legacy data)
+        stored_file_path = row["file_path"]
+
+        # Get full path for filename extraction
+        full_path = self.get_full_file_path(stored_file_path)
+        ext = full_path.suffix
+
+        return FileRecord(
+            id=row["id"],
+            filename=full_path.name,
+            original_filename=row["original_filename"],
+            file_path=stored_file_path,  # Keep the stored path (relative)
+            file_type=row["file_type"],
+            mime_type=row["mime_type"],
+            file_size=row["file_size"],
+            file_category=row["file_category"] if "file_category" in row.keys() else "raw",
+            ref_id=row["ref_id"] if "ref_id" in row.keys() else None,
+            content_hash=row["content_hash"] if "content_hash" in row.keys() else None,
+            folder_id=row["folder_id"] if "folder_id" in row.keys() else None,
+            duration=row["duration"],
+            sample_rate=row["sample_rate"],
+            channels=row["channels"],
+            is_lossless=is_lossless,
+            bitrate=row["bitrate"],
+            created_at=row["created_at"],
+            metadata=json.loads(row["metadata"]) if row["metadata"] else {},
+            video_width=row["video_width"] if "video_width" in row.keys() else None,
+            video_height=row["video_height"] if "video_height" in row.keys() else None,
+            video_codec=row["video_codec"] if "video_codec" in row.keys() else None,
+            frame_rate=row["frame_rate"] if "frame_rate" in row.keys() else None,
+            video_bitrate=row["video_bitrate"] if "video_bitrate" in row.keys() else None,
+            audio_codec=row["audio_codec"] if "audio_codec" in row.keys() else None,
+            audio_bitrate=row["audio_bitrate"] if "audio_bitrate" in row.keys() else None,
+            description=row["description"] if "description" in row.keys() else None,
+        )
+
+    def add_file(
+        self,
+        source_path: str,
+        original_filename: Optional[str] = None,
+        file_type: Optional[str] = None,
+        file_category: str = "raw",
+        ref_id: Optional[str] = None,
+        content_hash: Optional[str] = None,
+        folder_id: Optional[str] = None,
+        metadata: Optional[dict] = None,
+        description: Optional[str] = None,
+    ) -> FileRecord:
+        """Add a file to the system.
+
+        Args:
+            source_path: Path to source file
+            original_filename: Original filename (default: source filename)
+            file_type: File type (default: auto-detect)
+            file_category: File category - 'raw', 'child', 'convert' (default: 'raw')
+            ref_id: Reference to original file ID (default: None)
+            content_hash: SHA1 hash of file content (default: auto-calculate)
+            folder_id: Reference to folder ID (default: None)
+            metadata: Optional metadata dict (e.g. {"tts_voice_id": "..."}) (default: {})
+        """
+        src_path = Path(source_path)
+        if not src_path.exists():
+            raise FileNotFoundError(f"File not found: {src_path}")
+
+        original_filename = original_filename or src_path.name
+        file_id = str(uuid.uuid4())[:8]
+        ext = src_path.suffix.lower()
+
+        # Determine file type and mime type
+        audio_exts = {".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac", ".wma"}
+        video_exts = {".mp4", ".avi", ".mkv", ".mov", ".webm", ".flv", ".wmv"}
+        if file_type is None:
+            if ext in audio_exts:
+                file_type = "audio"
+            elif ext in video_exts:
+                file_type = "video"
+            elif ext == ".txt":
+                file_type = "text"
+            else:
+                file_type = "other"
+
+        mime_types = {
+            ".wav": "audio/wav",
+            ".mp3": "audio/mpeg",
+            ".flac": "audio/flac",
+            ".ogg": "audio/ogg",
+            ".m4a": "audio/mp4",
+            ".aac": "audio/aac",
+            ".wma": "audio/x-ms-wma",
+            ".txt": "text/plain",
+            ".mp4": "video/mp4",
+            ".avi": "video/x-msvideo",
+            ".mkv": "video/x-matroska",
+            ".mov": "video/quicktime",
+            ".webm": "video/webm",
+            ".flv": "video/x-flv",
+            ".wmv": "video/x-ms-wmv",
+        }
+        mime_type = mime_types.get(ext, "application/octet-stream")
+
+        now = datetime.now().isoformat()
+        conn = self._get_conn()
+        cursor = conn.cursor()
+
+        # Copy file to storage
+        filename = f"{file_id}{ext}"
+        dest_path = FILES_DIR / filename
+        shutil.copy2(src_path, dest_path)
+        file_size = dest_path.stat().st_size
+        # Store relative path instead of absolute path
+        file_path = filename
+
+        # Calculate content hash if not provided
+        if content_hash is None:
+            content_hash = calculate_file_sha1(dest_path)
+
+        # Get media metadata if applicable (for both audio and video files)
+        duration = None
+        sample_rate = None
+        channels = None
+        is_lossless = None
+        bitrate = None
+        video_width = None
+        video_height = None
+        video_codec = None
+        frame_rate = None
+        video_bitrate = None
+        audio_codec = None
+        audio_bitrate = None
+
+        if file_type in ("audio", "video"):
+            media_info = get_media_metadata(str(dest_path))
+            duration = media_info.get("duration")
+            sample_rate = media_info.get("sample_rate")
+            channels = media_info.get("channels")
+            video_width = media_info.get("video_width")
+            video_height = media_info.get("video_height")
+            video_codec = media_info.get("video_codec")
+            frame_rate = media_info.get("frame_rate")
+            video_bitrate = media_info.get("video_bitrate")
+            audio_codec = media_info.get("audio_codec")
+            audio_bitrate = media_info.get("audio_bitrate")
+
+            # Only check lossless for pure audio files
+            if file_type == "audio":
+                is_lossless = is_lossless_audio(str(dest_path))
+                bitrate = audio_bitrate or get_audio_bitrate(str(dest_path))
+
+        # Insert into files table
+        cursor.execute(
+            """
+            INSERT INTO files (id, file_path, file_type, mime_type, file_size,
+                              duration, sample_rate, channels, is_lossless, bitrate,
+                              original_filename, file_category, ref_id, content_hash, folder_id, created_at, metadata,
+                              video_width, video_height, video_codec, frame_rate, video_bitrate, audio_codec, audio_bitrate, description)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                file_id,
+                file_path,
+                file_type,
+                mime_type,
+                file_size,
+                duration,
+                sample_rate,
+                channels,
+                is_lossless,
+                bitrate,
+                original_filename,
+                file_category,
+                ref_id,
+                content_hash,
+                folder_id,
+                now,
+                json.dumps(metadata or {}),
+                video_width,
+                video_height,
+                video_codec,
+                frame_rate,
+                video_bitrate,
+                audio_codec,
+                audio_bitrate,
+                description or None,
+            ),
+        )
+
+        conn.commit()
+        conn.close()
+
+        return FileRecord(
+            id=file_id,
+            filename=filename,
+            original_filename=original_filename,
+            file_path=file_path,
+            file_type=file_type,
+            mime_type=mime_type,
+            file_size=file_size,
+            file_category=file_category,
+            ref_id=ref_id,
+            folder_id=folder_id,
+            duration=duration,
+            sample_rate=sample_rate,
+            channels=channels,
+            is_lossless=is_lossless,
+            bitrate=bitrate,
+            created_at=now,
+            video_width=video_width,
+            video_height=video_height,
+            video_codec=video_codec,
+            frame_rate=frame_rate,
+            video_bitrate=video_bitrate,
+            audio_codec=audio_codec,
+            audio_bitrate=audio_bitrate,
+            description=description,
+        )
+
+    def update_file_description(self, file_id: str, description: Optional[str]) -> bool:
+        """Update the description of a file. Returns True if the file existed and was updated."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute("UPDATE files SET description = ? WHERE id = ?", (description or None, file_id))
+        updated = cursor.rowcount > 0
+        conn.commit()
+        conn.close()
+        return updated
+
+    def get_file(self, file_id: str) -> Optional[FileRecord]:
+        """Get a file by ID."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT * FROM files WHERE id = ?
+            """,
+            (file_id,),
+        )
+        row = cursor.fetchone()
+        conn.close()
+
+        if row:
+            return self._row_to_file(row)
+        return None
+
+    def get_file_by_id(self, file_id: str) -> Optional[FileRecord]:
+        """Get a file by ID (alias for get_file)."""
+        return self.get_file(file_id)
+
+    def get_file_by_content_hash(self, content_hash: str) -> Optional[FileRecord]:
+        """Get a file by content hash.
+
+        Args:
+            content_hash: SHA1 hash of file content
+
+        Returns:
+            FileRecord if found, None otherwise
+        """
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT * FROM files WHERE content_hash = ? LIMIT 1
+            """,
+            (content_hash,),
+        )
+        row = cursor.fetchone()
+        conn.close()
+
+        if row:
+            return self._row_to_file(row)
+        return None
+
+    def delete_file(self, file_id: str, delete_children: bool = True) -> Tuple[int, int, int]:
+        """Delete a file reference and optionally its children.
+
+        Args:
+            file_id: ID of the file reference to delete
+            delete_children: Whether to delete child files (default True)
+
+        Returns:
+            Tuple of (deleted_files_count, deleted_asr_history_count, deleted_children_count)
+        """
+        file = self.get_file(file_id)
+        if not file:
+            return (0, 0, 0)
+
+        conn = self._get_conn()
+        cursor = conn.cursor()
+
+        deleted_files = 0
+        deleted_history = 0
+        deleted_children = 0
+
+        # Delete child files first if this is a parent file
+        if delete_children:
+            children = self.get_child_files(file_id)
+            for child in children:
+                # Delete ASR history for child file
+                cursor.execute("DELETE FROM asr_history WHERE file_id = ?", (child.id,))
+                deleted_history += cursor.rowcount
+
+                # Delete physical file (use full path)
+                child_path = self.get_full_file_path(child.file_path)
+                if child_path.exists():
+                    child_path.unlink()
+
+                # Delete file reference
+                cursor.execute("DELETE FROM files WHERE id = ?", (child.id,))
+                deleted_children += 1
+
+        # Delete ASR history for this file
+        cursor.execute("DELETE FROM asr_history WHERE file_id = ?", (file_id,))
+        deleted_history += cursor.rowcount
+
+        # Delete physical file (use full path)
+        file_path = self.get_full_file_path(file.file_path)
+        if file_path.exists():
+            file_path.unlink()
+
+        # Delete file reference
+        cursor.execute("DELETE FROM files WHERE id = ?", (file_id,))
+        deleted_files = 1
+
+        conn.commit()
+        conn.close()
+
+        return (deleted_files, deleted_history, deleted_children)
+
+    def list_audio_files(self, limit: int = 100, offset: int = 0) -> List[FileRecord]:
+        """List audio files with pagination."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT * FROM files WHERE file_type = 'audio'
+            ORDER BY created_at DESC LIMIT ? OFFSET ?
+            """,
+            (limit, offset),
+        )
+        files = [self._row_to_file(row) for row in cursor.fetchall()]
+        conn.close()
+        return files
+
+    def count_audio_files(self) -> int:
+        """Count total audio files."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute("SELECT COUNT(*) FROM files WHERE file_type = 'audio'")
+        count = cursor.fetchone()[0]
+        conn.close()
+        return count
+
+    def list_parent_files(
+        self,
+        limit: int = 100,
+        offset: int = 0,
+        folder_id: Optional[str] = None,
+        search: Optional[str] = None,
+        search_id: Optional[str] = None,
+        file_type: Optional[str] = None,
+        file_category: Optional[str] = None,
+        media_type: Optional[str] = None,
+        sort_by: Optional[str] = None,
+        sort_order: str = "desc",
+    ) -> List[FileRecord]:
+        """List parent/original media files with pagination.
+
+        This returns only files that are not children of other files.
+        Includes both audio and video files.
+
+        Args:
+            limit: Maximum number of files to return
+            offset: Offset for pagination
+            folder_id: Filter by folder ID (None for root files without folder)
+            search: Filter by original_filename (LIKE %search%)
+            search_id: Filter by file id (LIKE %search_id%)
+            file_type: Filter by file_type: audio, video, lyrics, subtitles
+            file_category: Filter by file_category: raw, extract, convert
+            media_type: 'audio' or 'video' to only list mergeable media; excludes .srt/.lrc
+            sort_by: Sort field (created_at, original_filename, file_size, duration, file_type)
+            sort_order: Sort order (asc or desc)
+        """
+        conn = self._get_conn()
+        cursor = conn.cursor()
+
+        base = "f.file_category != 'child' AND f.file_category != 'tts_preview'"
+        if folder_id is not None:
+            base += " AND f.folder_id = ?"
+        else:
+            base += " AND f.folder_id IS NULL"
+
+        if search_id and search_id.strip():
+            base += " AND f.id LIKE ?"
+        if search and search.strip():
+            base += " AND f.original_filename LIKE ?"
+        if file_type in ("audio", "video", "lyrics", "subtitles"):
+            base += " AND f.file_type = ?"
+        elif media_type in ("audio", "video"):
+            base += " AND f.file_type = ? AND LOWER(f.original_filename) NOT LIKE '%.srt' AND LOWER(f.original_filename) NOT LIKE '%.lrc'"
+        if file_category in ("raw", "extract", "convert"):
+            base += " AND f.file_category = ?"
+
+        params: list = []
+        if folder_id is not None:
+            params.append(folder_id)
+        if search_id and search_id.strip():
+            params.append(f"%{search_id.strip()}%")
+        if search and search.strip():
+            params.append(f"%{search.strip()}%")
+        if file_type in ("audio", "video", "lyrics", "subtitles"):
+            params.append(file_type)
+        elif media_type in ("audio", "video"):
+            params.append(media_type)
+        if file_category in ("raw", "extract", "convert"):
+            params.append(file_category)
+        params.extend([limit, offset])
+
+        # Validate sort field to prevent SQL injection
+        valid_sort_fields = {
+            "created_at": "f.created_at",
+            "original_filename": "f.original_filename",
+            "file_size": "f.file_size",
+            "duration": "f.duration",
+            "file_type": "f.file_type",
+            "id": "f.id",
+        }
+        sort_column = valid_sort_fields.get(sort_by, "f.created_at")
+        sort_direction = "ASC" if sort_order.lower() == "asc" else "DESC"
+
+        sql = f"""
+            SELECT f.*,
+                   (SELECT COUNT(*) FROM files child WHERE child.ref_id = f.id) as children_count
+            FROM files f
+            WHERE {base}
+            ORDER BY {sort_column} {sort_direction}
+            LIMIT ? OFFSET ?
+        """
+        cursor.execute(sql, params)
+        files = []
+        for row in cursor.fetchall():
+            file_record = self._row_to_file(row)
+            file_record.children_count = row["children_count"] if "children_count" in row.keys() else 0
+            files.append(file_record)
+        conn.close()
+        return files
+
+    def count_parent_files(
+        self,
+        folder_id: Optional[str] = None,
+        search: Optional[str] = None,
+        search_id: Optional[str] = None,
+        file_type: Optional[str] = None,
+        file_category: Optional[str] = None,
+        media_type: Optional[str] = None,
+    ) -> int:
+        """Count parent/original media files.
+
+        Args:
+            folder_id: Filter by folder ID (None for root files without folder)
+            search: Filter by original_filename (LIKE %search%)
+            search_id: Filter by file id (LIKE %search_id%)
+            file_type: Filter by file_type: audio, video, lyrics, subtitles
+            file_category: Filter by file_category: raw, extract, convert
+            media_type: 'audio' or 'video' to only count mergeable media; excludes .srt/.lrc
+        """
+        conn = self._get_conn()
+        cursor = conn.cursor()
+
+        base = "file_category != 'child' AND file_category != 'tts_preview'"
+        if folder_id is not None:
+            base += " AND folder_id = ?"
+        else:
+            base += " AND folder_id IS NULL"
+        if search_id and search_id.strip():
+            base += " AND id LIKE ?"
+        if search and search.strip():
+            base += " AND original_filename LIKE ?"
+        if file_type in ("audio", "video", "lyrics", "subtitles"):
+            base += " AND file_type = ?"
+        elif media_type in ("audio", "video"):
+            base += " AND file_type = ? AND LOWER(original_filename) NOT LIKE '%.srt' AND LOWER(original_filename) NOT LIKE '%.lrc'"
+        if file_category in ("raw", "extract", "convert"):
+            base += " AND file_category = ?"
+
+        params: list = []
+        if folder_id is not None:
+            params.append(folder_id)
+        if search_id and search_id.strip():
+            params.append(f"%{search_id.strip()}%")
+        if search and search.strip():
+            params.append(f"%{search.strip()}%")
+        if file_type in ("audio", "video", "lyrics", "subtitles"):
+            params.append(file_type)
+        elif media_type in ("audio", "video"):
+            params.append(media_type)
+        if file_category in ("raw", "extract", "convert"):
+            params.append(file_category)
+
+        cursor.execute(f"SELECT COUNT(*) FROM files WHERE {base}", params)
+        count = cursor.fetchone()[0]
+        conn.close()
+        return count
+
+    def list_all_parent_files(
+        self,
+        limit: int = 100,
+        offset: int = 0,
+        search: Optional[str] = None,
+        media_type: Optional[str] = None,
+    ) -> List[FileRecord]:
+        """List all parent/original media files across all folders.
+
+        This returns only files that are not children of other files.
+        Includes both audio and video files from ALL folders.
+
+        Args:
+            limit: Maximum number of files to return
+            offset: Offset for pagination
+            search: Filter by original_filename (LIKE %search%)
+            media_type: 'audio' or 'video' to only list mergeable media; excludes .srt/.lrc
+        """
+        conn = self._get_conn()
+        cursor = conn.cursor()
+
+        base = "f.file_category != 'child' AND f.file_category != 'tts_preview'"
+        if search and search.strip():
+            base += " AND f.original_filename LIKE ?"
+        if media_type in ("audio", "video"):
+            base += " AND f.file_type = ? AND LOWER(f.original_filename) NOT LIKE '%.srt' AND LOWER(f.original_filename) NOT LIKE '%.lrc'"
+
+        params: list = []
+        if search and search.strip():
+            params.append(f"%{search.strip()}%")
+        if media_type in ("audio", "video"):
+            params.append(media_type)
+        params.extend([limit, offset])
+
+        sql = f"""
+            SELECT f.*,
+                   (SELECT COUNT(*) FROM files child WHERE child.ref_id = f.id) as children_count
+            FROM files f
+            WHERE {base}
+            ORDER BY f.created_at DESC
+            LIMIT ? OFFSET ?
+        """
+        cursor.execute(sql, params)
+        files = []
+        for row in cursor.fetchall():
+            file_record = self._row_to_file(row)
+            file_record.children_count = row["children_count"] if "children_count" in row.keys() else 0
+            files.append(file_record)
+        conn.close()
+        return files
+
+    def count_all_parent_files(
+        self,
+        search: Optional[str] = None,
+        media_type: Optional[str] = None,
+    ) -> int:
+        """Count all parent/original media files across all folders.
+
+        Args:
+            search: Filter by original_filename (LIKE %search%)
+            media_type: 'audio' or 'video' to only count mergeable media; excludes .srt/.lrc
+        """
+        conn = self._get_conn()
+        cursor = conn.cursor()
+
+        base = "file_category != 'child' AND file_category != 'tts_preview'"
+        if search and search.strip():
+            base += " AND original_filename LIKE ?"
+        if media_type in ("audio", "video"):
+            base += " AND file_type = ? AND LOWER(original_filename) NOT LIKE '%.srt' AND LOWER(original_filename) NOT LIKE '%.lrc'"
+
+        params: list = []
+        if search and search.strip():
+            params.append(f"%{search.strip()}%")
+        if media_type in ("audio", "video"):
+            params.append(media_type)
+
+        cursor.execute(f"SELECT COUNT(*) FROM files WHERE {base}", params)
+        count = cursor.fetchone()[0]
+        conn.close()
+        return count
+
+    # ============== Folder Operations ==============
+
+    def create_folder(self, name: str, parent_id: Optional[str] = None) -> FolderRecord:
+        """Create a new folder.
+
+        Args:
+            name: Folder name
+            parent_id: Parent folder ID (None for root folder)
+        """
+        folder_id = str(uuid.uuid4())[:8]
+        now = datetime.now().isoformat()
+
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO folders (id, name, parent_id, created_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (folder_id, name, parent_id, now),
+        )
+        conn.commit()
+        conn.close()
+
+        return FolderRecord(
+            id=folder_id,
+            name=name,
+            parent_id=parent_id,
+            created_at=now,
+        )
+
+    def get_folder(self, folder_id: str) -> Optional[FolderRecord]:
+        """Get a folder by ID."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT * FROM folders WHERE id = ?
+            """,
+            (folder_id,),
+        )
+        row = cursor.fetchone()
+        conn.close()
+
+        if row:
+            return FolderRecord(
+                id=row["id"],
+                name=row["name"],
+                parent_id=row["parent_id"],
+                created_at=row["created_at"],
+            )
+        return None
+
+    def get_folder_by_name(self, name: str, parent_id: Optional[str] = None) -> Optional[FolderRecord]:
+        """Get a folder by name and parent ID.
+
+        Args:
+            name: Folder name
+            parent_id: Parent folder ID (None for root folders)
+        """
+        conn = self._get_conn()
+        cursor = conn.cursor()
+
+        if parent_id is not None:
+            cursor.execute(
+                """
+                SELECT * FROM folders WHERE name = ? AND parent_id = ?
+                """,
+                (name, parent_id),
+            )
+        else:
+            cursor.execute(
+                """
+                SELECT * FROM folders WHERE name = ? AND parent_id IS NULL
+                """,
+                (name,),
+            )
+        row = cursor.fetchone()
+        conn.close()
+
+        if row:
+            return FolderRecord(
+                id=row["id"],
+                name=row["name"],
+                parent_id=row["parent_id"],
+                created_at=row["created_at"],
+            )
+        return None
+
+    def get_or_create_folder_path(self, path: str, parent_id: Optional[str] = None) -> FolderRecord:
+        """Get or create a folder path (supports nested paths like 'a/b/c').
+
+        Args:
+            path: Folder path (can contain / or \ as separators)
+            parent_id: Starting parent folder ID (None for root)
+
+        Returns:
+            The last folder in the path
+        """
+        # Normalize path separators
+        normalized_path = path.replace("\\", "/")
+        parts = [p.strip() for p in normalized_path.split("/") if p.strip()]
+
+        current_parent_id = parent_id
+        current_folder = None
+
+        for part in parts:
+            # Try to find existing folder
+            existing = self.get_folder_by_name(part, current_parent_id)
+            if existing:
+                current_folder = existing
+                current_parent_id = existing.id
+            else:
+                # Create new folder
+                new_folder = self.create_folder(part, current_parent_id)
+                current_folder = new_folder
+                current_parent_id = new_folder.id
+
+        return current_folder
+
+    def list_folders(self, parent_id: Optional[str] = None) -> List[FolderRecord]:
+        """List folders.
+
+        Args:
+            parent_id: Parent folder ID (None for root folders)
+        """
+        conn = self._get_conn()
+        cursor = conn.cursor()
+
+        if parent_id is not None:
+            cursor.execute(
+                """
+                SELECT * FROM folders WHERE parent_id = ?
+                ORDER BY name
+                """,
+                (parent_id,),
+            )
+        else:
+            cursor.execute(
+                """
+                SELECT * FROM folders WHERE parent_id IS NULL
+                ORDER BY name
+                """
+            )
+        folders = [
+            FolderRecord(
+                id=row["id"],
+                name=row["name"],
+                parent_id=row["parent_id"],
+                created_at=row["created_at"],
+            )
+            for row in cursor.fetchall()
+        ]
+        conn.close()
+        return folders
+
+    def list_all_folders(self) -> List[FolderRecord]:
+        """List all folders."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT * FROM folders ORDER BY name
+            """
+        )
+        folders = [
+            FolderRecord(
+                id=row["id"],
+                name=row["name"],
+                parent_id=row["parent_id"],
+                created_at=row["created_at"],
+            )
+            for row in cursor.fetchall()
+        ]
+        conn.close()
+        return folders
+
+    def update_folder(self, folder_id: str, name: str) -> bool:
+        """Update folder name."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            UPDATE folders SET name = ? WHERE id = ?
+            """,
+            (name, folder_id),
+        )
+        conn.commit()
+        updated = cursor.rowcount > 0
+        conn.close()
+        return updated
+
+    def _get_folder_descendant_ids(self, cursor, folder_id: str) -> set:
+        """Get all descendant folder IDs (children, grandchildren, ...) of a folder."""
+        descendants = set()
+        stack = [folder_id]
+        while stack:
+            fid = stack.pop()
+            cursor.execute(
+                "SELECT id FROM folders WHERE parent_id = ?",
+                (fid,),
+            )
+            for row in cursor.fetchall():
+                child_id = row["id"]
+                if child_id not in descendants:
+                    descendants.add(child_id)
+                    stack.append(child_id)
+        return descendants
+
+    def move_folder(self, folder_id: str, new_parent_id: Optional[str]) -> bool:
+        """Move a folder to a new parent. new_parent_id=None means root.
+        Does not allow moving into self or any descendant (no cycles).
+        """
+        conn = self._get_conn()
+        cursor = conn.cursor()
+
+        folder = self.get_folder(folder_id)
+        if not folder:
+            conn.close()
+            return False
+
+        if new_parent_id is not None:
+            parent = self.get_folder(new_parent_id)
+            if not parent:
+                conn.close()
+                return False
+            # Cannot move into self or any descendant
+            descendants = self._get_folder_descendant_ids(cursor, folder_id)
+            descendants.add(folder_id)
+            if new_parent_id in descendants:
+                conn.close()
+                return False
+
+        cursor.execute(
+            "UPDATE folders SET parent_id = ? WHERE id = ?",
+            (new_parent_id, folder_id),
+        )
+        conn.commit()
+        updated = cursor.rowcount > 0
+        conn.close()
+        return updated
+
+    def delete_folder(self, folder_id: str) -> Tuple[int, int, int, int]:
+        """Delete a folder and all its contents (subfolders and files).
+
+        This method recursively deletes:
+        - All files in the folder and its subfolders (including physical files)
+        - All subfolders
+        - The folder itself
+
+        Returns:
+            Tuple of (deleted_folders_count, deleted_files_count, deleted_asr_history_count, deleted_children_count)
+        """
+        conn = self._get_conn()
+        cursor = conn.cursor()
+
+        deleted_folders = 0
+        deleted_files = 0
+        deleted_history = 0
+        deleted_children = 0
+
+        # Helper function to recursively delete folder contents
+        def delete_folder_recursive(fid: str):
+            nonlocal deleted_folders, deleted_files, deleted_history, deleted_children
+
+            # Get all files in this folder
+            cursor.execute(
+                """
+                SELECT id, file_path FROM files WHERE folder_id = ?
+                """,
+                (fid,),
+            )
+            files = cursor.fetchall()
+
+            # Delete each file (including physical files)
+            for file_row in files:
+                file_id = file_row["id"]
+                file_path = file_row["file_path"]
+
+                # Delete ASR history for this file
+                cursor.execute("DELETE FROM asr_history WHERE file_id = ?", (file_id,))
+                deleted_history += cursor.rowcount
+
+                # Delete physical file
+                full_path = self.get_full_file_path(file_path)
+                if full_path.exists():
+                    try:
+                        full_path.unlink()
+                    except Exception:
+                        pass  # Ignore file deletion errors
+
+                # Delete child files (split/trim/convert results)
+                cursor.execute(
+                    "SELECT id, file_path FROM files WHERE file_category = 'child' and ref_id = ?", (file_id,)
+                )
+                child_files = cursor.fetchall()
+                for child_row in child_files:
+                    child_id = child_row["id"]
+                    child_path = child_row["file_path"]
+
+                    # Delete ASR history for child file
+                    cursor.execute("DELETE FROM asr_history WHERE file_id = ?", (child_id,))
+                    deleted_history += cursor.rowcount
+
+                    # Delete physical child file
+                    if child_path:
+                        full_child_path = self.get_full_file_path(child_path)
+                        if full_child_path.exists():
+                            try:
+                                full_child_path.unlink()
+                            except Exception:
+                                pass  # Ignore file deletion errors
+
+                    # Delete child file reference
+                    cursor.execute("DELETE FROM files WHERE id = ?", (child_id,))
+                    deleted_children += 1
+
+                # Delete file reference
+                cursor.execute("DELETE FROM files WHERE id = ?", (file_id,))
+                deleted_files += 1
+
+            # Get all child folders
+            cursor.execute(
+                """
+                SELECT id FROM folders WHERE parent_id = ?
+                """,
+                (fid,),
+            )
+            child_folders = cursor.fetchall()
+
+            # Recursively delete child folders
+            for folder_row in child_folders:
+                delete_folder_recursive(folder_row["id"])
+
+            # Delete this folder (child folders will be deleted by CASCADE)
+            cursor.execute(
+                """
+                DELETE FROM folders WHERE id = ?
+                """,
+                (fid,),
+            )
+            if cursor.rowcount > 0:
+                deleted_folders += 1
+
+        # Start recursive deletion
+        delete_folder_recursive(folder_id)
+
+        conn.commit()
+        conn.close()
+
+        return deleted_folders, deleted_files, deleted_history, deleted_children
+
+    def move_file_to_folder(self, file_id: str, folder_id: Optional[str] = None) -> bool:
+        """Move a file to a folder.
+
+        Args:
+            file_id: File ID to move
+            folder_id: Target folder ID (None for root)
+        """
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            UPDATE files SET folder_id = ? WHERE id = ?
+            """,
+            (folder_id, file_id),
+        )
+        conn.commit()
+        updated = cursor.rowcount > 0
+        conn.close()
+        return updated
+
+    # ============== File Relationship Operations ==============
+
+    def get_child_files(self, parent_file_id: str) -> List[FileRecord]:
+        """Get all child files of a parent file.
+
+        Args:
+            parent_file_id: Parent file ID
+        """
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT * FROM files WHERE ref_id = ? AND file_category = 'child'
+            ORDER BY created_at
+            """,
+            (parent_file_id,),
+        )
+        files = [self._row_to_file(row) for row in cursor.fetchall()]
+        conn.close()
+        return files
+
+    def get_related_files_by_parent(self, parent_file_id: str) -> List[FileRecord]:
+        """Get all related files of a parent file (file_category != 'child').
+
+        This includes files like extracted audio, converted files, trimmed files, etc.
+
+        Args:
+            parent_file_id: Parent file ID
+        """
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT * FROM files WHERE ref_id = ? AND file_category != 'child'
+            ORDER BY created_at
+            """,
+            (parent_file_id,),
+        )
+        files = [self._row_to_file(row) for row in cursor.fetchall()]
+        conn.close()
+        return files
+
+    def get_parent_file(self, child_file_id: str) -> Optional[FileRecord]:
+        """Get parent file of a child file.
+
+        Args:
+            child_file_id: Child file ID
+        """
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT * FROM files WHERE id = (
+                SELECT ref_id FROM files WHERE id = ?
+            )
+            """,
+            (child_file_id,),
+        )
+        row = cursor.fetchone()
+        conn.close()
+
+        if row:
+            return self._row_to_file(row)
+        return None
+
+    # ============== ASR History Operations ==============
+
+    def add_asr_history(
+        self,
+        file_id: str,
+        text: str,
+        language: str = None,
+        model_name: str = None,
+        source_type: str = None,
+        metadata: dict = None,
+    ) -> str:
+        """Add ASR recognition history."""
+        history_id = str(uuid.uuid4())[:8]
+        now = datetime.now().isoformat()
+
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO asr_history (id, file_id, text, language,
+                                    model_name, source_type, created_at, metadata)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                history_id,
+                file_id,
+                text,
+                language,
+                model_name,
+                source_type,
+                now,
+                json.dumps(metadata or {}),
+            ),
+        )
+        conn.commit()
+        conn.close()
+
+        return history_id
+
+    def get_asr_history(self, history_id: str) -> Optional[dict]:
+        """Get ASR history by ID."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT h.*, f.file_path, f.original_filename
+            FROM asr_history h
+            LEFT JOIN files f ON h.file_id = f.id
+            WHERE h.id = ?
+            """,
+            (history_id,),
+        )
+        row = cursor.fetchone()
+        conn.close()
+
+        if row:
+            return dict(row)
+        return None
+
+    def list_asr_history(self, limit: int = 100, offset: int = 0, filters=None) -> List[dict]:
+        """List ASR history with optional filters."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+
+        where_clauses = []
+        params = []
+
+        if filters:
+            start_date = getattr(filters, "start_date", None) or (
+                filters.get("start_date") if isinstance(filters, dict) else None
+            )
+            end_date = getattr(filters, "end_date", None) or (
+                filters.get("end_date") if isinstance(filters, dict) else None
+            )
+            search_text = getattr(filters, "search_text", None) or (
+                filters.get("search_text") if isinstance(filters, dict) else None
+            )
+
+            if start_date:
+                where_clauses.append("h.created_at >= ?")
+                params.append(start_date)
+
+            if end_date:
+                where_clauses.append("h.created_at <= ?")
+                params.append(end_date)
+
+            if search_text:
+                search_pattern = f"%{search_text}%"
+                where_clauses.append("(f.original_filename LIKE ? OR h.text LIKE ?)")
+                params.extend([search_pattern, search_pattern])
+
+        where_clause = " AND ".join(where_clauses) if where_clauses else "1=1"
+
+        query = f"""
+            SELECT h.*, f.file_path, f.original_filename
+            FROM asr_history h
+            LEFT JOIN files f ON h.file_id = f.id
+            WHERE {where_clause}
+            ORDER BY h.created_at DESC LIMIT ? OFFSET ?
+        """
+
+        params.extend([limit, offset])
+        cursor.execute(query, params)
+        results = [dict(row) for row in cursor.fetchall()]
+        conn.close()
+        return results
+
+    def count_asr_history(self, filters) -> int:
+        """Count total ASR history records with optional filters."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+
+        where_clauses = []
+        params = []
+
+        if filters:
+            start_date = getattr(filters, "start_date", None) or (
+                filters.get("start_date") if isinstance(filters, dict) else None
+            )
+            end_date = getattr(filters, "end_date", None) or (
+                filters.get("end_date") if isinstance(filters, dict) else None
+            )
+            search_text = getattr(filters, "search_text", None) or (
+                filters.get("search_text") if isinstance(filters, dict) else None
+            )
+
+            if start_date:
+                where_clauses.append("h.created_at >= ?")
+                params.append(start_date)
+
+            if end_date:
+                where_clauses.append("h.created_at <= ?")
+                params.append(end_date)
+
+            if search_text:
+                search_pattern = f"%{search_text}%"
+                where_clauses.append("(f.original_filename LIKE ? OR h.text LIKE ?)")
+                params.extend([search_pattern, search_pattern])
+
+        where_clause = " AND ".join(where_clauses) if where_clauses else "1=1"
+
+        query = f"""
+            SELECT COUNT(*)
+            FROM asr_history h
+            LEFT JOIN files f ON h.file_id = f.id
+            WHERE {where_clause}
+        """
+
+        cursor.execute(query, params)
+        count = cursor.fetchone()[0]
+        conn.close()
+        return count
+
+    def delete_asr_history(self, history_id: str) -> bool:
+        """Delete ASR history."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM asr_history WHERE id = ?", (history_id,))
+        conn.commit()
+        conn.close()
+        return True
+
+    def update_asr_history(self, history_id: str, text: str = None, metadata: dict = None) -> bool:
+        """Update ASR history text and/or metadata."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+
+        updates = []
+        params = []
+
+        if text is not None:
+            updates.append("text = ?")
+            params.append(text)
+
+        if metadata is not None:
+            updates.append("metadata = ?")
+            params.append(json.dumps(metadata))
+
+        if not updates:
+            return False
+
+        params.append(history_id)
+        cursor.execute(f"UPDATE asr_history SET {', '.join(updates)} WHERE id = ?", params)
+        conn.commit()
+        conn.close()
+        return True
+
+    def get_asr_history_by_file(self, file_id: str) -> List[dict]:
+        """Get ASR history for a specific file."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT h.*, f.file_path, f.original_filename
+            FROM asr_history h
+            LEFT JOIN files f ON h.file_id = f.id
+            WHERE h.file_id = ?
+            ORDER BY h.created_at DESC
+            """,
+            (file_id,),
+        )
+        results = [dict(row) for row in cursor.fetchall()]
+        conn.close()
+        return results
+
+    def get_latest_valid_asr_history(self, file_id: str) -> Optional[dict]:
+        """Get the latest valid (non-empty text) ASR history for a specific file.
+
+        Args:
+            file_id: The file ID to check
+
+        Returns:
+            The latest valid ASR history dict, or None if no valid history exists
+        """
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT h.*, f.file_path, f.original_filename
+            FROM asr_history h
+            LEFT JOIN files f ON h.file_id = f.id
+            WHERE h.file_id = ? AND h.text IS NOT NULL AND h.text != ''
+            ORDER BY h.created_at DESC
+            LIMIT 1
+            """,
+            (file_id,),
+        )
+        row = cursor.fetchone()
+        conn.close()
+
+        if row:
+            return dict(row)
+        return None
+
+    # ============== TTS Voices Operations ==============
+
+    def list_tts_voices(self) -> List[TtsVoiceRecord]:
+        """List all TTS voices (builtin, cloned, designed), builtin first then by created_at."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT id, name, type, ref_audio_file_id, ref_text, instruct, created_at
+            FROM tts_voices
+            ORDER BY CASE WHEN type = 'builtin' THEN 0 WHEN type = 'designed' THEN 1 ELSE 2 END, created_at ASC
+            """
+        )
+        rows = cursor.fetchall()
+        conn.close()
+        return [
+            TtsVoiceRecord(
+                id=row["id"],
+                name=row["name"],
+                type=row["type"],
+                ref_audio_file_id=row["ref_audio_file_id"],
+                ref_text=row["ref_text"],
+                instruct=row["instruct"] if "instruct" in row.keys() else None,
+                created_at=row["created_at"],
+            )
+            for row in rows
+        ]
+
+    def get_tts_voice(self, voice_id: str) -> Optional[TtsVoiceRecord]:
+        """Get a TTS voice by id."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT id, name, type, ref_audio_file_id, ref_text, instruct, created_at FROM tts_voices WHERE id = ?",
+            (voice_id,),
+        )
+        row = cursor.fetchone()
+        conn.close()
+        if row:
+            return TtsVoiceRecord(
+                id=row["id"],
+                name=row["name"],
+                type=row["type"],
+                ref_audio_file_id=row["ref_audio_file_id"],
+                ref_text=row["ref_text"],
+                instruct=row["instruct"] if "instruct" in row.keys() else None,
+                created_at=row["created_at"],
+            )
+        return None
+
+    def add_tts_voice(
+        self,
+        voice_id: str,
+        name: str,
+        ref_audio_file_id: str,
+        ref_text: Optional[str] = None,
+    ) -> TtsVoiceRecord:
+        """Add a cloned TTS voice. voice_id must be unique (e.g. uuid)."""
+        now = datetime.now().isoformat()
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO tts_voices (id, name, type, ref_audio_file_id, ref_text, instruct, created_at)
+            VALUES (?, ?, 'cloned', ?, ?, NULL, ?)
+            """,
+            (voice_id, name, ref_audio_file_id, ref_text or "", now),
+        )
+        conn.commit()
+        conn.close()
+        return TtsVoiceRecord(
+            id=voice_id,
+            name=name,
+            type="cloned",
+            ref_audio_file_id=ref_audio_file_id,
+            ref_text=ref_text or "",
+            instruct=None,
+            created_at=now,
+        )
+
+    def add_tts_voice_design(
+        self,
+        voice_id: str,
+        name: str,
+        instruct: str,
+    ) -> TtsVoiceRecord:
+        """Add a designed TTS voice (VoiceDesign model). voice_id must be unique."""
+        now = datetime.now().isoformat()
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO tts_voices (id, name, type, ref_audio_file_id, ref_text, instruct, created_at)
+            VALUES (?, ?, 'designed', NULL, NULL, ?, ?)
+            """,
+            (voice_id, name, instruct or "", now),
+        )
+        conn.commit()
+        conn.close()
+        return TtsVoiceRecord(
+            id=voice_id,
+            name=name,
+            type="designed",
+            ref_audio_file_id=None,
+            ref_text=None,
+            instruct=instruct or "",
+            created_at=now,
+        )
+
+    def delete_tts_voice(self, voice_id: str) -> bool:
+        """Delete a TTS voice. Only cloned or designed voices can be deleted. Returns True if deleted."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute("SELECT type FROM tts_voices WHERE id = ?", (voice_id,))
+        row = cursor.fetchone()
+        if not row or row["type"] not in ("cloned", "designed"):
+            conn.close()
+            return False
+        cursor.execute("DELETE FROM tts_voices WHERE id = ?", (voice_id,))
+        deleted = cursor.rowcount > 0
+        conn.commit()
+        conn.close()
+        return deleted
+
+    def count_files_by_tts_voice_id(self, voice_id: str) -> int:
+        """Count files that were generated with this TTS voice (metadata.tts_voice_id)."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT COUNT(*) FROM files WHERE json_extract(metadata, '$.tts_voice_id') = ?",
+            (voice_id,),
+        )
+        count = cursor.fetchone()[0]
+        conn.close()
+        return count
+
+    # ---------- TTS preview texts ----------
+
+    def list_preview_texts(self) -> List[TtsPreviewTextRecord]:
+        """List all TTS preview texts, ordered by sort_order then created_at."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT id, text, sort_order, created_at FROM tts_preview_texts ORDER BY sort_order ASC, created_at ASC"
+        )
+        rows = cursor.fetchall()
+        conn.close()
+        return [
+            TtsPreviewTextRecord(
+                id=row["id"],
+                text=row["text"],
+                sort_order=row["sort_order"] or 0,
+                created_at=row["created_at"] or "",
+            )
+            for row in rows
+        ]
+
+    def get_preview_text(self, preview_text_id: str) -> Optional[TtsPreviewTextRecord]:
+        """Get one preview text by id."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT id, text, sort_order, created_at FROM tts_preview_texts WHERE id = ?",
+            (preview_text_id,),
+        )
+        row = cursor.fetchone()
+        conn.close()
+        if not row:
+            return None
+        return TtsPreviewTextRecord(
+            id=row["id"],
+            text=row["text"],
+            sort_order=row["sort_order"] or 0,
+            created_at=row["created_at"] or "",
+        )
+
+    def add_preview_text(self, text: str, sort_order: int = 0) -> TtsPreviewTextRecord:
+        """Add a preview text. id is generated."""
+        preview_text_id = str(uuid.uuid4())[:12]
+        now = datetime.now().isoformat()
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "INSERT INTO tts_preview_texts (id, text, sort_order, created_at) VALUES (?, ?, ?, ?)",
+            (preview_text_id, text.strip(), sort_order, now),
+        )
+        conn.commit()
+        conn.close()
+        return TtsPreviewTextRecord(id=preview_text_id, text=text.strip(), sort_order=sort_order, created_at=now)
+
+    def update_preview_text(
+        self, preview_text_id: str, text: Optional[str] = None, sort_order: Optional[int] = None
+    ) -> bool:
+        """Update a preview text. Only provided fields are updated."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        updates = []
+        params = []
+        if text is not None:
+            updates.append("text = ?")
+            params.append(text.strip())
+        if sort_order is not None:
+            updates.append("sort_order = ?")
+            params.append(sort_order)
+        if not updates:
+            conn.close()
+            return True
+        params.append(preview_text_id)
+        cursor.execute(
+            f"UPDATE tts_preview_texts SET {', '.join(updates)} WHERE id = ?",
+            params,
+        )
+        updated = cursor.rowcount > 0
+        conn.commit()
+        conn.close()
+        return updated
+
+    def delete_preview_text(self, preview_text_id: str) -> bool:
+        """Delete a preview text. Cascades to tts_voice_preview_files; preview audio files are left in files table."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM tts_preview_texts WHERE id = ?", (preview_text_id,))
+        deleted = cursor.rowcount > 0
+        conn.commit()
+        conn.close()
+        return deleted
+
+    def get_preview_file_id(self, voice_id: str, preview_text_id: str) -> Optional[str]:
+        """Return file_id for (voice_id, preview_text_id) if exists."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT file_id FROM tts_voice_preview_files WHERE voice_id = ? AND preview_text_id = ?",
+            (voice_id, preview_text_id),
+        )
+        row = cursor.fetchone()
+        conn.close()
+        return row["file_id"] if row else None
+
+    def set_preview_file(self, voice_id: str, preview_text_id: str, file_id: str) -> None:
+        """Set or replace the preview file for (voice_id, preview_text_id)."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO tts_voice_preview_files (voice_id, preview_text_id, file_id)
+            VALUES (?, ?, ?)
+            ON CONFLICT(voice_id, preview_text_id) DO UPDATE SET file_id = excluded.file_id
+            """,
+            (voice_id, preview_text_id, file_id),
+        )
+        conn.commit()
+        conn.close()
+
+    def list_preview_files_by_voice(self, voice_id: str) -> List[Tuple[str, str]]:
+        """List (preview_text_id, file_id) for the given voice."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT preview_text_id, file_id FROM tts_voice_preview_files WHERE voice_id = ?",
+            (voice_id,),
+        )
+        rows = cursor.fetchall()
+        conn.close()
+        return [(row["preview_text_id"], row["file_id"]) for row in rows]
+
+    def list_all_preview_status(self) -> List[Tuple[str, str, str]]:
+        """List all (voice_id, preview_text_id, file_id) for preview status API."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute("SELECT voice_id, preview_text_id, file_id FROM tts_voice_preview_files")
+        rows = cursor.fetchall()
+        conn.close()
+        return [(row["voice_id"], row["preview_text_id"], row["file_id"]) for row in rows]
+
+    # ---------- LLM providers ----------
+
+    def list_llm_providers(self) -> List[LlmProviderRecord]:
+        """List all LLM providers."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT id, name, base_url, api_key, api_type, models_json, created_at FROM llm_providers ORDER BY created_at"
+        )
+        rows = cursor.fetchall()
+        conn.close()
+        return [
+            LlmProviderRecord(
+                id=r["id"],
+                name=r["name"],
+                base_url=r["base_url"],
+                api_key=r["api_key"],
+                api_type=r["api_type"],
+                models_json=r["models_json"],
+                created_at=r["created_at"] or "",
+            )
+            for r in rows
+        ]
+
+    def get_llm_provider(self, provider_id: str) -> Optional[LlmProviderRecord]:
+        """Get one LLM provider by id."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT id, name, base_url, api_key, api_type, models_json, created_at FROM llm_providers WHERE id = ?",
+            (provider_id,),
+        )
+        row = cursor.fetchone()
+        conn.close()
+        if not row:
+            return None
+        return LlmProviderRecord(
+            id=row["id"],
+            name=row["name"],
+            base_url=row["base_url"],
+            api_key=row["api_key"],
+            api_type=row["api_type"],
+            models_json=row["models_json"],
+            created_at=row["created_at"] or "",
+        )
+
+    def add_llm_provider(
+        self,
+        name: str,
+        base_url: str,
+        api_key: str,
+        api_type: str,
+        models_json: str,
+    ) -> LlmProviderRecord:
+        """Add an LLM provider. id is generated."""
+        uid = str(uuid.uuid4())
+        created = datetime.now(timezone.utc).isoformat()
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            """INSERT INTO llm_providers (id, name, base_url, api_key, api_type, models_json, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (uid, name, base_url, api_key, api_type, models_json, created),
+        )
+        conn.commit()
+        conn.close()
+        return LlmProviderRecord(
+            id=uid,
+            name=name,
+            base_url=base_url,
+            api_key=api_key,
+            api_type=api_type,
+            models_json=models_json,
+            created_at=created,
+        )
+
+    def update_llm_provider(
+        self,
+        provider_id: str,
+        name: Optional[str] = None,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        api_type: Optional[str] = None,
+        models_json: Optional[str] = None,
+    ) -> bool:
+        """Update an LLM provider. Returns True if updated."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT id, name, base_url, api_key, api_type, models_json FROM llm_providers WHERE id = ?", (provider_id,)
+        )
+        row = cursor.fetchone()
+        if not row:
+            conn.close()
+            return False
+        name = name if name is not None else row["name"]
+        base_url = base_url if base_url is not None else row["base_url"]
+        api_key = api_key if api_key is not None else row["api_key"]
+        api_type = api_type if api_type is not None else row["api_type"]
+        models_json = models_json if models_json is not None else row["models_json"]
+        cursor.execute(
+            """UPDATE llm_providers SET name = ?, base_url = ?, api_key = ?, api_type = ?, models_json = ?
+               WHERE id = ?""",
+            (name, base_url, api_key, api_type, models_json, provider_id),
+        )
+        conn.commit()
+        conn.close()
+        return True
+
+    def delete_llm_provider(self, provider_id: str) -> bool:
+        """Delete an LLM provider. Returns True if deleted."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM llm_providers WHERE id = ?", (provider_id,))
+        deleted = cursor.rowcount > 0
+        conn.commit()
+        conn.close()
+        return deleted
+
+    # ---------- Interpretation (course-based) ----------
+
+    def add_interpretation_item(
+        self,
+        course_id: str,
+        category: str,
+        question: str,
+        answer: str,
+        sentence_index: Optional[int] = None,
+        sentence_text: Optional[str] = None,
+        start_time: Optional[float] = None,
+    ) -> InterpretationItemRecord:
+        """Add one interpretation or Q&A item (category 'interpretation' or 'qa')."""
+        uid = str(uuid.uuid4())
+        created = datetime.now(timezone.utc).isoformat()
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            """INSERT INTO interpretation_items (id, course_id, category, sentence_index, sentence_text, start_time, question, answer, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                uid,
+                course_id,
+                category,
+                sentence_index,
+                sentence_text or "",
+                start_time if start_time is not None else 0.0,
+                question or "",
+                answer or "",
+                created,
+            ),
+        )
+        conn.commit()
+        conn.close()
+        return InterpretationItemRecord(
+            id=uid,
+            course_id=course_id,
+            category=category,
+            sentence_index=sentence_index,
+            sentence_text=sentence_text or "",
+            start_time=start_time if start_time is not None else 0.0,
+            question=question or "",
+            answer=answer or "",
+            created_at=created,
+        )
+
+    def list_interpretation_items(self, course_id: str) -> List[InterpretationItemRecord]:
+        """List interpretation items for a course (interpretation + qa), ordered by sentence_index, start_time, created_at."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            """SELECT id, course_id, category, sentence_index, sentence_text, start_time, question, answer, created_at
+               FROM interpretation_items WHERE course_id = ?
+               ORDER BY COALESCE(sentence_index, 999999), COALESCE(start_time, 0), created_at""",
+            (course_id,),
+        )
+        rows = cursor.fetchall()
+        conn.close()
+        return [
+            InterpretationItemRecord(
+                id=r["id"],
+                course_id=r["course_id"],
+                category=r["category"],
+                sentence_index=r["sentence_index"],
+                sentence_text=r["sentence_text"] or "",
+                start_time=float(r["start_time"]) if r["start_time"] is not None else None,
+                question=r["question"] or "",
+                answer=r["answer"] or "",
+                created_at=r["created_at"] or "",
+            )
+            for r in rows
+        ]
+
+    def update_interpretation_item(
+        self,
+        course_id: str,
+        item_id: str,
+        question: Optional[str] = None,
+        answer: Optional[str] = None,
+    ) -> Optional[InterpretationItemRecord]:
+        """Update interpretation item by id. Only non-None fields are updated."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        if question is not None:
+            cursor.execute(
+                "UPDATE interpretation_items SET question = ? WHERE id = ? AND course_id = ?",
+                (question, item_id, course_id),
+            )
+        if answer is not None:
+            cursor.execute(
+                "UPDATE interpretation_items SET answer = ? WHERE id = ? AND course_id = ?",
+                (answer, item_id, course_id),
+            )
+        conn.commit()
+        cursor.execute(
+            """SELECT id, course_id, category, sentence_index, sentence_text, start_time, question, answer, created_at
+               FROM interpretation_items WHERE id = ? AND course_id = ?""",
+            (item_id, course_id),
+        )
+        row = cursor.fetchone()
+        conn.close()
+        if not row:
+            return None
+        return InterpretationItemRecord(
+            id=row["id"],
+            course_id=row["course_id"],
+            category=row["category"],
+            sentence_index=row["sentence_index"],
+            sentence_text=row["sentence_text"] or "",
+            start_time=float(row["start_time"]) if row["start_time"] is not None else None,
+            question=row["question"] or "",
+            answer=row["answer"] or "",
+            created_at=row["created_at"] or "",
+        )
+
+    def delete_interpretation_item(self, course_id: str, item_id: str) -> bool:
+        """Delete interpretation item by id. Returns True if deleted."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM interpretation_items WHERE id = ? AND course_id = ?", (item_id, course_id))
+        deleted = cursor.rowcount > 0
+        conn.commit()
+        conn.close()
+        return deleted
+
+    def delete_interpretation_items_by_sentence(self, course_id: str, sentence_index: int) -> None:
+        """Delete all interpretation items for a given sentence (e.g. before regenerating)."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "DELETE FROM interpretation_items WHERE course_id = ? AND sentence_index = ?",
+            (course_id, sentence_index),
+        )
+        conn.commit()
+        conn.close()
+
+    # ---------- Course system ----------
+
+    def add_course_set(self, name: str, introduction: str = "") -> CourseSetRecord:
+        """Create a course set."""
+        uid = str(uuid.uuid4())
+        created = datetime.now(timezone.utc).isoformat()
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "INSERT INTO course_sets (id, name, introduction, created_at) VALUES (?, ?, ?, ?)",
+            (uid, name, introduction or "", created),
+        )
+        conn.commit()
+        conn.close()
+        return CourseSetRecord(id=uid, name=name, introduction=introduction or "", created_at=created)
+
+    def list_course_sets(self) -> List[CourseSetRecord]:
+        """List all course sets, ordered by created_at desc."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, name, introduction, created_at FROM course_sets ORDER BY created_at DESC")
+        rows = cursor.fetchall()
+        conn.close()
+        return [
+            CourseSetRecord(
+                id=r["id"],
+                name=r["name"],
+                introduction=r["introduction"] or "",
+                created_at=r["created_at"] or "",
+            )
+            for r in rows
+        ]
+
+    def get_course_set(self, course_set_id: str) -> Optional[CourseSetRecord]:
+        """Get course set by id."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT id, name, introduction, created_at FROM course_sets WHERE id = ?",
+            (course_set_id,),
+        )
+        row = cursor.fetchone()
+        conn.close()
+        if not row:
+            return None
+        return CourseSetRecord(
+            id=row["id"],
+            name=row["name"],
+            introduction=row["introduction"] or "",
+            created_at=row["created_at"] or "",
+        )
+
+    def update_course_set(
+        self, course_set_id: str, name: Optional[str] = None, introduction: Optional[str] = None
+    ) -> Optional[CourseSetRecord]:
+        """Update course set. Only non-None fields are updated."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        if name is not None:
+            cursor.execute("UPDATE course_sets SET name = ? WHERE id = ?", (name, course_set_id))
+        if introduction is not None:
+            cursor.execute(
+                "UPDATE course_sets SET introduction = ? WHERE id = ?",
+                (introduction, course_set_id),
+            )
+        conn.commit()
+        cursor.execute(
+            "SELECT id, name, introduction, created_at FROM course_sets WHERE id = ?",
+            (course_set_id,),
+        )
+        row = cursor.fetchone()
+        conn.close()
+        if not row:
+            return None
+        return CourseSetRecord(
+            id=row["id"],
+            name=row["name"],
+            introduction=row["introduction"] or "",
+            created_at=row["created_at"] or "",
+        )
+
+    def delete_course_set(self, course_set_id: str) -> bool:
+        """Delete course set. Returns True if deleted."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM course_sets WHERE id = ?", (course_set_id,))
+        deleted = cursor.rowcount > 0
+        conn.commit()
+        conn.close()
+        return deleted
+
+    def add_course_directory(
+        self, course_set_id: str, name: str, parent_id: Optional[str] = None
+    ) -> CourseDirectoryRecord:
+        """Create a course directory (root if parent_id is None)."""
+        uid = str(uuid.uuid4())
+        created = datetime.now(timezone.utc).isoformat()
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            """INSERT INTO course_directories (id, course_set_id, parent_id, name, created_at)
+               VALUES (?, ?, ?, ?, ?)""",
+            (uid, course_set_id, parent_id, name, created),
+        )
+        conn.commit()
+        conn.close()
+        return CourseDirectoryRecord(
+            id=uid,
+            course_set_id=course_set_id,
+            parent_id=parent_id,
+            name=name,
+            created_at=created,
+        )
+
+    def list_course_directories(
+        self, course_set_id: str, parent_id: Optional[str] = None
+    ) -> List[CourseDirectoryRecord]:
+        """List direct children of a directory (or roots if parent_id is None)."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        if parent_id is None:
+            cursor.execute(
+                """SELECT id, course_set_id, parent_id, name, created_at
+                   FROM course_directories WHERE course_set_id = ? AND parent_id IS NULL
+                   ORDER BY name""",
+                (course_set_id,),
+            )
+        else:
+            cursor.execute(
+                """SELECT id, course_set_id, parent_id, name, created_at
+                   FROM course_directories WHERE course_set_id = ? AND parent_id = ?
+                   ORDER BY name""",
+                (course_set_id, parent_id),
+            )
+        rows = cursor.fetchall()
+        conn.close()
+        return [
+            CourseDirectoryRecord(
+                id=r["id"],
+                course_set_id=r["course_set_id"],
+                parent_id=r["parent_id"],
+                name=r["name"],
+                created_at=r["created_at"] or "",
+            )
+            for r in rows
+        ]
+
+    def get_course_directory_tree(self, course_set_id: str) -> List[dict]:
+        """Get full directory tree for a course set as nested dicts with 'id', 'name', 'children'."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            """SELECT id, course_set_id, parent_id, name, created_at
+               FROM course_directories WHERE course_set_id = ? ORDER BY name""",
+            (course_set_id,),
+        )
+        rows = cursor.fetchall()
+        conn.close()
+        by_parent: dict = {}
+        for r in rows:
+            pid = r["parent_id"]
+            node = {
+                "id": r["id"],
+                "name": r["name"],
+                "created_at": r["created_at"] or "",
+                "children": [],
+            }
+            by_parent.setdefault(pid, []).append(node)
+
+        def build(pid: Optional[str]) -> List[dict]:
+            nodes = by_parent.get(pid, [])
+            for n in nodes:
+                n["children"] = build(n["id"])
+            return nodes
+
+        return build(None)
+
+    def get_course_directory(self, directory_id: str) -> Optional[CourseDirectoryRecord]:
+        """Get course directory by id."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT id, course_set_id, parent_id, name, created_at FROM course_directories WHERE id = ?",
+            (directory_id,),
+        )
+        row = cursor.fetchone()
+        conn.close()
+        if not row:
+            return None
+        return CourseDirectoryRecord(
+            id=row["id"],
+            course_set_id=row["course_set_id"],
+            parent_id=row["parent_id"],
+            name=row["name"],
+            created_at=row["created_at"] or "",
+        )
+
+    def update_course_directory(
+        self, directory_id: str, name: Optional[str] = None, parent_id: Optional[str] = None
+    ) -> Optional[CourseDirectoryRecord]:
+        """Update course directory."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        if name is not None:
+            cursor.execute("UPDATE course_directories SET name = ? WHERE id = ?", (name, directory_id))
+        if parent_id is not None:
+            cursor.execute(
+                "UPDATE course_directories SET parent_id = ? WHERE id = ?",
+                (parent_id, directory_id),
+            )
+        conn.commit()
+        cursor.execute(
+            "SELECT id, course_set_id, parent_id, name, created_at FROM course_directories WHERE id = ?",
+            (directory_id,),
+        )
+        row = cursor.fetchone()
+        conn.close()
+        if not row:
+            return None
+        return CourseDirectoryRecord(
+            id=row["id"],
+            course_set_id=row["course_set_id"],
+            parent_id=row["parent_id"],
+            name=row["name"],
+            created_at=row["created_at"] or "",
+        )
+
+    def delete_course_directory(self, directory_id: str) -> bool:
+        """Delete course directory. Fails if it has courses (or we cascade - plan says check). Prefer: only allow delete if no courses in this dir."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute("SELECT 1 FROM courses WHERE directory_id = ? LIMIT 1", (directory_id,))
+        if cursor.fetchone():
+            conn.close()
+            return False  # has courses
+        cursor.execute("SELECT 1 FROM course_directories WHERE parent_id = ? LIMIT 1", (directory_id,))
+        if cursor.fetchone():
+            conn.close()
+            return False  # has children
+        cursor.execute("DELETE FROM course_directories WHERE id = ?", (directory_id,))
+        deleted = cursor.rowcount > 0
+        conn.commit()
+        conn.close()
+        return deleted
+
+    def add_course(
+        self,
+        course_set_id: str,
+        directory_id: str,
+        name: str,
+        introduction: str,
+        media_file_ids: List[str],
+        subtitle_file_ids: Optional[List[str]] = None,
+        lyrics_file_ids: Optional[List[str]] = None,
+    ) -> CourseRecord:
+        """Create a course. At least one media_file_id required; subtitle_file_ids (video) or lyrics_file_ids (audio) optional."""
+        if not media_file_ids:
+            raise ValueError("media_file_ids must contain at least one file id")
+        sub_ids = subtitle_file_ids or []
+        lyr_ids = lyrics_file_ids or []
+        uid = str(uuid.uuid4())
+        created = datetime.now(timezone.utc).isoformat()
+        media_id_first = media_file_ids[0]
+        sub_id_first = sub_ids[0] if sub_ids else None
+        lyr_id_first = lyr_ids[0] if lyr_ids else None
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            """INSERT INTO courses (id, course_set_id, directory_id, name, introduction,
+               media_file_id, subtitle_file_id, lyrics_file_id, created_at,
+               media_file_ids, subtitle_file_ids, lyrics_file_ids)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                uid,
+                course_set_id,
+                directory_id,
+                name,
+                introduction or "",
+                media_id_first,
+                sub_id_first,
+                lyr_id_first,
+                created,
+                json.dumps(media_file_ids),
+                json.dumps(sub_ids),
+                json.dumps(lyr_ids),
+            ),
+        )
+        conn.commit()
+        conn.close()
+        return CourseRecord(
+            id=uid,
+            course_set_id=course_set_id,
+            directory_id=directory_id,
+            name=name,
+            introduction=introduction or "",
+            media_file_id=media_id_first,
+            subtitle_file_id=sub_id_first,
+            lyrics_file_id=lyr_id_first,
+            media_file_ids=media_file_ids,
+            subtitle_file_ids=sub_ids,
+            lyrics_file_ids=lyr_ids,
+            created_at=created,
+        )
+
+    def list_courses(
+        self,
+        course_set_id: Optional[str] = None,
+        directory_id: Optional[str] = None,
+    ) -> List[CourseRecord]:
+        """List courses, optionally filtered by course_set_id and/or directory_id."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cols = "id, course_set_id, directory_id, name, introduction, media_file_id, subtitle_file_id, lyrics_file_id, created_at"
+        extra = ", media_file_ids, subtitle_file_ids, lyrics_file_ids"
+        if course_set_id and directory_id:
+            cursor.execute(
+                f"""SELECT {cols}{extra} FROM courses WHERE course_set_id = ? AND directory_id = ?
+                   ORDER BY created_at DESC""",
+                (course_set_id, directory_id),
+            )
+        elif course_set_id:
+            cursor.execute(
+                f"""SELECT {cols}{extra} FROM courses WHERE course_set_id = ? ORDER BY created_at DESC""",
+                (course_set_id,),
+            )
+        elif directory_id:
+            cursor.execute(
+                f"""SELECT {cols}{extra} FROM courses WHERE directory_id = ? ORDER BY created_at DESC""",
+                (directory_id,),
+            )
+        else:
+            cursor.execute(f"""SELECT {cols}{extra} FROM courses ORDER BY created_at DESC""")
+        rows = cursor.fetchall()
+        conn.close()
+        return [_row_to_course_record(r) for r in rows]
+
+    def get_course(self, course_id: str) -> Optional[CourseRecord]:
+        """Get course by id."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            """SELECT id, course_set_id, directory_id, name, introduction,
+               media_file_id, subtitle_file_id, lyrics_file_id, created_at,
+               media_file_ids, subtitle_file_ids, lyrics_file_ids
+               FROM courses WHERE id = ?""",
+            (course_id,),
+        )
+        row = cursor.fetchone()
+        conn.close()
+        if not row:
+            return None
+        return _row_to_course_record(row)
+
+    def update_course(
+        self,
+        course_id: str,
+        name: Optional[str] = None,
+        introduction: Optional[str] = None,
+        directory_id: Optional[str] = None,
+        media_file_ids: Optional[List[str]] = None,
+        subtitle_file_ids: Optional[List[str]] = None,
+        lyrics_file_ids: Optional[List[str]] = None,
+    ) -> Optional[CourseRecord]:
+        """Update course. Only non-None fields are updated. Pass lists to set media/subtitle/lyrics file ids."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        if name is not None:
+            cursor.execute("UPDATE courses SET name = ? WHERE id = ?", (name, course_id))
+        if introduction is not None:
+            cursor.execute("UPDATE courses SET introduction = ? WHERE id = ?", (introduction, course_id))
+        if directory_id is not None:
+            cursor.execute("UPDATE courses SET directory_id = ? WHERE id = ?", (directory_id, course_id))
+        if media_file_ids is not None:
+            first = media_file_ids[0] if media_file_ids else ""
+            cursor.execute(
+                "UPDATE courses SET media_file_id = ?, media_file_ids = ? WHERE id = ?",
+                (first, json.dumps(media_file_ids), course_id),
+            )
+        if subtitle_file_ids is not None:
+            first = subtitle_file_ids[0] if subtitle_file_ids else None
+            cursor.execute(
+                "UPDATE courses SET subtitle_file_id = ?, subtitle_file_ids = ? WHERE id = ?",
+                (first, json.dumps(subtitle_file_ids), course_id),
+            )
+        if lyrics_file_ids is not None:
+            first = lyrics_file_ids[0] if lyrics_file_ids else None
+            cursor.execute(
+                "UPDATE courses SET lyrics_file_id = ?, lyrics_file_ids = ? WHERE id = ?",
+                (first, json.dumps(lyrics_file_ids), course_id),
+            )
+        conn.commit()
+        cursor.execute(
+            """SELECT id, course_set_id, directory_id, name, introduction,
+               media_file_id, subtitle_file_id, lyrics_file_id, created_at,
+               media_file_ids, subtitle_file_ids, lyrics_file_ids
+               FROM courses WHERE id = ?""",
+            (course_id,),
+        )
+        row = cursor.fetchone()
+        conn.close()
+        if not row:
+            return None
+        return _row_to_course_record(row)
+
+    def delete_course(self, course_id: str) -> bool:
+        """Delete course. Returns True if deleted."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM courses WHERE id = ?", (course_id,))
+        deleted = cursor.rowcount > 0
+        conn.commit()
+        conn.close()
+        return deleted
+
+    def get_course_directory_path(self, directory_id: str) -> List[CourseDirectoryRecord]:
+        """Get breadcrumb path from root to directory (inclusive)."""
+        path: List[CourseDirectoryRecord] = []
+        current_id: Optional[str] = directory_id
+        while current_id:
+            d = self.get_course_directory(current_id)
+            if not d:
+                break
+            path.insert(0, d)
+            current_id = d.parent_id
+        return path
+
+
+# ============== Audio Utilities ==============
+
+
+def get_audio_info(file_path: str) -> Optional[Tuple[float, int, int]]:
+    """Get audio file info (duration, sample_rate, channels)."""
+    # Try mutagen first (supports more formats including M4A)
+    try:
+        from mutagen import File as MutagenFile
+
+        audio = MutagenFile(file_path)
+        if audio is not None and hasattr(audio, "info"):
+            duration = getattr(audio.info, "length", None)
+            sample_rate = getattr(audio.info, "sample_rate", None)
+            channels = getattr(audio.info, "channels", None)
+
+            if duration is not None and duration > 0:
+                return (duration, sample_rate or 0, channels or 0)
+    except ImportError:
+        pass
+    except Exception:
+        pass
+
+    # Try soundfile for WAV, FLAC, etc.
+    try:
+        import soundfile as sf
+
+        info = sf.info(file_path)
+        return (info.duration, info.samplerate, info.channels)
+    except Exception:
+        pass
+
+    # Try wave module for WAV files
+    try:
+        with wave.open(file_path, "r") as wav:
+            frames = wav.getnframes()
+            rate = wav.getframerate()
+            channels = wav.getnchannels()
+            duration = frames / float(rate)
+            return (duration, rate, channels)
+    except Exception:
+        pass
+
+    # Fallback: Use ffprobe (more reliable for various formats including M4A)
+    try:
+        import json
+        import subprocess
+
+        cmd = ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", file_path]
+
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        if result.returncode == 0:
+            data = json.loads(result.stdout)
+
+            # Get duration from format
+            duration = None
+            if "format" in data and "duration" in data["format"]:
+                duration = float(data["format"]["duration"])
+
+            # Get sample rate and channels from audio stream
+            sample_rate = 0
+            channels = 0
+
+            if "streams" in data:
+                for stream in data["streams"]:
+                    if stream.get("codec_type") == "audio":
+                        sample_rate = int(stream.get("sample_rate", 0))
+                        channels = int(stream.get("channels", 0))
+                        break
+
+            if duration is not None and duration > 0:
+                return (duration, sample_rate, channels)
+    except Exception:
+        pass
+
+    return None
+
+
+def get_media_metadata(file_path: str) -> dict:
+    """Get comprehensive media metadata (video and audio) using ffprobe.
+
+    Returns:
+        dict with keys:
+        - duration: float (seconds)
+        - sample_rate: int
+        - channels: int
+        - video_width: int
+        - video_height: int
+        - video_codec: str (e.g., 'h264', 'hevc')
+        - frame_rate: float
+        - video_bitrate: str (e.g., '5000k')
+        - audio_codec: str (e.g., 'aac', 'mp3')
+        - audio_bitrate: str (e.g., '192k')
+    """
+    import subprocess
+
+    result = {
+        "duration": None,
+        "sample_rate": None,
+        "channels": None,
+        "video_width": None,
+        "video_height": None,
+        "video_codec": None,
+        "frame_rate": None,
+        "video_bitrate": None,
+        "audio_codec": None,
+        "audio_bitrate": None,
+    }
+
+    try:
+        cmd = ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", file_path]
+        proc_result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        if proc_result.returncode != 0:
+            return result
+
+        data = json.loads(proc_result.stdout)
+
+        if "format" in data:
+            fmt = data["format"]
+            if "duration" in fmt:
+                result["duration"] = float(fmt["duration"])
+
+        if "streams" in data:
+            for stream in data["streams"]:
+                codec_type = stream.get("codec_type", "")
+
+                if codec_type == "video":
+                    result["video_codec"] = stream.get("codec_name")
+                    result["video_width"] = stream.get("width")
+                    result["video_height"] = stream.get("height")
+
+                    if "r_frame_rate" in stream:
+                        try:
+                            num, den = stream["r_frame_rate"].split("/")
+                            if den and int(den) != 0:
+                                result["frame_rate"] = round(int(num) / int(den), 2)
+                        except (ValueError, ZeroDivisionError):
+                            pass
+
+                    if "bit_rate" in stream:
+                        try:
+                            bitrate_k = int(stream["bit_rate"]) // 1000
+                            result["video_bitrate"] = f"{bitrate_k}k"
+                        except (ValueError, TypeError):
+                            pass
+
+                elif codec_type == "audio":
+                    result["audio_codec"] = stream.get("codec_name")
+                    result["sample_rate"] = int(stream.get("sample_rate", 0)) if stream.get("sample_rate") else None
+                    result["channels"] = stream.get("channels")
+
+                    if "bit_rate" in stream:
+                        try:
+                            bitrate_k = int(stream["bit_rate"]) // 1000
+                            result["audio_bitrate"] = f"{bitrate_k}k"
+                        except (ValueError, TypeError):
+                            pass
+
+        return result
+
+    except Exception:
+        return result
+
+
+def is_lossless_audio(file_path: str) -> Optional[bool]:
+    """
+    Check if an audio file is lossless.
+
+    Lossless formats: FLAC, WAV, ALAC (in M4A), AIFF, APE
+    Lossy formats: MP3, AAC, OGG, WMA, Opus
+
+    Args:
+        file_path: Path to the audio file
+
+    Returns:
+        True if lossless, False if lossy, None if unknown
+    """
+    ext = Path(file_path).suffix.lower()
+
+    # Extensions that are always lossless
+    lossless_exts = {".flac", ".wav", ".aiff", ".ape"}
+    if ext in lossless_exts:
+        return True
+
+    # Extensions that are always lossy
+    lossy_exts = {".mp3", ".ogg", ".opus"}
+    if ext in lossy_exts:
+        return False
+
+    # M4A/AAC can be either ALAC (lossless) or AAC (lossy)
+    if ext == ".m4a":
+        try:
+            # Use mutagen to check the codec
+            from mutagen.mp4 import MP4
+
+            audio = MP4(file_path)
+            # Check if it's ALAC (Apple Lossless)
+            if audio.info.codec_descriptor == "alac" or (hasattr(audio.info, "codec") and audio.info.codec == "alac"):
+                return True
+            # Check by codec name
+            codec = getattr(audio.info, "codec", None)
+            if codec and "alac" in codec.lower():
+                return True
+            # Default to False for AAC
+            return False
+        except ImportError:
+            # mutagen not available, try alternative method
+            pass
+        except Exception:
+            pass
+
+        # Fallback: check file header for ALAC atom
+        try:
+            with open(file_path, "rb") as f:
+                content = f.read(1024 * 1024)  # Read first 1MB
+                # ALAC files contain "alac" in their header
+                if b"alac" in content.lower():
+                    return True
+        except Exception:
+            pass
+
+        # Default to lossy for M4A if we can't determine
+        return False
+
+    # WMA can be lossless or lossy - check codec
+    if ext == ".wma":
+        try:
+            from mutagen.asf import ASF
+
+            audio = ASF(file_path)
+            codec = audio.info.codec_description if hasattr(audio.info, "codec_description") else ""
+            if "lossless" in codec.lower():
+                return True
+            return False
+        except Exception:
+            pass
+        return False
+
+    # Unknown format
+    return None
+
+
+def get_audio_bitrate(file_path: str) -> Optional[str]:
+    """
+    Get the bitrate of an audio file.
+
+    Args:
+        file_path: Path to the audio file
+
+    Returns:
+        Bitrate string (e.g., "128k", "320k") or None if unknown
+    """
+    try:
+        from mutagen import File as MutagenFile
+
+        audio = MutagenFile(file_path)
+        if audio is None:
+            return None
+
+        # Get bitrate info
+        if hasattr(audio.info, "bitrate"):
+            bitrate = audio.info.bitrate
+            if bitrate:
+                # Convert to kbps
+                bitrate_k = bitrate // 1000
+                return f"{bitrate_k}k"
+    except ImportError:
+        # mutagen not available
+        pass
+    except Exception:
+        # Other errors
+        pass
+
+    return None
+
+
+# Audio format definitions
+AUDIO_FORMATS = {
+    "WAV": {
+        "ext": ".wav",
+        "mime": "audio/wav",
+        "lossless": True,
+        "description": "WAV (无损)",
+    },
+    "FLAC": {
+        "ext": ".flac",
+        "mime": "audio/flac",
+        "lossless": True,
+        "description": "FLAC (无损)",
+    },
+    "MP3": {
+        "ext": ".mp3",
+        "mime": "audio/mpeg",
+        "lossless": False,
+        "description": "MP3 (有损)",
+    },
+    "M4A": {
+        "ext": ".m4a",
+        "mime": "audio/mp4",
+        "lossless": False,  # Default to AAC (lossy)
+        "description": "M4A/AAC (有损)",
+    },
+    "OGG": {
+        "ext": ".ogg",
+        "mime": "audio/ogg",
+        "lossless": False,
+        "description": "OGG Vorbis (有损)",
+    },
+}
+
+
+def convert_audio_format(
+    file_path: str,
+    target_format: str,
+    output_dir: str = None,
+    bitrate: str = "192k",
+    custom_filename: str = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Convert audio file to a different format.
+
+    Args:
+        file_path: Path to source audio file
+        target_format: Target format (WAV, FLAC, MP3, M4A, OGG)
+        output_dir: Directory for output file (default: same as input)
+        bitrate: Bitrate for lossy formats (default: 192k)
+        custom_filename: Custom filename without extension (default: source filename)
+
+    Returns:
+        Tuple of (output_path, error_message)
+        - If successful: (output_path, None)
+        - If failed: (None, error_message)
+    """
+    import subprocess
+
+    if target_format not in AUDIO_FORMATS:
+        return None, f"不支持的目标格式：{target_format}"
+
+    source_path = Path(file_path)
+    if not source_path.exists():
+        return None, f"源文件不存在：{file_path}"
+
+    output_path = Path(output_dir or source_path.parent)
+    output_path.mkdir(parents=True, exist_ok=True)
+
+    # Generate output filename
+    format_info = AUDIO_FORMATS[target_format]
+    if custom_filename:
+        output_filename = f"{custom_filename}{format_info['ext']}"
+    else:
+        output_filename = f"{source_path.stem}{format_info['ext']}"
+    output_path = output_path / output_filename
+
+    try:
+        # Check if ffmpeg is available
+        result = subprocess.run(
+            ["ffmpeg", "-version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if result.returncode != 0:
+            return None, "ffmpeg 未安装或不可用"
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return None, "ffmpeg 未安装或不可用"
+
+    # Build ffmpeg command
+    cmd = ["ffmpeg", "-y", "-i", str(source_path)]
+
+    # Add format-specific options
+    if target_format in ["WAV"]:
+        cmd.extend(["-c:a", "pcm_s16le"])
+    elif target_format in ["FLAC"]:
+        cmd.extend(["-c:a", "flac"])
+    elif target_format in ["MP3"]:
+        cmd.extend(["-c:a", "libmp3lame", "-b:a", bitrate])
+    elif target_format in ["M4A"]:
+        cmd.extend(["-c:a", "aac", "-b:a", bitrate])
+    elif target_format in ["OGG"]:
+        cmd.extend(["-c:a", "libvorbis", "-b:a", bitrate])
+
+    cmd.append(str(output_path))
+
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=300,  # 5 minute timeout
+        )
+        if result.returncode != 0:
+            return None, f"转换失败：{result.stderr}"
+
+        if not output_path.exists():
+            return None, "转换完成但文件未生成"
+
+        return str(output_path), None
+
+    except subprocess.TimeoutExpired:
+        return None, "转换超时"
+    except Exception as e:
+        return None, f"转换失败：{str(e)}"
+
+
+def get_format_conversion_warning(
+    source_is_lossless: Optional[bool],
+    target_format: str,
+) -> Tuple[bool, str]:
+    """
+    Get warning message for format conversion.
+
+    Args:
+        source_is_lossless: Whether source file is lossless (None if unknown)
+        target_format: Target format name
+
+    Returns:
+        Tuple of (has_warning, warning_message)
+    """
+    if target_format not in AUDIO_FORMATS:
+        return False, ""
+
+    target_lossless = AUDIO_FORMATS[target_format]["lossless"]
+
+    # Lossy to Lossless conversion
+    if source_is_lossless is False and target_lossless:
+        return (
+            True,
+            "⚠️ 警告：从有损格式转换为无损格式不会提升音质，文件体积会增大但音质保持不变。",
+        )
+
+    # Lossless to Lossy conversion
+    if source_is_lossless is True and not target_lossless:
+        return (
+            True,
+            "⚠️ 警告：从无损格式转换为有损格式会导致音质下降，此操作不可逆。",
+        )
+
+    # Unknown source quality
+    if source_is_lossless is None:
+        return (
+            True,
+            "⚠️ 注意：无法确定源文件的音质类型，转换可能导致意外的音质变化。",
+        )
+
+    # Same quality type (lossy->lossy or lossless->lossless)
+    if source_is_lossless == target_lossless:
+        if target_lossless:
+            return (
+                False,
+                "✓ 无损格式之间的转换不会损失音质。",
+            )
+        else:
+            return (
+                True,
+                "⚠️ 注意：有损格式之间的转换可能会累积音质损失。",
+            )
+
+    return False, ""
+
+
+def _quietest_sample_in_range(
+    energy: np.ndarray,
+    hop_length: int,
+    frame_length: int,
+    sample_lo: int,
+    sample_hi: int,
+) -> int:
+    """Pick sample index in [sample_lo, sample_hi] where RMS energy is lowest (best effort pause)."""
+    if sample_hi <= sample_lo:
+        return int(sample_lo)
+    f0 = max(0, sample_lo // hop_length)
+    f1 = min(len(energy) - 1, sample_hi // hop_length)
+    if f1 < f0:
+        return int((sample_lo + sample_hi) // 2)
+    rel = int(np.argmin(energy[f0 : f1 + 1]))
+    fi = f0 + rel
+    cand = fi * hop_length + frame_length // 2
+    return int(np.clip(cand, sample_lo, sample_hi))
+
+
+def _refine_split_points_for_max_duration(
+    split_points: List[int],
+    total_samples: int,
+    sr: int,
+    max_segment_duration: float,
+    *,
+    energy: np.ndarray | None = None,
+    hop_length: int | None = None,
+    frame_length: int | None = None,
+    snap_search_sec: float = 2.5,
+) -> List[int]:
+    """Insert boundaries so no segment exceeds max_segment_duration.
+
+    When ``energy``/hop/frame are given, forced cuts (needed after long speech without silence)
+    snap backward by up to ``snap_search_sec`` to the quietest RMS window instead of a hard
+    mid-utterance cut.
+    """
+    if max_segment_duration <= 0 or total_samples <= 0:
+        return split_points
+    max_samples = int(max_segment_duration * float(sr))
+    if max_samples < 1:
+        return split_points
+    snap_samples = int(max(0.0, snap_search_sec) * float(sr))
+    use_snap = (
+        energy is not None
+        and hop_length is not None
+        and frame_length is not None
+        and len(energy) > 0
+        and snap_samples > 0
+    )
+    pts = sorted({int(p) for p in split_points if 0 <= p <= total_samples})
+    if len(pts) < 2:
+        return [0, total_samples]
+    if pts[0] != 0:
+        pts.insert(0, 0)
+    if pts[-1] != total_samples:
+        pts.append(total_samples)
+    refined: List[int] = [0]
+    for j in range(len(pts) - 1):
+        seg_end = pts[j + 1]
+        pos = pts[j]
+        while seg_end - pos > max_samples:
+            nominal = pos + max_samples
+            if use_snap:
+                sample_lo = max(pos + 1, nominal - snap_samples)
+                sample_hi = nominal
+                split_at = _quietest_sample_in_range(
+                    energy, hop_length, frame_length, sample_lo, sample_hi
+                )
+            else:
+                split_at = nominal
+            refined.append(split_at)
+            pos = split_at
+        refined.append(seg_end)
+    out: List[int] = []
+    for p in refined:
+        if not out or p > out[-1]:
+            out.append(p)
+    return out
+
+
+def split_audio_by_silence(
+    file_path: str,
+    min_segment_duration: float = 30.0,
+    max_segment_duration: float = 300.0,
+    silence_threshold_db: float = -35.0,
+    min_silence_duration: float = 0.5,
+    output_dir: str | None = None,
+    output_format: str | None = None,
+    snap_search_sec: float = 2.5,
+) -> List[str]:
+    """
+    Split audio file at silence points to avoid cutting speech.
+
+    Args:
+        file_path: Path to audio file
+        min_segment_duration: Minimum duration for each segment (seconds)
+        max_segment_duration: Maximum duration for each segment (seconds)
+        silence_threshold_db: Threshold for silence detection (dB)
+        min_silence_duration: Minimum silence duration to consider as split point
+        output_dir: Directory for output files (default: same as input)
+        output_format: Output format (e.g., "wav", "mp3", "flac", "m4a"). If None, keeps original format.
+        snap_search_sec: When forcing a cut at max duration, search this many seconds backward
+            for the lowest-energy point (reduces cutting through the middle of a phrase).
+
+    Returns:
+        List of paths to split audio files
+    """
+    import librosa
+    import soundfile as sf
+
+    # Determine output format
+    source_ext = Path(file_path).suffix.lower()
+    if output_format is None:
+        # Keep original format
+        output_ext = source_ext
+    else:
+        output_ext = f".{output_format.lower()}"
+
+    # Format mapping for soundfile (some formats need special handling)
+    sf_supported = {".wav", ".flac", ".ogg", ".aiff"}
+    needs_ffmpeg = output_ext not in sf_supported
+
+    # Load audio
+    y, sr = librosa.load(file_path, sr=None, mono=True)
+    total_duration = len(y) / sr
+
+    # If file is short enough, don't split
+    if total_duration <= max_segment_duration:
+        return [file_path]
+
+    out_dir = Path(output_dir or FILES_DIR)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Convert dB threshold to amplitude
+    silence_threshold = 10 ** (silence_threshold_db / 20)
+
+    # Find silence regions
+    # Use energy-based detection
+    frame_length = int(sr * 0.025)  # 25ms frames
+    hop_length = int(sr * 0.010)  # 10ms hop
+
+    # Calculate RMS energy for each frame
+    energy = librosa.feature.rms(y=y, frame_length=frame_length, hop_length=hop_length)[0]
+
+    # Find silent frames
+    silent_frames = energy < silence_threshold * np.max(energy)
+
+    # Find silence boundaries
+    silence_starts = []
+    silence_ends = []
+
+    in_silence = False
+    silence_start_frame = 0
+
+    for i, is_silent in enumerate(silent_frames):
+        if is_silent and not in_silence:
+            in_silence = True
+            silence_start_frame = i
+        elif not is_silent and in_silence:
+            in_silence = False
+            silence_duration = (i - silence_start_frame) * hop_length / sr
+            if silence_duration >= min_silence_duration:
+                silence_starts.append(silence_start_frame * hop_length)
+                silence_ends.append(i * hop_length)
+
+    # Determine split points
+    split_points = [0]
+    current_position = 0
+
+    for silence_start, silence_end in zip(silence_starts, silence_ends):
+        silence_center = (silence_start + silence_end) // 2
+        segment_duration = (silence_center - current_position) / sr
+
+        # Check if we need to split
+        if segment_duration >= max_segment_duration:
+            # Force split at silence center
+            split_points.append(silence_center)
+            current_position = silence_center
+        elif segment_duration >= min_segment_duration:
+            # Good point to split
+            split_points.append(silence_center)
+            current_position = silence_center
+
+    # Add end point
+    split_points.append(len(y))
+
+    # If no good split points found, split evenly (last resort)
+    if len(split_points) <= 2:
+        num_segments = int(np.ceil(total_duration / max_segment_duration))
+        segment_length = len(y) // num_segments
+        split_points = [i * segment_length for i in range(num_segments + 1)]
+        split_points[-1] = len(y)
+
+    # Silence-based points can leave spans >> max when speech runs long without gaps
+    split_points = _refine_split_points_for_max_duration(
+        split_points,
+        len(y),
+        sr,
+        max_segment_duration,
+        energy=energy,
+        hop_length=hop_length,
+        frame_length=frame_length,
+        snap_search_sec=snap_search_sec,
+    )
+
+    # Create output files
+    output_files = []
+    base_name = Path(file_path).stem
+
+    for i in range(len(split_points) - 1):
+        start = split_points[i]
+        end = split_points[i + 1]
+
+        segment = y[start:end]
+        segment_duration = len(segment) / sr
+
+        # Skip very short segments
+        if segment_duration < min_segment_duration / 2:
+            continue
+
+        # First write as WAV (intermediate format)
+        temp_wav = out_dir / f"{base_name}_part{i + 1}_temp.wav"
+        sf.write(str(temp_wav), segment, sr)
+
+        segment_out = out_dir / f"{base_name}_part{i + 1}{output_ext}"
+
+        # If output format is supported by soundfile, use it directly
+        if output_ext in sf_supported:
+            sf.write(str(segment_out), segment, sr)
+            temp_wav.unlink(missing_ok=True)
+        else:
+            # Use ffmpeg for other formats
+            import subprocess
+
+            try:
+                result = subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-y",
+                        "-i",
+                        str(temp_wav),
+                        "-c:a",
+                        "copy" if output_ext == ".m4a" else "default",
+                        str(segment_out),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                if result.returncode != 0:
+                    # Fallback: just keep as WAV
+                    segment_out = temp_wav
+                else:
+                    temp_wav.unlink(missing_ok=True)
+            except Exception:
+                # Fallback: keep as WAV
+                segment_out = temp_wav
+
+        output_files.append(str(segment_out))
+
+    return output_files
+
+
+# ============== Long Audio Processing Utilities ==============
+
+# Maximum duration for audio segments (10 minutes = 600 seconds)
+MAX_AUDIO_SEGMENT_DURATION = 60.0
+
+
+def split_long_audio(
+    db: DatabaseManager, file_id: str, file_record: FileRecord, max_duration: float | None, file_path_to_split: str
+) -> List[FileRecord]:
+    """Check if audio file exceeds max duration and split if needed.
+
+    Args:
+        db: Database manager instance
+        file_id: ID of the audio file to check
+        max_duration: Maximum duration in seconds (default: 600 = 10 minutes)
+        audio_file_path: Optional path to actual audio file (for video files where audio is extracted)
+
+    Returns:
+        Tuple of (was_split, child_files, message)
+        - was_split: True if the file was split or already has children
+        - child_files: List of child file records (empty if no split needed)
+        - message: Status message
+    """
+    if max_duration is None:
+        max_duration = MAX_AUDIO_SEGMENT_DURATION
+
+    # Check if children already exist
+    existing_children = db.get_child_files(file_id)
+    if existing_children and len(existing_children) > 0:
+        return existing_children
+
+    # Need to split the file
+
+    try:
+        original_ext = Path(file_record.original_filename).suffix.lower()
+        min_seg = min(30.0, max(max_duration * 0.5, 1.0))
+        output_files = split_audio_by_silence(
+            file_path_to_split,
+            min_segment_duration=min_seg,
+            max_segment_duration=max_duration,
+            output_dir=str(FILES_DIR),
+            output_format=original_ext.lstrip(".") if original_ext else None,
+        )
+
+        # Add child files to database
+        child_files = []
+        for output_path in output_files:
+            new_file = db.add_file(
+                source_path=output_path,
+                file_type="audio",
+                file_category="child",
+                ref_id=file_id,
+            )
+            child_files.append(new_file)
+
+        return child_files
+
+    except Exception as e:
+        raise e
+
+
+def merge_asr_results(
+    db: DatabaseManager,
+    child_files: List[FileRecord],
+) -> Tuple[str, List[dict]]:
+    """Merge ASR results from child files in order.
+
+    Args:
+        db: Database manager instance
+        child_files: List of child file records (should be in order)
+
+    Returns:
+        Tuple of (merged_text, results_list)
+        - merged_text: Combined text from all child files
+        - results_list: List of individual results with metadata
+    """
+    results = []
+    text_parts = []
+
+    for child in child_files:
+        # Get the latest valid ASR history for this child
+        history = db.get_latest_valid_asr_history(child.id)
+
+        if history:
+            text = history.get("text", "")
+            if text:
+                text_parts.append(text)
+                results.append(
+                    {
+                        "file_id": child.id,
+                        "original_filename": child.original_filename,
+                        "duration": child.duration,
+                        "text": text,
+                        "history_id": history.get("id"),
+                        "created_at": history.get("created_at"),
+                    }
+                )
+            else:
+                results.append(
+                    {
+                        "file_id": child.id,
+                        "original_filename": child.original_filename,
+                        "duration": child.duration,
+                        "text": "",
+                        "history_id": history.get("id"),
+                        "error": "识别结果为空",
+                    }
+                )
+        else:
+            results.append(
+                {
+                    "file_id": child.id,
+                    "original_filename": child.original_filename,
+                    "duration": child.duration,
+                    "text": "",
+                    "error": "无识别记录",
+                }
+            )
+
+    merged_text = "\n".join(text_parts)
+    return merged_text, results
+
+
+def trim_audio(
+    file_path: str,
+    start_time: float,
+    end_time: float,
+    output_dir: str = None,
+    output_format: str = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Trim audio file to specified time range.
+
+    Args:
+        file_path: Path to source audio file
+        start_time: Start time in seconds
+        end_time: End time in seconds
+        output_dir: Directory for output file (default: same as input)
+        output_format: Output format (e.g., "wav", "mp3", "flac"). If None, keeps original format.
+
+    Returns:
+        Tuple of (output_path, error_message)
+        - If successful: (output_path, None)
+        - If failed: (None, error_message)
+    """
+    import subprocess
+
+    source_path = Path(file_path)
+    if not source_path.exists():
+        return None, f"源文件不存在：{file_path}"
+
+    # Determine output format
+    source_ext = source_path.suffix.lower()
+    if output_format is None:
+        output_ext = source_ext
+    else:
+        output_ext = f".{output_format.lower()}"
+
+    output_dir = Path(output_dir or FILES_DIR)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # Generate output filename
+    base_name = source_path.stem
+    output_filename = f"{base_name}_trimmed_{start_time:.0f}-{end_time:.0f}{output_ext}"
+    output_path = output_dir / output_filename
+
+    try:
+        # Check if ffmpeg is available
+        result = subprocess.run(
+            ["ffmpeg", "-version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if result.returncode != 0:
+            return None, "ffmpeg 未安装或不可用"
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return None, "ffmpeg 未安装或不可用"
+
+    # Build ffmpeg command for trimming
+    duration = end_time - start_time
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(source_path),
+        "-ss",
+        str(start_time),
+        "-t",
+        str(duration),
+        "-c",
+        "copy",  # Use stream copy for fast trimming (no re-encoding)
+        str(output_path),
+    ]
+
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+        # If stream copy fails (e.g., for formats that don't support it), try re-encoding
+        if result.returncode != 0:
+            # Determine codec based on output format
+            codec_map = {
+                ".mp3": ["-c:a", "libmp3lame", "-b:a", "192k"],
+                ".wav": ["-c:a", "pcm_s16le"],
+                ".flac": ["-c:a", "flac"],
+                ".m4a": ["-c:a", "aac", "-b:a", "192k"],
+                ".ogg": ["-c:a", "libvorbis", "-b:a", "192k"],
+            }
+
+            codec_args = codec_map.get(output_ext, [])
+
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-i",
+                str(source_path),
+                "-ss",
+                str(start_time),
+                "-t",
+                str(duration),
+                *codec_args,
+                str(output_path),
+            ]
+
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=300,  # 5 minute timeout for re-encoding
+            )
+
+            if result.returncode != 0:
+                return None, f"剪切失败：{result.stderr}"
+
+        if not output_path.exists():
+            return None, "剪切完成但文件未生成"
+
+        return str(output_path), None
+
+    except subprocess.TimeoutExpired:
+        return None, "剪切超时"
+    except Exception as e:
+        return None, f"剪切失败：{str(e)}"
+
+
+# ============== Global Instance ==============
+
+db: Optional[DatabaseManager] = None
+
+
+def get_db() -> DatabaseManager:
+    """Get or create database manager instance."""
+    global db
+    if db is None:
+        db = DatabaseManager()
+    return db

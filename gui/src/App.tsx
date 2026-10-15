@@ -1,0 +1,49 @@
+import { Routes, Route } from 'react-router-dom'
+import Layout from './components/Layout'
+import Home from './pages/Home'
+import FileManager from './pages/FileManager'
+import FileDetail from './pages/FileDetail'
+import ChildFileDetail from './pages/ChildFileDetail'
+import HelpCenter from './pages/HelpCenter'
+import OfflineASR from './pages/OfflineASR'
+import OfflineTTS from './pages/OfflineTTS'
+import Realtime from './pages/Realtime'
+import History from './pages/History'
+import MediaMerge from './pages/MediaMerge'
+import VoiceManagement from './pages/VoiceManagement'
+import VoicePreview from './pages/VoicePreview'
+import LlmManagement from './pages/LlmManagement'
+import Interpretation from './pages/Interpretation'
+import Study from './pages/Study'
+import CourseManagement from './pages/CourseManagement'
+import TranslateLyrics from './pages/TranslateLyrics'
+import DubFromFile from './pages/DubFromFile'
+import About from './pages/About'
+
+export default function App() {
+  return (
+    <Routes>
+      <Route path="/" element={<Layout />}>
+        <Route index path="/" element={<Home />} />
+        <Route path="/courses" element={<CourseManagement />} />
+        <Route path="/files" element={<FileManager />} />
+        <Route path="/files/translate/:fileId" element={<TranslateLyrics />} />
+        <Route path="/files/dub/:fileId" element={<DubFromFile />} />
+        <Route path="/files/child/:fileId" element={<ChildFileDetail />} />
+        <Route path="/files/:fileId" element={<FileDetail />} />
+        <Route path="/merge" element={<MediaMerge />} />
+        <Route path="/help" element={<HelpCenter />} />
+        <Route path="/offline" element={<OfflineASR />} />
+        <Route path="/offline-tts" element={<OfflineTTS />} />
+        <Route path="/voices" element={<VoiceManagement />} />
+        <Route path="/voice-preview" element={<VoicePreview />} />
+        <Route path="/llm" element={<LlmManagement />} />
+        <Route path="/interpretation" element={<Interpretation />} />
+        <Route path="/study/:courseId" element={<Study />} />
+        <Route path="/realtime" element={<Realtime />} />
+        <Route path="/history" element={<History />} />
+        <Route path="/about" element={<About />} />
+      </Route>
+    </Routes>
+  )
+}

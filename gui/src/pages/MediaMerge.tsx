@@ -1,0 +1,673 @@
+import { useState, useEffect, useCallback } from 'react'
+import { useNavigate } from 'react-router-dom'
+import { Button, Card, Table, message, Progress, Modal, Input, Select, Checkbox, Space, Tag, Tooltip, Badge } from 'antd'
+import { ArrowUpOutlined, ArrowDownOutlined, DeleteOutlined, PlusOutlined, PlayCircleOutlined, StopOutlined, SearchOutlined, FileOutlined, FolderOpenOutlined, RightOutlined } from '@ant-design/icons'
+import { fileApi, mergeApi, MergeRequest } from '../services/api'
+import type { FileRecord } from '../types'
+
+const { Option } = Select
+
+interface SelectedFile extends FileRecord {
+  order: number
+}
+
+interface MergeTask {
+  taskId: string
+  status: 'pending' | 'processing' | 'completed' | 'failed' | 'cancelled'
+  progress: number
+  message: string
+  outputFileId?: string
+  output_file_id?: string  // API 返回 snake_case
+}
+
+const MERGE_PAGE_SIZE = 20
+
+export default function MediaMerge() {
+  const navigate = useNavigate()
+  const [files, setFiles] = useState<FileRecord[]>([])
+  const [filesTotal, setFilesTotal] = useState(0)
+  const [filesPage, setFilesPage] = useState(1)
+  const [filesLoading, setFilesLoading] = useState(false)
+  const [selectedFiles, setSelectedFiles] = useState<SelectedFile[]>([])
+  const [loading, setLoading] = useState(false)
+  const [mergeTask, setMergeTask] = useState<MergeTask | null>(null)
+  const [isMerging, setIsMerging] = useState(false)
+  const [supportedFormats, setSupportedFormats] = useState<{ audio: string[]; video: string[] }>({ audio: [], video: [] })
+  
+  // 可选文件：搜索与类型过滤（合并时只能选一种：音频或视频；后端会排除歌词/字幕）
+  const [searchKeyword, setSearchKeyword] = useState('')
+  const [searchInput, setSearchInput] = useState('')
+  const [mediaTypeFilter, setMediaTypeFilter] = useState<'audio' | 'video'>('video')
+  
+  // 合并选项
+  const [outputFormat, setOutputFormat] = useState<string | undefined>()
+  const [outputFilename, setOutputFilename] = useState('')
+  const [reencode, setReencode] = useState(false)
+  const [preserveQuality, setPreserveQuality] = useState(true)
+  
+  // 子文件相关状态
+  const [selectedParentFile, setSelectedParentFile] = useState<FileRecord | null>(null)
+  const [childFiles, setChildFiles] = useState<FileRecord[]>([])
+  const [childFilesLoading, setChildFilesLoading] = useState(false)
+
+  // 获取文件列表（支持搜索、类型过滤、分页；类型过滤时后端会排除 .srt/.lrc）
+  const fetchFiles = useCallback(async (page: number = 1) => {
+    setFilesLoading(true)
+    try {
+      const response = await fileApi.getAllParents(page, MERGE_PAGE_SIZE, {
+        search: searchKeyword.trim() || undefined,
+        media_type: mediaTypeFilter,
+      })
+      setFiles(response.items)
+      setFilesTotal(response.total)
+      setFilesPage(page)
+    } catch (error) {
+      message.error('获取文件列表失败')
+    } finally {
+      setFilesLoading(false)
+    }
+  }, [searchKeyword, mediaTypeFilter])
+
+  // 获取支持的格式
+  const fetchSupportedFormats = useCallback(async () => {
+    try {
+      const formats = await mergeApi.getSupportedFormats()
+      setSupportedFormats({
+        audio: formats.audio.extensions,
+        video: formats.video.extensions
+      })
+    } catch (error) {
+      console.error('获取支持格式失败', error)
+    }
+  }, [])
+
+  useEffect(() => {
+    fetchFiles(1)
+  }, [fetchFiles])
+
+  // 切换媒体类型时，从已选列表中移除不匹配类型的文件
+  useEffect(() => {
+    setSelectedFiles(prev =>
+      prev.filter(f => getFileType(f.original_filename) === mediaTypeFilter).map((f, i) => ({ ...f, order: i }))
+    )
+  }, [mediaTypeFilter])
+
+  useEffect(() => {
+    fetchSupportedFormats()
+  }, [fetchSupportedFormats])
+
+  // 获取子文件
+  const fetchChildFiles = useCallback(async (parentId: string) => {
+    setChildFilesLoading(true)
+    try {
+      const children = await fileApi.getChildren(parentId, 'child')
+      setChildFiles(children)
+    } catch (error) {
+      console.error('获取子文件失败', error)
+      setChildFiles([])
+    } finally {
+      setChildFilesLoading(false)
+    }
+  }, [])
+
+  // 点击原始文件，显示子文件
+  const handleSelectParentFile = async (file: FileRecord) => {
+    if (selectedParentFile?.id === file.id) {
+      setSelectedParentFile(null)
+      setChildFiles([])
+    } else {
+      setSelectedParentFile(file)
+      await fetchChildFiles(file.id)
+    }
+  }
+
+  // 轮询合并进度
+  useEffect(() => {
+    if (!mergeTask?.taskId || !isMerging) return
+
+    const interval = setInterval(async () => {
+      try {
+        const progress = await mergeApi.getProgress(mergeTask.taskId)
+        setMergeTask(prev => prev ? { ...prev, ...progress } : null)
+
+        if (progress.status === 'completed') {
+          setIsMerging(false)
+          message.success('合并完成！')
+          clearInterval(interval)
+        } else if (progress.status === 'failed') {
+          setIsMerging(false)
+          message.error(`合并失败: ${progress.error}`)
+          clearInterval(interval)
+        } else if (progress.status === 'cancelled') {
+          setIsMerging(false)
+          message.info('合并已取消')
+          clearInterval(interval)
+        }
+      } catch (error) {
+        console.error('获取进度失败', error)
+      }
+    }, 1000)
+
+    return () => clearInterval(interval)
+  }, [mergeTask?.taskId, isMerging])
+
+  // 添加文件到合并列表
+  const handleAddFile = (file: FileRecord) => {
+    if (selectedFiles.find(f => f.id === file.id)) {
+      message.warning('文件已在列表中')
+      return
+    }
+
+    // 检查文件类型一致性
+    if (selectedFiles.length > 0) {
+      const firstFile = selectedFiles[0]
+      const firstExt = firstFile.original_filename.split('.').pop()?.toLowerCase()
+      const newExt = file.original_filename.split('.').pop()?.toLowerCase()
+      
+      const firstType = supportedFormats.audio.includes(`.${firstExt}`) ? 'audio' : 'video'
+      const newType = supportedFormats.audio.includes(`.${newExt}`) ? 'audio' : 'video'
+      
+      if (firstType !== newType) {
+        message.error('不能混合音频和视频文件')
+        return
+      }
+    }
+
+    setSelectedFiles([...selectedFiles, { ...file, order: selectedFiles.length }])
+  }
+
+  // 移除文件
+  const handleRemoveFile = (index: number) => {
+    const newFiles = selectedFiles.filter((_, i) => i !== index)
+    setSelectedFiles(newFiles.map((f, i) => ({ ...f, order: i })))
+  }
+
+  // 上移文件
+  const handleMoveUp = (index: number) => {
+    if (index === 0) return
+    const newFiles = [...selectedFiles]
+    const temp = newFiles[index]
+    newFiles[index] = newFiles[index - 1]
+    newFiles[index - 1] = temp
+    setSelectedFiles(newFiles.map((f, i) => ({ ...f, order: i })))
+  }
+
+  // 下移文件
+  const handleMoveDown = (index: number) => {
+    if (index === selectedFiles.length - 1) return
+    const newFiles = [...selectedFiles]
+    const temp = newFiles[index]
+    newFiles[index] = newFiles[index + 1]
+    newFiles[index + 1] = temp
+    setSelectedFiles(newFiles.map((f, i) => ({ ...f, order: i })))
+  }
+
+  // 开始合并
+  const handleStartMerge = async () => {
+    if (selectedFiles.length < 2) {
+      message.error('请至少选择两个文件')
+      return
+    }
+
+    // 验证文件
+    setLoading(true)
+    try {
+      const fileIds = selectedFiles.map(f => f.id)
+      const validation = await mergeApi.validateFiles(fileIds)
+      
+      if (!validation.valid) {
+        message.error(validation.message)
+        setLoading(false)
+        return
+      }
+
+      // 构建请求
+      const request: MergeRequest = {
+        file_ids: fileIds,
+        output_filename: outputFilename || undefined,
+        reencode,
+        preserve_quality: preserveQuality
+      }
+
+      if (outputFormat) {
+        request.output_format = outputFormat
+      }
+
+      const response = await mergeApi.startMerge(request)
+      
+      if (response.success && response.task_id) {
+        setMergeTask({
+          taskId: response.task_id,
+          status: 'pending',
+          progress: 0,
+          message: '等待开始...'
+        })
+        setIsMerging(true)
+        message.success('合并任务已启动')
+      } else {
+        message.error(response.message)
+      }
+    } catch (error) {
+      message.error('启动合并失败')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  // 取消合并
+  const handleCancelMerge = async () => {
+    if (!mergeTask?.taskId) return
+    
+    try {
+      await mergeApi.cancelMerge(mergeTask.taskId)
+      message.info('已发送取消请求')
+    } catch (error) {
+      message.error('取消失败')
+    }
+  }
+
+  // 清空列表
+  const handleClear = () => {
+    Modal.confirm({
+      title: '确认清空',
+      content: '确定要清空所有已选文件吗？',
+      onOk: () => {
+        setSelectedFiles([])
+        setMergeTask(null)
+        setIsMerging(false)
+      }
+    })
+  }
+
+  // 获取文件类型
+  const getFileType = (filename: string): 'audio' | 'video' => {
+    const ext = filename.split('.').pop()?.toLowerCase() || ''
+    return supportedFormats.audio.includes(`.${ext}`) ? 'audio' : 'video'
+  }
+
+  // 表格列定义
+  const fileColumns = [
+    {
+      title: '文件名',
+      dataIndex: 'original_filename',
+      key: 'name',
+      render: (text: string, record: FileRecord) => (
+        <Space>
+          <Tag color={getFileType(text) === 'audio' ? 'blue' : 'green'}>
+            {getFileType(text) === 'audio' ? '音频' : '视频'}
+          </Tag>
+          <span 
+            className="cursor-pointer hover:text-blue-600"
+            onClick={() => handleSelectParentFile(record)}
+          >
+            {text}
+          </span>
+          {record.children_count && record.children_count > 0 && (
+            <Badge count={record.children_count} size="small" title="子文件数量" />
+          )}
+        </Space>
+      )
+    },
+    {
+      title: '时长',
+      dataIndex: 'duration',
+      key: 'duration',
+      render: (duration: number) => duration ? `${Math.floor(duration / 60)}:${(duration % 60).toFixed(0).padStart(2, '0')}` : '-'
+    },
+    {
+      title: '大小',
+      dataIndex: 'file_size',
+      key: 'size',
+      render: (size: number) => `${(size / 1024 / 1024).toFixed(2)} MB`
+    },
+    {
+      title: '操作',
+      key: 'action',
+      render: (_: unknown, record: FileRecord) => (
+        <Space>
+          <Tooltip title="查看子文件">
+            <Button 
+              size="small" 
+              icon={<FolderOpenOutlined />}
+              onClick={() => handleSelectParentFile(record)}
+              type={selectedParentFile?.id === record.id ? 'primary' : 'default'}
+            />
+          </Tooltip>
+          <Button 
+            type="primary" 
+            size="small" 
+            icon={<PlusOutlined />}
+            onClick={() => handleAddFile(record)}
+            disabled={selectedFiles.find(f => f.id === record.id) !== undefined}
+          >
+            添加
+          </Button>
+        </Space>
+      )
+    }
+  ]
+
+  // 子文件表格列定义
+  const childFileColumns = [
+    {
+      title: '文件名',
+      dataIndex: 'original_filename',
+      key: 'name',
+      render: (text: string) => (
+        <Space>
+          <Tag color={getFileType(text) === 'audio' ? 'blue' : 'green'}>
+            {getFileType(text) === 'audio' ? '音频' : '视频'}
+          </Tag>
+          <span className="text-gray-600">{text}</span>
+        </Space>
+      )
+    },
+    {
+      title: '时长',
+      dataIndex: 'duration',
+      key: 'duration',
+      render: (duration: number) => duration ? `${Math.floor(duration / 60)}:${(duration % 60).toFixed(0).padStart(2, '0')}` : '-'
+    },
+    {
+      title: '大小',
+      dataIndex: 'file_size',
+      key: 'size',
+      render: (size: number) => `${(size / 1024 / 1024).toFixed(2)} MB`
+    },
+    {
+      title: '操作',
+      key: 'action',
+      render: (_: unknown, record: FileRecord) => (
+        <Button 
+          type="primary" 
+          size="small" 
+          icon={<PlusOutlined />}
+          onClick={() => handleAddFile(record)}
+          disabled={selectedFiles.find(f => f.id === record.id) !== undefined}
+        >
+          添加
+        </Button>
+      )
+    }
+  ]
+
+  const selectedColumns = [
+    {
+      title: '顺序',
+      dataIndex: 'order',
+      key: 'order',
+      width: 60,
+      render: (order: number) => order + 1
+    },
+    {
+      title: '文件名',
+      dataIndex: 'original_filename',
+      key: 'name',
+      render: (text: string) => (
+        <Tag color={getFileType(text) === 'audio' ? 'blue' : 'green'}>
+          {text}
+        </Tag>
+      )
+    },
+    {
+      title: '时长',
+      dataIndex: 'duration',
+      key: 'duration',
+      render: (duration: number) => duration ? `${Math.floor(duration / 60)}:${(duration % 60).toFixed(0).padStart(2, '0')}` : '-'
+    },
+    {
+      title: '操作',
+      key: 'action',
+      width: 150,
+      render: (_: unknown, _record: SelectedFile, index: number) => (
+        <Space>
+          <Tooltip title="上移">
+            <Button 
+              size="small" 
+              icon={<ArrowUpOutlined />}
+              onClick={() => handleMoveUp(index)}
+              disabled={index === 0}
+            />
+          </Tooltip>
+          <Tooltip title="下移">
+            <Button 
+              size="small" 
+              icon={<ArrowDownOutlined />}
+              onClick={() => handleMoveDown(index)}
+              disabled={index === selectedFiles.length - 1}
+            />
+          </Tooltip>
+          <Tooltip title="移除">
+            <Button 
+              size="small" 
+              danger
+              icon={<DeleteOutlined />}
+              onClick={() => handleRemoveFile(index)}
+            />
+          </Tooltip>
+        </Space>
+      )
+    }
+  ]
+
+  // 获取可用的输出格式
+  const getAvailableFormats = () => {
+    if (selectedFiles.length === 0) return []
+    const firstFile = selectedFiles[0]
+    const type = getFileType(firstFile.original_filename)
+    return type === 'audio' ? supportedFormats.audio : supportedFormats.video
+  }
+
+  return (
+    <div className="p-6">
+      <h1 className="text-2xl font-bold mb-6">媒体文件合并</h1>
+      
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        {/* 左侧：文件列表 */}
+        <div className="space-y-4">
+          <Card
+            title="可选文件（原始文件）"
+            className="flex flex-col"
+            style={{ minHeight: 300 }}
+          >
+            <div className="flex flex-wrap items-center gap-2 mb-3">
+              <Input.Search
+                placeholder="按文件名搜索"
+                allowClear
+                value={searchInput}
+                onChange={e => setSearchInput(e.target.value)}
+                onSearch={v => setSearchKeyword(v)}
+                style={{ width: 200 }}
+                enterButton={<Button type="primary" icon={<SearchOutlined />}>搜索</Button>}
+              />
+              <Select
+                value={mediaTypeFilter}
+                onChange={v => setMediaTypeFilter(v)}
+                style={{ width: 100 }}
+                options={[
+                  { value: 'audio', label: '仅音频' },
+                  { value: 'video', label: '仅视频' },
+                ]}
+              />
+            </div>
+            <div className="flex-1 min-h-0 overflow-hidden">
+              <Table
+                dataSource={files}
+                columns={fileColumns}
+                rowKey="id"
+                size="small"
+                loading={filesLoading}
+                scroll={{ y: 200 }}
+                pagination={{
+                  current: filesPage,
+                  pageSize: MERGE_PAGE_SIZE,
+                  total: filesTotal,
+                  showSizeChanger: false,
+                  showTotal: (t) => `共 ${t} 条`,
+                  onChange: (p) => fetchFiles(p),
+                }}
+                onRow={(record) => ({
+                  onClick: () => handleSelectParentFile(record),
+                  className: selectedParentFile?.id === record.id ? 'bg-blue-50' : 'cursor-pointer',
+                })}
+              />
+            </div>
+          </Card>
+
+          {/* 子文件列表 */}
+          {selectedParentFile && (
+            <Card
+              title={
+                <Space>
+                  <RightOutlined />
+                  <span>子文件</span>
+                  <Tag color="blue">{selectedParentFile.original_filename}</Tag>
+                </Space>
+              }
+              className="flex flex-col"
+              style={{ minHeight: 200 }}
+              extra={
+                <Button size="small" onClick={() => { setSelectedParentFile(null); setChildFiles([]) }}>
+                  关闭
+                </Button>
+              }
+            >
+              <div className="flex-1 min-h-0 overflow-hidden">
+                <Table
+                  dataSource={childFiles}
+                  columns={childFileColumns}
+                  rowKey="id"
+                  size="small"
+                  loading={childFilesLoading}
+                  scroll={{ y: 120 }}
+                  pagination={false}
+                  locale={{ emptyText: '该文件没有子文件' }}
+                />
+              </div>
+            </Card>
+          )}
+        </div>
+
+        {/* 右侧：已选文件和合并控制 */}
+        <div className="space-y-4">
+          <Card 
+            title={`已选文件 (${selectedFiles.length})`}
+            className="h-[400px] flex flex-col"
+            extra={
+              <Button danger size="small" onClick={handleClear} disabled={selectedFiles.length === 0}>
+                清空
+              </Button>
+            }
+          >
+            <Table
+              dataSource={selectedFiles}
+              columns={selectedColumns}
+              rowKey="id"
+              size="small"
+              scroll={{ y: 250 }}
+              pagination={false}
+              locale={{ emptyText: '请从左侧添加文件' }}
+            />
+          </Card>
+
+          {/* 合并选项 */}
+          <Card title="合并选项" className="h-[180px]">
+            <div className="space-y-3">
+              <div className="flex items-center gap-4">
+                <span>输出格式:</span>
+                <Select
+                  style={{ width: 150 }}
+                  placeholder="默认（与输入相同）"
+                  value={outputFormat}
+                  onChange={setOutputFormat}
+                  allowClear
+                >
+                  {getAvailableFormats().map(format => (
+                    <Option key={format} value={format.replace('.', '')}>
+                      {format.toUpperCase()}
+                    </Option>
+                  ))}
+                </Select>
+                
+                <span>文件名:</span>
+                <Input
+                  style={{ width: 150 }}
+                  placeholder="merged"
+                  value={outputFilename}
+                  onChange={e => setOutputFilename(e.target.value)}
+                />
+              </div>
+              
+              <div className="flex items-center gap-4">
+                <Checkbox checked={reencode} onChange={e => setReencode(e.target.checked)}>
+                  重新编码（处理不同格式/分辨率）
+                </Checkbox>
+                <Checkbox checked={preserveQuality} onChange={e => setPreserveQuality(e.target.checked)}>
+                  保持原始质量
+                </Checkbox>
+              </div>
+            </div>
+          </Card>
+
+          {/* 合并控制 */}
+          <Card>
+            <div className="space-y-4">
+              {mergeTask && (
+                <div>
+                  <div className="flex justify-between mb-2">
+                    <span>{mergeTask.message}</span>
+                    <span>{mergeTask.progress}%</span>
+                  </div>
+                  <Progress 
+                    percent={mergeTask.progress} 
+                    status={mergeTask.status === 'failed' ? 'exception' : mergeTask.status === 'completed' ? 'success' : 'active'}
+                  />
+                </div>
+              )}
+
+              {/* 合并成功：显示结果并链接到合并后的文件 */}
+              {mergeTask?.status === 'completed' && (mergeTask.outputFileId ?? mergeTask.output_file_id) && (
+                <div className="rounded border border-green-200 bg-green-50 px-3 py-2">
+                  <span className="text-green-800 font-medium">合并结果：</span>
+                  <Button
+                    type="link"
+                    icon={<FileOutlined />}
+                    className="p-0 h-auto text-green-700 font-medium"
+                    onClick={() => navigate(`/files/${mergeTask.outputFileId ?? mergeTask.output_file_id}`)}
+                  >
+                    查看合并后的文件
+                  </Button>
+                </div>
+              )}
+              
+              <div className="flex gap-4">
+                <Button
+                  type="primary"
+                  size="large"
+                  icon={<PlayCircleOutlined />}
+                  onClick={handleStartMerge}
+                  loading={loading}
+                  disabled={isMerging || selectedFiles.length < 2}
+                  className="flex-1"
+                >
+                  开始合并
+                </Button>
+                
+                {isMerging && (
+                  <Button
+                    danger
+                    size="large"
+                    icon={<StopOutlined />}
+                    onClick={handleCancelMerge}
+                  >
+                    取消
+                  </Button>
+                )}
+              </div>
+            </div>
+          </Card>
+        </div>
+      </div>
+    </div>
+  )
+}

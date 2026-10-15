@@ -1,0 +1,243 @@
+"""
+Main application entry point.
+
+FastAPI server providing REST API for React/Electron frontend.
+"""
+
+import traceback
+import warnings
+from contextlib import asynccontextmanager
+from urllib.parse import quote
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from nb_log import get_logger
+
+# Configure logging using nb_log
+logger = get_logger(__name__, log_level_int=10)  # 10 = DEBUG level
+
+# Suppress library warnings
+warnings.filterwarnings("ignore", message="PySoundFile failed.*")
+warnings.filterwarnings("ignore", message=".*__audioread_load.*Deprecated")
+
+# Import REST API routers
+from api.db.file_manager import FILES_DIR, get_db  # noqa: E402
+from api.router import about_router, asr_router, courses_router, files_router, help_router, history_router, interpretation_router, llm_router, merge_router, tts_router  # noqa: E402
+from api.utils import CHUNK_SIZE, get_mime_type  # noqa: E402
+
+
+def _content_disposition_attachment(filename: str) -> str:
+    """Build Content-Disposition header value; use RFC 5987 filename* for non-ASCII (HTTP headers must be latin-1)."""
+    try:
+        filename.encode("ascii")
+        return f'attachment; filename="{filename}"'
+    except UnicodeEncodeError:
+        fallback = "download"
+        if "." in filename:
+            ext = filename.rsplit(".", 1)[-1]
+            fallback = f"download.{ext}"
+        return f'attachment; filename="{fallback}"; filename*=UTF-8\'\'{quote(filename)}'
+
+
+# ============== Application Lifespan ==============
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Application lifespan handler."""
+    logger.info("Starting ASR Service...")
+    try:
+        get_db()
+        logger.info("Database initialized successfully")
+    except Exception as e:
+        logger.error(f"Failed to initialize database: {e}\n{traceback.format_exc()}")
+        raise
+    yield
+    logger.info("Shutting down ASR Service...")
+
+
+# ============== FastAPI App ==============
+
+
+app = FastAPI(
+    title="ASR Service",
+    description="语音识别服务",
+    version="2.0.0",
+    lifespan=lifespan,
+)
+
+
+# ============== Exception Handlers ==============
+
+
+@app.exception_handler(HTTPException)
+async def http_exception_handler(request: Request, exc: HTTPException):
+    """Handle HTTP exceptions with detailed logging."""
+    logger.warning(f"HTTP {exc.status_code} error on {request.method} {request.url}: {exc.detail}")
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.detail},
+    )
+
+
+@app.exception_handler(Exception)
+async def general_exception_handler(request: Request, exc: Exception):
+    """Handle all uncaught exceptions with detailed logging."""
+    logger.error(
+        f"Unhandled exception on {request.method} {request.url}:\n"
+        f"Exception: {type(exc).__name__}: {exc}\n"
+        f"Traceback:\n{traceback.format_exc()}"
+    )
+    return JSONResponse(
+        status_code=500,
+        content={"detail": f"Internal server error: {str(exc)}"},
+    )
+
+
+# CORS middleware for React frontend
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # In production, specify the actual origin
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# Mount static files for audio storage
+app.mount("/static/files", StaticFiles(directory=str(FILES_DIR)), name="files")
+
+# Mount REST API routers
+app.include_router(files_router)
+app.include_router(courses_router)
+app.include_router(asr_router)
+app.include_router(history_router)
+app.include_router(help_router)
+app.include_router(merge_router)
+app.include_router(tts_router)
+app.include_router(interpretation_router)
+app.include_router(llm_router)
+app.include_router(about_router)
+
+
+# ============== Streaming Audio Endpoints ==============
+
+
+@app.get("/media/{file_id}")
+async def stream_media(file_id: str, request: Request, download: bool = False):
+    """Stream media file with Range request support."""
+    db = get_db()
+    file_record = db.get_file(file_id)
+
+    if not file_record:
+        raise HTTPException(status_code=404, detail="文件不存在")
+
+    file_path = db.get_full_file_path(file_record.file_path)
+    if not file_path.exists():
+        raise HTTPException(status_code=404, detail="文件路径不存在")
+
+    file_size = file_path.stat().st_size
+    mime_type = get_mime_type(file_record.original_filename)
+
+    range_header = request.headers.get("range")
+
+    if range_header:
+        range_match = range_header.replace("bytes=", "").split("-")
+        start = int(range_match[0]) if range_match[0] else 0
+        end = int(range_match[1]) if range_match[1] else file_size - 1
+
+        if start >= file_size:
+            raise HTTPException(status_code=416, detail="Requested range not satisfiable")
+
+        end = min(end, file_size - 1)
+        content_length = end - start + 1
+
+        def iter_file():
+            with open(file_path, "rb") as f:
+                f.seek(start)
+                remaining = content_length
+                while remaining > 0:
+                    chunk_size = min(CHUNK_SIZE, remaining)
+                    data = f.read(chunk_size)
+                    if not data:
+                        break
+                    remaining -= len(data)
+                    yield data
+
+        headers = {
+            "Content-Range": f"bytes {start}-{end}/{file_size}",
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(content_length),
+            "Content-Type": mime_type,
+        }
+
+        if download:
+            headers["Content-Disposition"] = _content_disposition_attachment(file_record.original_filename)
+
+        return StreamingResponse(
+            iter_file(),
+            status_code=206,
+            headers=headers,
+            media_type=mime_type,
+        )
+
+    else:
+
+        def iter_file():
+            with open(file_path, "rb") as f:
+                while True:
+                    data = f.read(CHUNK_SIZE)
+                    if not data:
+                        break
+                    yield data
+
+        headers = {
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(file_size),
+            "Content-Type": mime_type,
+        }
+
+        if download:
+            headers["Content-Disposition"] = _content_disposition_attachment(file_record.original_filename)
+
+        return StreamingResponse(
+            iter_file(),
+            headers=headers,
+            media_type=mime_type,
+        )
+
+
+@app.get("/media/{file_id}/info")
+async def get_media_info_api(file_id: str):
+    """Get media file information."""
+    db = get_db()
+    file_record = db.get_file(file_id)
+
+    if not file_record:
+        raise HTTPException(status_code=404, detail="文件不存在")
+
+    file_path = db.get_full_file_path(file_record.file_path)
+    file_size = file_path.stat().st_size if file_path.exists() else 0
+
+    return {
+        "id": file_record.id,
+        "filename": file_record.original_filename,
+        "file_type": file_record.file_type,
+        "mime_type": get_mime_type(file_record.original_filename),
+        "size": file_size,
+        "duration": file_record.duration,
+        "sample_rate": file_record.sample_rate,
+        "channels": file_record.channels,
+        "stream_url": f"/media/{file_id}",
+    }
+
+
+# ============== Main Entry Point ==============
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(app, host="0.0.0.0", port=7860)

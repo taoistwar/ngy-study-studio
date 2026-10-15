@@ -1,0 +1,394 @@
+"""
+ASR module for loading and using Qwen3-ASR models.
+"""
+
+import os
+
+from api.config import MODELS_DIR
+
+# Set HuggingFace mirror endpoint before importing any HF-related modules
+# This ensures downloads use the mirror if HF_ENDPOINT is set in environment
+_hf_endpoint = os.environ.get("HF_ENDPOINT")
+if _hf_endpoint:
+    # Ensure the environment variable is set before any HF imports
+    os.environ["HF_ENDPOINT"] = _hf_endpoint
+else:
+    # Default to hf-mirror.com for users in China (can be overridden by setting HF_ENDPOINT)
+    os.environ["HF_ENDPOINT"] = os.environ.get("HF_ENDPOINT", "https://hf-mirror.com")
+
+from dataclasses import dataclass, field
+from typing import Optional, Tuple, List
+
+import numpy as np
+import soundfile as sf
+import torch
+
+
+@dataclass
+class ASRResult:
+    """Result from ASR transcription."""
+
+    text: str
+    language: Optional[str] = None
+    segments: List[dict] = field(default_factory=list)
+
+
+def _coerce_forced_align_items(time_stamps) -> List[tuple[str, float, float]]:
+    """Turn ForcedAlignResult or iterable of items into (text, start_sec, end_sec)."""
+    if time_stamps is None:
+        return []
+    if isinstance(time_stamps, dict):
+        return []
+    raw_items = getattr(time_stamps, "items", None)
+    if raw_items is not None and not callable(raw_items):
+        seq = list(raw_items)
+    else:
+        try:
+            seq = list(time_stamps)
+        except TypeError:
+            return []
+    rows: List[tuple[str, float, float]] = []
+    for it in seq:
+        if isinstance(it, dict):
+            t = str(it.get("text", "") or "")
+            st = float(it.get("start", it.get("start_time", 0)))
+            et = float(it.get("end", it.get("end_time", st)))
+        else:
+            t = str(getattr(it, "text", "") or "")
+            st = float(getattr(it, "start_time", getattr(it, "start", 0)))
+            et = float(getattr(it, "end_time", getattr(it, "end", st)))
+        rows.append((t, st, et))
+    return rows
+
+
+def _build_segments_from_forced_align(full_text: str, time_stamps) -> List[dict]:
+    """
+    Walk transcript and forced-align tokens in lockstep, then cut on punctuation.
+
+    The aligner emits one item per CJK character or per Latin word. The previous
+    implementation advanced one timestamp per string character, which desyncs on
+    English words and can drop the entire tail (e.g. last sentence).
+    """
+    items = _coerce_forced_align_items(time_stamps)
+    text = full_text or ""
+    if not text.strip() or not items:
+        return []
+
+    delimiters = set("，。、,.!?；：")
+
+    def flush(
+        buf: List[str],
+        cur_start: Optional[float],
+        cur_end: Optional[float],
+        out: List[dict],
+    ) -> None:
+        if not buf:
+            return
+        s = "".join(buf).strip()
+        if s and cur_start is not None:
+            ce = float(cur_end if cur_end is not None else cur_start)
+            out.append({"text": s, "start": float(cur_start), "end": ce})
+
+    segments: List[dict] = []
+    buf: List[str] = []
+    cur_start: Optional[float] = None
+    cur_end: Optional[float] = None
+    i = 0
+    n = len(text)
+    last_et = items[-1][2]
+
+    for token_text, st, et in items:
+        if not token_text:
+            continue
+        while i < n and text[i].isspace():
+            buf.append(text[i])
+            i += 1
+        if i >= n:
+            flush(buf, cur_start, cur_end, segments)
+            buf, cur_start, cur_end = [], None, None
+            segments.append({"text": token_text.strip(), "start": st, "end": et})
+            continue
+
+        pos = i if text.startswith(token_text, i) else text.find(token_text, i, min(n, i + max(len(token_text) * 3, 160)))
+        if pos < 0:
+            flush(buf, cur_start, cur_end, segments)
+            buf, cur_start, cur_end = [], None, None
+            segments.append({"text": token_text.strip(), "start": st, "end": et})
+            continue
+
+        if pos > i:
+            buf.append(text[i:pos])
+            i = pos
+
+        if cur_start is None:
+            cur_start = st
+        cur_end = et
+        buf.append(token_text)
+        i += len(token_text)
+
+        while i < n and text[i].isspace():
+            buf.append(text[i])
+            i += 1
+        if i < n and text[i] in delimiters:
+            buf.append(text[i])
+            i += 1
+            flush(buf, cur_start, cur_end, segments)
+            buf, cur_start, cur_end = [], None, None
+
+    flush(buf, cur_start, cur_end, segments)
+
+    if i < n:
+        tail = text[i:]
+        if tail.strip():
+            if segments:
+                segments[-1]["text"] = (segments[-1]["text"] + tail).strip()
+                segments[-1]["end"] = max(float(segments[-1]["end"]), float(last_et))
+            else:
+                segments.append({"text": tail.strip(), "start": float(items[0][1]), "end": float(last_et)})
+
+    return [s for s in segments if s.get("text", "").strip()]
+
+
+class ASRModel:
+    """ASR Model wrapper for Qwen3-ASR."""
+
+    _instance = None
+    _model = None
+    _current_model_name = None
+    _current_with_forced_aligner = False
+
+    # 模型路径配置 - 由 .env 的 MODELS_DIR 指定，未配置时回退到项目内 data/models
+    _BASE_MODEL_DIR = str(MODELS_DIR)
+
+    # HuggingFace 模型 ID 映射
+    MODEL_CHOICES = {
+        "Qwen3-ASR-1.7B": "Qwen/Qwen3-ASR-1.7B",
+    }
+    FORCED_ALIGNER_MODEL_ID = "Qwen/Qwen3-ForcedAligner-0.6B"
+
+    # 本地模型缓存路径
+    @classmethod
+    def get_local_model_path(cls, model_id: str) -> str:
+        """Get local model path from model ID."""
+        # Convert model ID to local path (e.g., "Qwen/Qwen3-ASR-1.7B" -> "data/models/Qwen/Qwen3-ASR-1.7B")
+        return os.path.join(cls._BASE_MODEL_DIR, model_id.replace("/", os.sep))
+
+    @classmethod
+    def is_model_downloaded(cls, model_id: str) -> bool:
+        """Check if model is already downloaded locally."""
+        local_path = cls.get_local_model_path(model_id)
+        # Check for essential model files
+        return os.path.exists(local_path) and (
+            os.path.exists(os.path.join(local_path, "config.json")) or
+            os.path.exists(os.path.join(local_path, "model.safetensors")) or
+            os.path.exists(os.path.join(local_path, "pytorch_model.bin"))
+        )
+
+    def __new__(cls):
+        if cls._instance is None:
+            cls._instance = super().__new__(cls)
+        return cls._instance
+
+    def _download_model(self, model_id: str, local_path: str) -> None:
+        """Download model from HuggingFace Hub to local path."""
+        from huggingface_hub import snapshot_download
+
+        print(f"[ASR] 模型未在本地找到，开始下载: {model_id}")
+        print(f"[ASR] 下载目标路径: {local_path}")
+        print(f"[ASR] 使用镜像: {os.environ.get('HF_ENDPOINT', 'https://huggingface.co')}")
+
+        try:
+            snapshot_download(
+                repo_id=model_id,
+                local_dir=local_path,
+                local_dir_use_symlinks=False,
+                resume_download=True,
+            )
+            print(f"[ASR] 模型下载完成: {model_id}")
+        except Exception as e:
+            print(f"[ASR] 模型下载失败: {e}")
+            raise RuntimeError(f"Failed to download model {model_id}: {e}")
+
+    def load_model(
+        self,
+        model_name: str = "Qwen3-ASR-1.7B",
+        with_forced_aligner: bool = False,
+    ):
+        """Load the ASR model. Set with_forced_aligner=True when needing timestamps (e.g. for LRC/SRT).
+
+        If model is not found locally, it will be automatically downloaded from HuggingFace Hub.
+        """
+        if (
+            self._model is not None
+            and self._current_model_name == model_name
+            and self._current_with_forced_aligner == with_forced_aligner
+        ):
+            return self._model
+
+        model_id = self.MODEL_CHOICES.get(model_name)
+        if not model_id:
+            raise ValueError(f"Unknown model: {model_name}")
+
+        print(f"[ASR] 正在加载模型: {model_name}" + (" (含时间戳对齐)" if with_forced_aligner else ""))
+        print(f"[ASR] 模型ID: {model_id}")
+        print(f"[ASR] HF_ENDPOINT: {os.environ.get('HF_ENDPOINT', 'not set')}")
+
+        try:
+            from qwen_asr import Qwen3ASRModel
+        except ImportError:
+            raise ImportError(
+                "qwen-asr is not installed. Please install it with: pip install qwen-asr"
+            )
+
+        # Check if model is downloaded locally
+        local_model_path = self.get_local_model_path(model_id)
+        if self.is_model_downloaded(model_id):
+            print(f"[ASR] 使用本地模型: {local_model_path}")
+            model_path_to_load = local_model_path
+        else:
+            # Download model if not found locally
+            self._download_model(model_id, local_model_path)
+            model_path_to_load = local_model_path
+
+        # Determine device and dtype
+        if torch.cuda.is_available():
+            device_map = "cuda:0"
+            dtype = torch.bfloat16
+        else:
+            device_map = "cpu"
+            dtype = torch.float32
+
+        print(f"[ASR] 设备: {device_map}, 数据类型: {dtype}")
+
+        load_kwargs: dict = {
+            "dtype": dtype,
+            "device_map": device_map,
+            "max_inference_batch_size": 16,
+            "max_new_tokens": 256,
+        }
+        if with_forced_aligner:
+            # Check and download forced aligner model if needed
+            aligner_local_path = self.get_local_model_path(self.FORCED_ALIGNER_MODEL_ID)
+            if not self.is_model_downloaded(self.FORCED_ALIGNER_MODEL_ID):
+                self._download_model(self.FORCED_ALIGNER_MODEL_ID, aligner_local_path)
+            load_kwargs["forced_aligner"] = aligner_local_path
+            load_kwargs["forced_aligner_kwargs"] = dict(
+                dtype=dtype,
+                device_map=device_map,
+            )
+
+        self._model = Qwen3ASRModel.from_pretrained(model_path_to_load, **load_kwargs)
+        self._current_model_name = model_name
+        self._current_with_forced_aligner = with_forced_aligner
+        print(f"[ASR] 模型加载完成: {model_name}")
+        return self._model
+
+    def transcribe_file(
+        self,
+        audio_path: str,
+        model_name: str = "Qwen3-ASR-1.7B",
+        language: Optional[str] = None,
+        return_timestamps: bool = False,
+    ) -> ASRResult:
+        """Transcribe an audio file.
+
+        Args:
+            audio_path: Path to the audio file
+            model_name: Name of the model to use
+            language: Language hint (None for auto-detection)
+            return_timestamps: Whether to return segment timestamps
+
+        Returns:
+            ASRResult with transcription text and detected language
+        """
+        model = self.load_model(model_name, with_forced_aligner=return_timestamps)
+
+        results = model.transcribe(
+            audio=audio_path,
+            language=language,
+            return_time_stamps=return_timestamps,
+        )
+
+        segments: List[dict] = []
+        if results and len(results) > 0:
+            if return_timestamps and getattr(results[0], "time_stamps", None):
+                full_text = results[0].text if hasattr(results[0], "text") else ""
+                if full_text.strip():
+                    segments = _build_segments_from_forced_align(full_text, results[0].time_stamps)
+            return ASRResult(
+                text=results[0].text,
+                language=results[0].language
+                if hasattr(results[0], "language")
+                else None,
+                segments=segments,
+            )
+        return ASRResult(text="", language=None, segments=[])
+
+    def transcribe_array(
+        self,
+        audio_array: np.ndarray,
+        sample_rate: int,
+        model_name: str = "Qwen3-ASR-1.7B",
+        language: Optional[str] = None,
+    ) -> ASRResult:
+        """Transcribe audio from numpy array.
+
+        Args:
+            audio_array: Audio data as numpy array
+            sample_rate: Sample rate of the audio
+            model_name: Name of the model to use
+            language: Language hint (None for auto-detection)
+
+        Returns:
+            ASRResult with transcription text
+        """
+        model = self.load_model(model_name)
+
+        # Resample to 16kHz if needed
+        if sample_rate != 16000:
+            audio_array = self._resample_audio(audio_array, sample_rate, 16000)
+
+        # Convert to float32 if needed
+        if audio_array.dtype != np.float32:
+            audio_array = audio_array.astype(np.float32)
+
+        # Handle stereo by taking first channel
+        if len(audio_array.shape) > 1:
+            audio_array = audio_array[:, 0]
+
+        results = model.transcribe(
+            audio=audio_array,
+            language=language,
+        )
+
+        if results and len(results) > 0:
+            return ASRResult(
+                text=results[0].text,
+                language=results[0].language
+                if hasattr(results[0], "language")
+                else None,
+            )
+        return ASRResult(text="", language=None)
+
+    def _resample_audio(
+        self, audio: np.ndarray, orig_sr: int, target_sr: int
+    ) -> np.ndarray:
+        """Resample audio to target sample rate."""
+        try:
+            import torchaudio.transforms as T
+
+            resampler = T.Resample(orig_sr, target_sr)
+            return resampler(torch.from_numpy(audio)).numpy()
+        except ImportError:
+            # Fallback to linear interpolation
+            duration = len(audio) / orig_sr
+            new_length = int(duration * target_sr)
+            return np.interp(
+                np.linspace(0, len(audio) - 1, new_length),
+                np.arange(len(audio)),
+                audio,
+            )
+
+
+# Global instance
+asr_model = ASRModel()

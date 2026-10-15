@@ -1,0 +1,44 @@
+[project]
+name = "asr-app"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.0.0",
+    "torchaudio>=2.0.0",
+    "qwen-asr",
+    "modelscope",
+    "soundfile",
+    "numpy",
+    "fastapi>=0.100.0",
+    "uvicorn>=0.20.0",
+    "python-multipart",
+    "librosa",
+    "mutagen",
+    "nb-log",
+    "qwen-tts",
+    "httpx",
+    "mem0ai>=1.0.9",
+    "openai>=2.30.0",
+    "dotenv>=0.9.9",
+    "pyannote.audio>=3.3.0",
+]
+
+[tool.uv.sources]
+torch = { index = "pytorch" }
+torchvision = { index = "pytorch" }
+torchaudio = { index = "pytorch" }
+
+[tool.uv]
+override-dependencies = [
+    "transformers==4.57.6",
+]
+
+[[tool.uv.index]]
+name = "pypi"
+url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+
+[[tool.uv.index]]
+name = "pytorch"
+url = "https://download.pytorch.org/whl/cu128"
