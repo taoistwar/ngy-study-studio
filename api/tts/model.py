@@ -2,6 +2,7 @@
 
 import io
 import os
+import threading
 from typing import Any, List, Optional, Tuple, Union
 
 import numpy as np
@@ -14,6 +15,11 @@ logger = get_logger(__name__, log_level_int=20)
 
 # 模型路径配置 - 由 .env 的 MODELS_DIR 指定，未配置时回退到项目内 data/models（与 ASR 一致）
 _BASE_MODEL_DIR = str(MODELS_DIR)
+
+# 推理串行锁：接口改为在线程池/后台线程执行后，多个请求会并发调用本模块，
+# 同时进 CUDA 会争抢显存与上下文（1.7B 模型已占约 9.5G/10G），故显式串行化。
+# 用 RLock 是为了允许 generate_* 在持锁期间再进入 get_tts_* 加载模型。
+_INFERENCE_LOCK = threading.RLock()
 
 # Lazy-loaded singletons
 _tts_model = None
@@ -59,23 +65,25 @@ def get_tts_model():
     """Get or create the CustomVoice TTS model singleton (lazy load on first use)."""
     global _tts_model
     if _tts_model is None:
-        try:
-            import torch
-            from qwen_tts import Qwen3TTSModel
+        with _INFERENCE_LOCK:
+            if _tts_model is None:
+                try:
+                    import torch
+                    from qwen_tts import Qwen3TTSModel
 
-            local_path = _get_local_model_path(_MODEL_ID)
-            if not _is_model_downloaded(_MODEL_ID):
-                _download_model(_MODEL_ID, local_path)
-            device = "cuda:0" if torch.cuda.is_available() else "cpu"
-            logger.info(f"Loading TTS model from {local_path} on {device}...")
-            load_kwargs = {"device_map": device}
-            if device != "cpu":
-                load_kwargs["dtype"] = torch.bfloat16
-            _tts_model = Qwen3TTSModel.from_pretrained(local_path, **load_kwargs)
-            logger.info("TTS model loaded successfully")
-        except Exception as e:
-            logger.exception(f"Failed to load TTS model: {e}")
-            raise
+                    local_path = _get_local_model_path(_MODEL_ID)
+                    if not _is_model_downloaded(_MODEL_ID):
+                        _download_model(_MODEL_ID, local_path)
+                    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+                    logger.info(f"Loading TTS model from {local_path} on {device}...")
+                    load_kwargs = {"device_map": device}
+                    if device != "cpu":
+                        load_kwargs["dtype"] = torch.bfloat16
+                    _tts_model = Qwen3TTSModel.from_pretrained(local_path, **load_kwargs)
+                    logger.info("TTS model loaded successfully")
+                except Exception as e:
+                    logger.exception(f"Failed to load TTS model: {e}")
+                    raise
     return _tts_model
 
 
@@ -83,23 +91,25 @@ def get_tts_base_model():
     """Get or create the Base TTS model singleton for voice cloning (lazy load on first use)."""
     global _tts_base_model
     if _tts_base_model is None:
-        try:
-            import torch
-            from qwen_tts import Qwen3TTSModel
+        with _INFERENCE_LOCK:
+            if _tts_base_model is None:
+                try:
+                    import torch
+                    from qwen_tts import Qwen3TTSModel
 
-            local_path = _get_local_model_path(_BASE_MODEL_ID)
-            if not _is_model_downloaded(_BASE_MODEL_ID):
-                _download_model(_BASE_MODEL_ID, local_path)
-            device = "cuda:0" if torch.cuda.is_available() else "cpu"
-            logger.info(f"Loading TTS Base model from {local_path} on {device}...")
-            load_kwargs = {"device_map": device}
-            if device != "cpu":
-                load_kwargs["dtype"] = torch.bfloat16
-            _tts_base_model = Qwen3TTSModel.from_pretrained(local_path, **load_kwargs)
-            logger.info("TTS Base model loaded successfully")
-        except Exception as e:
-            logger.exception(f"Failed to load TTS Base model: {e}")
-            raise
+                    local_path = _get_local_model_path(_BASE_MODEL_ID)
+                    if not _is_model_downloaded(_BASE_MODEL_ID):
+                        _download_model(_BASE_MODEL_ID, local_path)
+                    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+                    logger.info(f"Loading TTS Base model from {local_path} on {device}...")
+                    load_kwargs = {"device_map": device}
+                    if device != "cpu":
+                        load_kwargs["dtype"] = torch.bfloat16
+                    _tts_base_model = Qwen3TTSModel.from_pretrained(local_path, **load_kwargs)
+                    logger.info("TTS Base model loaded successfully")
+                except Exception as e:
+                    logger.exception(f"Failed to load TTS Base model: {e}")
+                    raise
     return _tts_base_model
 
 
@@ -107,23 +117,25 @@ def get_tts_design_model():
     """Get or create the VoiceDesign TTS model singleton (lazy load on first use)."""
     global _tts_design_model
     if _tts_design_model is None:
-        try:
-            import torch
-            from qwen_tts import Qwen3TTSModel
+        with _INFERENCE_LOCK:
+            if _tts_design_model is None:
+                try:
+                    import torch
+                    from qwen_tts import Qwen3TTSModel
 
-            local_path = _get_local_model_path(_DESIGN_MODEL_ID)
-            if not _is_model_downloaded(_DESIGN_MODEL_ID):
-                _download_model(_DESIGN_MODEL_ID, local_path)
-            device = "cuda:0" if torch.cuda.is_available() else "cpu"
-            logger.info(f"Loading TTS VoiceDesign model from {local_path} on {device}...")
-            load_kwargs = {"device_map": device}
-            if device != "cpu":
-                load_kwargs["dtype"] = torch.bfloat16
-            _tts_design_model = Qwen3TTSModel.from_pretrained(local_path, **load_kwargs)
-            logger.info("TTS VoiceDesign model loaded successfully")
-        except Exception as e:
-            logger.exception(f"Failed to load TTS VoiceDesign model: {e}")
-            raise
+                    local_path = _get_local_model_path(_DESIGN_MODEL_ID)
+                    if not _is_model_downloaded(_DESIGN_MODEL_ID):
+                        _download_model(_DESIGN_MODEL_ID, local_path)
+                    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+                    logger.info(f"Loading TTS VoiceDesign model from {local_path} on {device}...")
+                    load_kwargs = {"device_map": device}
+                    if device != "cpu":
+                        load_kwargs["dtype"] = torch.bfloat16
+                    _tts_design_model = Qwen3TTSModel.from_pretrained(local_path, **load_kwargs)
+                    logger.info("TTS VoiceDesign model loaded successfully")
+                except Exception as e:
+                    logger.exception(f"Failed to load TTS VoiceDesign model: {e}")
+                    raise
     return _tts_design_model
 
 
@@ -145,20 +157,21 @@ def generate_speech(
     Returns:
         Tuple of (wav_bytes, sample_rate).
     """
-    model = get_tts_model()
-    wavs, sr = model.generate_custom_voice(
-        text=text,
-        language=language,
-        speaker=speaker,
-        instruct=instruct or "",
-    )
-    # wavs is list of numpy arrays, sr is int
-    buf = io.BytesIO()
-    # Take first segment if multiple
-    audio = wavs[0] if isinstance(wavs[0], np.ndarray) else np.array(wavs[0])
-    sf.write(buf, audio, sr, format="WAV")
-    buf.seek(0)
-    return buf.read(), int(sr)
+    with _INFERENCE_LOCK:
+        model = get_tts_model()
+        wavs, sr = model.generate_custom_voice(
+            text=text,
+            language=language,
+            speaker=speaker,
+            instruct=instruct or "",
+        )
+        # wavs is list of numpy arrays, sr is int
+        buf = io.BytesIO()
+        # Take first segment if multiple
+        audio = wavs[0] if isinstance(wavs[0], np.ndarray) else np.array(wavs[0])
+        sf.write(buf, audio, sr, format="WAV")
+        buf.seek(0)
+        return buf.read(), int(sr)
 
 
 # Qwen3 默认 temperature=0.9 会导致同一人每句听感/音色漂移，此处用较低温度作稳定默认值。
@@ -180,15 +193,16 @@ def precompute_voice_clone_prompts(
     每位说话人只构建一次 voice-clone prompt，多句 TTS 复用，减少参考重编码与随机差异。
     x_vector_only_mode=True 时仅用语义向量锁音色，忽略 ref 文本的 ICL（更稳、略不自然）。
     """
-    model = get_tts_base_model()
-    out: dict[str, List[Any]] = {}
-    for sp, (ref_path, ref_t) in speaker_refs.items():
-        out[sp] = model.create_voice_clone_prompt(
-            ref_audio=ref_path,
-            ref_text=ref_t or "",
-            x_vector_only_mode=x_vector_only_mode,
-        )
-    return out
+    with _INFERENCE_LOCK:
+        model = get_tts_base_model()
+        out: dict[str, List[Any]] = {}
+        for sp, (ref_path, ref_t) in speaker_refs.items():
+            out[sp] = model.create_voice_clone_prompt(
+                ref_audio=ref_path,
+                ref_text=ref_t or "",
+                x_vector_only_mode=x_vector_only_mode,
+            )
+        return out
 
 
 def generate_speech_clone(
@@ -220,28 +234,29 @@ def generate_speech_clone(
     if generate_overrides:
         gen.update(generate_overrides)
 
-    model = get_tts_base_model()
-    if voice_clone_prompt is not None:
-        wavs, sr = model.generate_voice_clone(
-            text=text,
-            language=language,
-            voice_clone_prompt=voice_clone_prompt,
-            **gen,
-        )
-    else:
-        wavs, sr = model.generate_voice_clone(
-            text=text,
-            language=language,
-            ref_audio=ref_audio_path,
-            ref_text=ref_text or "",
-            x_vector_only_mode=x_vector_only_mode,
-            **gen,
-        )
-    buf = io.BytesIO()
-    audio = wavs[0] if isinstance(wavs[0], np.ndarray) else np.array(wavs[0])
-    sf.write(buf, audio, sr, format="WAV")
-    buf.seek(0)
-    return buf.read(), int(sr)
+    with _INFERENCE_LOCK:
+        model = get_tts_base_model()
+        if voice_clone_prompt is not None:
+            wavs, sr = model.generate_voice_clone(
+                text=text,
+                language=language,
+                voice_clone_prompt=voice_clone_prompt,
+                **gen,
+            )
+        else:
+            wavs, sr = model.generate_voice_clone(
+                text=text,
+                language=language,
+                ref_audio=ref_audio_path,
+                ref_text=ref_text or "",
+                x_vector_only_mode=x_vector_only_mode,
+                **gen,
+            )
+        buf = io.BytesIO()
+        audio = wavs[0] if isinstance(wavs[0], np.ndarray) else np.array(wavs[0])
+        sf.write(buf, audio, sr, format="WAV")
+        buf.seek(0)
+        return buf.read(), int(sr)
 
 
 def generate_speech_design(
@@ -260,14 +275,15 @@ def generate_speech_design(
     Returns:
         Tuple of (wav_bytes, sample_rate).
     """
-    model = get_tts_design_model()
-    wavs, sr = model.generate_voice_design(
-        text=text,
-        language=language,
-        instruct=instruct or "",
-    )
-    buf = io.BytesIO()
-    audio = wavs[0] if isinstance(wavs[0], np.ndarray) else np.array(wavs[0])
-    sf.write(buf, audio, sr, format="WAV")
-    buf.seek(0)
-    return buf.read(), int(sr)
+    with _INFERENCE_LOCK:
+        model = get_tts_design_model()
+        wavs, sr = model.generate_voice_design(
+            text=text,
+            language=language,
+            instruct=instruct or "",
+        )
+        buf = io.BytesIO()
+        audio = wavs[0] if isinstance(wavs[0], np.ndarray) else np.array(wavs[0])
+        sf.write(buf, audio, sr, format="WAV")
+        buf.seek(0)
+        return buf.read(), int(sr)

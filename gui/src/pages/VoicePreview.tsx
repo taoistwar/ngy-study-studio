@@ -8,6 +8,7 @@ import {
   Table,
   Alert,
   Select,
+  Progress,
 } from "antd";
 import {
   PlusOutlined,
@@ -21,6 +22,7 @@ import {
   type TTSVoice,
   type TTSPreviewText,
   type TTSPreviewStatusItem,
+  type TTSPreviewGenerateProgress,
 } from "@/services/api";
 
 const { Title, Paragraph, Text } = Typography;
@@ -56,6 +58,8 @@ export default function VoicePreview() {
   const [generateAllLoading, setGenerateAllLoading] = useState(false);
   const [generateOneLoading, setGenerateOneLoading] = useState<string | null>(null);
   const [previewResultMessage, setPreviewResultMessage] = useState<string | null>(null);
+  const [previewGenerateProgress, setPreviewGenerateProgress] =
+    useState<TTSPreviewGenerateProgress | null>(null);
   const [selectedVoiceId, setSelectedVoiceId] = useState<string | null>(null);
 
   const loadVoices = () => {
@@ -140,24 +144,40 @@ export default function VoicePreview() {
   const handleGenerateAll = () => {
     setGenerateAllLoading(true);
     setPreviewResultMessage(null);
+    setError("");
+    setPreviewGenerateProgress(null);
+    let lastGenerated = 0;
     ttsApi
-      .generatePreviewAudios({ mode: "all" })
+      .generatePreviewAudios({ mode: "all" }, (p) => {
+        setPreviewGenerateProgress(p);
+        // 每完成一条就刷新一次状态，让已生成的预览立即出现在表格里
+        if (p.generated !== lastGenerated) {
+          lastGenerated = p.generated;
+          loadPreviewStatus();
+        }
+      })
       .then((res) => {
         loadPreviewStatus();
         setPreviewResultMessage(`已生成 ${res.generated} 条，跳过 ${res.skipped} 条`);
         if (res.errors?.length) setError(res.errors.map((e) => e.error).join("; "));
         setTimeout(() => setPreviewResultMessage(null), 5000);
       })
-      .catch((e) => setError(e?.response?.data?.detail ?? "批量生成失败"))
-      .finally(() => setGenerateAllLoading(false));
+      .catch((e) => setError(e?.response?.data?.detail ?? e?.message ?? "批量生成失败"))
+      .finally(() => {
+        setGenerateAllLoading(false);
+        setPreviewGenerateProgress(null);
+      });
   };
   const handleGenerateOne = (voiceId: string, previewTextId: string) => {
     const key = `${voiceId}-${previewTextId}`;
     setGenerateOneLoading(key);
     ttsApi
       .generatePreviewAudios({ mode: "one", voice_id: voiceId, preview_text_id: previewTextId })
-      .then(() => loadPreviewStatus())
-      .catch((e) => setError(e?.response?.data?.detail ?? "生成失败"))
+      .then((res) => {
+        loadPreviewStatus();
+        if (res.errors?.length) setError(res.errors.map((e) => e.error).join("; "));
+      })
+      .catch((e) => setError(e?.response?.data?.detail ?? e?.message ?? "生成失败"))
       .finally(() => setGenerateOneLoading(null));
   };
 
@@ -176,6 +196,21 @@ export default function VoicePreview() {
           closable
           onClose={() => setError("")}
           className="mb-4"
+        />
+      )}
+      {generateAllLoading && previewGenerateProgress && (
+        <Alert
+          message={previewGenerateProgress.message}
+          type="info"
+          showIcon
+          className="mb-4"
+          description={
+            <Progress
+              percent={Math.round(previewGenerateProgress.progress)}
+              size="small"
+              status="active"
+            />
+          }
         />
       )}
       {previewResultMessage && (

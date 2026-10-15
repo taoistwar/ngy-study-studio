@@ -5,7 +5,8 @@ import uuid
 from pathlib import Path
 from typing import List, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, BackgroundTasks, HTTPException
+from fastapi.concurrency import run_in_threadpool
 from nb_log import get_logger
 from pydantic import BaseModel
 
@@ -60,6 +61,24 @@ class PreviewGenerateRequest(BaseModel):
     mode: str  # "all" | "voice" | "one"
     voice_id: Optional[str] = None
     preview_text_id: Optional[str] = None
+
+
+# 预览生成任务进度表（与 merge 的 _merge_tasks 同一模式）。
+# 批量合成一条就要数分钟（9 音色 ≈ 半小时），必须放到后台线程执行并提供进度查询，
+# 否则请求会把事件循环占满，期间所有接口都无响应。
+_preview_tasks: dict[str, dict] = {}
+_MAX_PREVIEW_TASKS = 20
+
+
+def _prune_preview_tasks() -> None:
+    """只保留最近若干条已结束的任务，避免进度表无限增长。"""
+    if len(_preview_tasks) <= _MAX_PREVIEW_TASKS:
+        return
+    for tid in list(_preview_tasks):
+        if len(_preview_tasks) <= _MAX_PREVIEW_TASKS:
+            break
+        if _preview_tasks[tid]["status"] in ("completed", "failed"):
+            _preview_tasks.pop(tid, None)
 
 
 @router.get("/voices")
@@ -194,7 +213,9 @@ async def tts_generate(req: TTSGenerateRequest):
 
     try:
         if voice.type == "builtin":
-            wav_bytes, sample_rate = generate_speech(
+            # 推理是同步阻塞的，必须放线程池，否则会卡住事件循环导致整个服务无响应
+            wav_bytes, sample_rate = await run_in_threadpool(
+                generate_speech,
                 text=req.text.strip(),
                 speaker=voice.id,
                 language=language,
@@ -203,7 +224,8 @@ async def tts_generate(req: TTSGenerateRequest):
             instruct = getattr(voice, "instruct", None) or ""
             if not instruct:
                 raise HTTPException(status_code=400, detail="该设计音色缺少语音描述")
-            wav_bytes, sample_rate = generate_speech_design(
+            wav_bytes, sample_rate = await run_in_threadpool(
+                generate_speech_design,
                 text=req.text.strip(),
                 language=language,
                 instruct=instruct,
@@ -215,7 +237,8 @@ async def tts_generate(req: TTSGenerateRequest):
             ref_path = db.get_full_file_path(ref_file.file_path)
             if not ref_path.exists():
                 raise HTTPException(status_code=500, detail="参考音频文件丢失")
-            wav_bytes, sample_rate = generate_speech_clone(
+            wav_bytes, sample_rate = await run_in_threadpool(
+                generate_speech_clone,
                 text=req.text.strip(),
                 language=language,
                 ref_audio_path=str(ref_path),
@@ -335,7 +358,8 @@ async def tts_dub(req: TTSDubRequest):
             text = (item.get("text") or "").strip()
             if not text:
                 continue
-            wav_bytes, sr = _generate_one_segment(db, voice, text, language)
+            # 每行一个同步推理任务，放线程池后事件循环在行与行之间仍可服务其他请求
+            wav_bytes, sr = await run_in_threadpool(_generate_one_segment, db, voice, text, language)
             segments.append((start_sec, wav_bytes, sr))
     except HTTPException:
         raise
@@ -440,13 +464,13 @@ async def delete_preview_text(preview_text_id: str):
 
 
 @router.post("/preview/generate")
-async def preview_generate(req: PreviewGenerateRequest):
+async def preview_generate(req: PreviewGenerateRequest, background_tasks: BackgroundTasks):
     """
-    Generate preview audio: all voices×texts, one voice×all texts, or one voice×one text.
-    Skips (voice, preview_text) pairs that already have a preview file; for mode "one" overwrites.
+    启动预览音频生成任务：all（所有音色×所有文本）、voice（单音色）、one（单条，覆盖已有）。
+    单条合成耗时数分钟（9 音色约半小时），因此立即返回 task_id 并交给后台线程执行，
+    前端用 GET /preview/generate/progress/{task_id} 轮询进度。
     """
     db = get_db()
-    language = "Chinese"
 
     if req.mode not in ("all", "voice", "one"):
         raise HTTPException(status_code=400, detail="mode 必须为 all、voice 或 one")
@@ -457,67 +481,116 @@ async def preview_generate(req: PreviewGenerateRequest):
 
     voices = db.list_tts_voices()
     preview_texts = db.list_preview_texts()
-    if not preview_texts:
-        return {"generated": 0, "skipped": 0, "detail": "没有预览文本，请先添加"}
 
-    if req.mode == "voice":
+    if req.mode in ("voice", "one"):
         voices = [v for v in voices if v.id == req.voice_id]
         if not voices:
             raise HTTPException(status_code=404, detail="音色不存在")
     if req.mode == "one":
-        voices = [v for v in voices if v.id == req.voice_id]
         pt = db.get_preview_text(req.preview_text_id)
         if not pt:
             raise HTTPException(status_code=404, detail="预览文本不存在")
-        if not voices:
-            raise HTTPException(status_code=404, detail="音色不存在")
         preview_texts = [pt]
+    if not preview_texts:
+        raise HTTPException(status_code=400, detail="没有预览文本，请先添加")
 
-    generated = 0
-    skipped = 0
-    errors = []
+    total = len(voices) * len(preview_texts)
+    task_id = uuid.uuid4().hex[:12]
+    _preview_tasks[task_id] = {
+        "task_id": task_id,
+        "status": "pending",
+        "progress": 0.0,
+        "message": f"等待开始…（共 {total} 条）",
+        "total": total,
+        "generated": 0,
+        "skipped": 0,
+        "errors": [],
+        "error": None,
+    }
+    _prune_preview_tasks()
 
-    for voice in voices:
-        for pt in preview_texts:
-            existing = db.get_preview_file_id(voice.id, pt.id)
-            if req.mode != "one" and existing:
-                skipped += 1
+    # 同步函数会被 BackgroundTasks 放到线程池执行，不会占用事件循环
+    background_tasks.add_task(
+        _run_preview_generate,
+        task_id,
+        req.mode,
+        [v.id for v in voices],
+        [p.id for p in preview_texts],
+    )
+    return {"task_id": task_id, "status": "pending", "total": total}
+
+
+def _run_preview_generate(task_id: str, mode: str, voice_ids: List[str], preview_text_ids: List[str]) -> None:
+    """后台逐条合成预览音频并记录进度；单条失败只记录错误，不中断整个任务。"""
+    state = _preview_tasks[task_id]
+    state["status"] = "processing"
+    db = get_db()
+    total = len(voice_ids) * len(preview_text_ids)
+    done = 0
+
+    try:
+        for voice_id in voice_ids:
+            voice = db.get_tts_voice(voice_id)
+            if not voice:
+                done += len(preview_text_ids)
                 continue
-            try:
-                wav_bytes, sample_rate = _generate_one_segment(db, voice, pt.text, language)
-            except HTTPException:
-                raise
-            except Exception as e:
-                logger.exception(f"Preview TTS failed voice={voice.id} text_id={pt.id}: {e}")
-                errors.append({"voice_id": voice.id, "preview_text_id": pt.id, "error": str(e)})
-                continue
+            for preview_text_id in preview_text_ids:
+                pt = db.get_preview_text(preview_text_id)
+                if not pt:
+                    done += 1
+                    continue
 
-            suffix = ".wav"
-            unique_name = f"preview_{uuid.uuid4().hex[:12]}{suffix}"
-            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as f:
-                f.write(wav_bytes)
-                temp_path = f.name
-            try:
-                new_file = db.add_file(
-                    source_path=temp_path,
-                    original_filename=unique_name,
-                    file_type="audio",
-                    file_category="tts_preview",
-                    folder_id=None,
-                    metadata={"voice_id": voice.id, "preview_text_id": pt.id},
-                )
-                db.set_preview_file(voice.id, pt.id, new_file.id)
-                generated += 1
-            except Exception as e:
-                logger.exception(f"Save preview file failed: {e}")
-                errors.append({"voice_id": voice.id, "preview_text_id": pt.id, "error": str(e)})
-            finally:
-                Path(temp_path).unlink(missing_ok=True)
+                done += 1
+                label = " ".join((pt.text or "").split())
+                state["message"] = f"正在生成 {voice.name}：{label[:16]}…（{done}/{total}）"
 
-    out = {"generated": generated, "skipped": skipped}
-    if errors:
-        out["errors"] = errors
-    return out
+                try:
+                    if mode != "one" and db.get_preview_file_id(voice_id, preview_text_id):
+                        state["skipped"] += 1
+                    else:
+                        wav_bytes, _ = _generate_one_segment(db, voice, pt.text, "Chinese")
+                        unique_name = f"preview_{uuid.uuid4().hex[:12]}.wav"
+                        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+                            f.write(wav_bytes)
+                            temp_path = f.name
+                        try:
+                            new_file = db.add_file(
+                                source_path=temp_path,
+                                original_filename=unique_name,
+                                file_type="audio",
+                                file_category="tts_preview",
+                                folder_id=None,
+                                metadata={"voice_id": voice_id, "preview_text_id": preview_text_id},
+                            )
+                            db.set_preview_file(voice_id, preview_text_id, new_file.id)
+                            state["generated"] += 1
+                        finally:
+                            Path(temp_path).unlink(missing_ok=True)
+                except Exception as e:
+                    logger.exception(f"Preview TTS failed voice={voice_id} text_id={preview_text_id}: {e}")
+                    state["errors"].append(
+                        {"voice_id": voice_id, "preview_text_id": preview_text_id, "error": str(e)}
+                    )
+
+                state["progress"] = round(done / total * 100, 1) if total else 100.0
+    except Exception as e:
+        logger.exception(f"Preview generate task {task_id} failed: {e}")
+        state["status"] = "failed"
+        state["error"] = str(e)
+        return
+
+    state["progress"] = 100.0
+    state["status"] = "completed"
+    state["message"] = f"生成完成：新增 {state['generated']} 条，跳过 {state['skipped']} 条"
+
+
+@router.get("/preview/generate/progress/{task_id}")
+async def preview_generate_progress(task_id: str):
+    """查询预览生成任务进度（前端轮询）。"""
+    task = _preview_tasks.get(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return task
 
 
 @router.get("/preview/status")

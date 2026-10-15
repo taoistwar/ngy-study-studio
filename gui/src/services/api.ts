@@ -415,6 +415,41 @@ export interface TTSPreviewStatusItem {
   file_id: string;
 }
 
+export interface TTSPreviewGenerateParams {
+  mode: "all" | "voice" | "one";
+  voice_id?: string;
+  preview_text_id?: string;
+}
+
+export interface TTSPreviewGenerateProgress {
+  task_id: string;
+  status: "pending" | "processing" | "completed" | "failed";
+  progress: number;
+  message: string;
+  total: number;
+  generated: number;
+  skipped: number;
+  errors?: Array<{ voice_id: string; preview_text_id: string; error: string }>;
+  error?: string | null;
+}
+
+// 预览合成单条就要数分钟，后端已改为后台任务：启动后拿 task_id，再轮询进度。
+const PREVIEW_POLL_INTERVAL_MS = 1000;
+
+const startPreviewGenerate = async (
+  params: TTSPreviewGenerateParams
+): Promise<{ task_id: string; status: string; total: number }> => {
+  const response = await api.post("/tts/preview/generate", params);
+  return response.data;
+};
+
+const getPreviewGenerateProgress = async (
+  taskId: string
+): Promise<TTSPreviewGenerateProgress> => {
+  const response = await api.get(`/tts/preview/generate/progress/${taskId}`);
+  return response.data;
+};
+
 export const ttsApi = {
   getSpeakers: async (): Promise<{ speakers: TTSSpeaker[] }> => {
     const response = await api.get("/tts/speakers");
@@ -514,13 +549,21 @@ export const ttsApi = {
     const response = await api.get("/tts/preview/status");
     return response.data;
   },
-  generatePreviewAudios: async (params: {
-    mode: "all" | "voice" | "one";
-    voice_id?: string;
-    preview_text_id?: string;
-  }): Promise<{ generated: number; skipped: number; errors?: Array<{ voice_id: string; preview_text_id: string; error: string }> }> => {
-    const response = await api.post("/tts/preview/generate", params);
-    return response.data;
+  startPreviewGenerate,
+  getPreviewGenerateProgress,
+  // 启动生成任务并轮询到结束；onProgress 每次轮询回调，最终返回汇总结果
+  generatePreviewAudios: async (
+    params: TTSPreviewGenerateParams,
+    onProgress?: (progress: TTSPreviewGenerateProgress) => void
+  ): Promise<TTSPreviewGenerateProgress> => {
+    const { task_id } = await startPreviewGenerate(params);
+    for (;;) {
+      await new Promise((resolve) => setTimeout(resolve, PREVIEW_POLL_INTERVAL_MS));
+      const progress = await getPreviewGenerateProgress(task_id);
+      onProgress?.(progress);
+      if (progress.status === "completed") return progress;
+      if (progress.status === "failed") throw new Error(progress.error || "生成任务失败");
+    }
   },
 };
 

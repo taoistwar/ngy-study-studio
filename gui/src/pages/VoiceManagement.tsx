@@ -411,13 +411,17 @@ export default function VoiceManagement() {
       .generatePreviewAudios({ mode: "voice", voice_id: voiceId })
       .then((res) => {
         loadPreviewStatus();
-        setError("");
-        if (res.generated > 0 || res.skipped > 0) {
-          setError(`已生成 ${res.generated} 条，跳过 ${res.skipped} 条`);
+        const failed = res.errors?.length
+          ? `；失败：${res.errors.map((e) => e.error).join("; ")}`
+          : "";
+        if (res.generated > 0 || res.skipped > 0 || res.errors?.length) {
+          setError(`已生成 ${res.generated} 条，跳过 ${res.skipped} 条${failed}`);
           setTimeout(() => setError(""), 4000);
+        } else {
+          setError("");
         }
       })
-      .catch((e) => setError(e?.response?.data?.detail ?? "批量生成失败"))
+      .catch((e) => setError(e?.response?.data?.detail ?? e?.message ?? "批量生成失败"))
       .finally(() => setGenerateVoicePreviewLoading(null));
   };
 
@@ -427,8 +431,11 @@ export default function VoiceManagement() {
     setError("");
     ttsApi
       .generatePreviewAudios({ mode: "one", voice_id: voiceId, preview_text_id: previewTextId })
-      .then(() => loadPreviewStatus())
-      .catch((e) => setError(e?.response?.data?.detail ?? "生成失败"))
+      .then((res) => {
+        loadPreviewStatus();
+        if (res.errors?.length) setError(res.errors.map((e) => e.error).join("; "));
+      })
+      .catch((e) => setError(e?.response?.data?.detail ?? e?.message ?? "生成失败"))
       .finally(() => setGenerateOnePreviewLoading(null));
   };
 
@@ -445,14 +452,23 @@ export default function VoiceManagement() {
     let done = 0;
     for (const previewTextId of selectedPreviewTextIds) {
       try {
-        await ttsApi.generatePreviewAudios({
+        const res = await ttsApi.generatePreviewAudios({
           mode: "one",
           voice_id: selectPreviewVoice.id,
           preview_text_id: previewTextId,
         });
-        done++;
+        const itemErrors = res.errors ?? [];
+        if (itemErrors.length) {
+          const failed = itemErrors.map((item) => item.error).join("; ");
+          setError((prev) => (prev ? `${prev}; ` : "") + failed);
+        } else {
+          done++;
+        }
       } catch (e) {
-        setError((err) => (err ? `${err}; ` : "") + (e?.response?.data?.detail ?? "生成失败"));
+        const detail =
+          (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail ??
+          (e instanceof Error ? e.message : "生成失败");
+        setError((prev) => (prev ? `${prev}; ` : "") + detail);
       }
     }
     setGenerateSpecifiedLoading(false);
