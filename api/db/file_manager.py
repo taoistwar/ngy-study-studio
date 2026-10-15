@@ -3760,29 +3760,34 @@ MAX_AUDIO_SEGMENT_DURATION = 60.0
 def split_long_audio(
     db: DatabaseManager, file_id: str, file_record: FileRecord, max_duration: float | None, file_path_to_split: str
 ) -> List[FileRecord]:
-    """Check if audio file exceeds max duration and split if needed.
+    """返回待识别的音频单元：超长才拆子文件，否则就是原文件本身。
 
     Args:
         db: Database manager instance
         file_id: ID of the audio file to check
-        max_duration: Maximum duration in seconds (default: 600 = 10 minutes)
-        audio_file_path: Optional path to actual audio file (for video files where audio is extracted)
+        file_record: 记录（取其时长与扩展名；视频传视频记录，文件时长与拆分判断都以它为准）
+        max_duration: Maximum duration in seconds (default: 60)
+        file_path_to_split: 实际要拆分的音频路径（视频场景传提取出来的音频）
 
     Returns:
-        Tuple of (was_split, child_files, message)
-        - was_split: True if the file was split or already has children
-        - child_files: List of child file records (empty if no split needed)
-        - message: Status message
+        List[FileRecord]: 需要识别的单元列表
+        - 超过 max_duration：拆出的子文件（file_category='child'）
+        - 未超过：只返回 [file_record]，不产生任何音频子文件
     """
     if max_duration is None:
         max_duration = MAX_AUDIO_SEGMENT_DURATION
 
-    # Check if children already exist
-    existing_children = db.get_child_files(file_id)
-    if existing_children and len(existing_children) > 0:
+    # 已有的拆分子文件直接复用；只认音频/视频，识别生成的 srt/lrc 等文本文件不算
+    existing_children = [
+        child for child in db.get_child_files(file_id) if child.file_type in ("audio", "video")
+    ]
+    if existing_children:
         return existing_children
 
-    # Need to split the file
+    # 时长在限制内 → 无需拆分，直接用原文件识别（避免平白多出一个和原文件等长的音频子文件）
+    duration = file_record.duration
+    if duration and max_duration and duration <= max_duration:
+        return [file_record]
 
     try:
         original_ext = Path(file_record.original_filename).suffix.lower()
@@ -3794,6 +3799,16 @@ def split_long_audio(
             output_dir=str(FILES_DIR),
             output_format=original_ext.lstrip(".") if original_ext else None,
         )
+
+        # 只拆出一段说明根本没拆开（时长信息不准或没找到切点），同样按不拆分处理
+        if len(output_files) <= 1:
+            for output_path in output_files:
+                try:
+                    Path(output_path).unlink(missing_ok=True)
+                except OSError as e:
+                    logger.warning(f"Failed to clean up unsplit segment {output_path}: {e}")
+            logger.info(f"音频未能拆分（输出 {len(output_files)} 段），按不拆分识别: {file_id}")
+            return [file_record]
 
         # Add child files to database
         child_files = []

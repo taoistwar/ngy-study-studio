@@ -47,7 +47,7 @@ import {
 } from "@ant-design/icons";
 import type { ColumnsType } from "antd/es/table";
 import type { UploadFile } from "antd/es/upload/interface";
-import { fileApi, asrApi, type Folder } from "@/services/api";
+import { fileApi, asrApi, type ASRTaskProgress, type Folder } from "@/services/api";
 import type { FileRecord } from "@/types";
 import Waveform from "@/components/Waveform";
 import { formatTime } from "@/utils/audio";
@@ -93,6 +93,7 @@ export default function FileManager() {
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<React.ReactNode>(null);
   const [recognizing, setRecognizing] = useState(false);
+  const [recognizeProgress, setRecognizeProgress] = useState<ASRTaskProgress | null>(null);
   const [trimModalVisible, setTrimModalVisible] = useState(false);
   const [trimTargetId, setTrimTargetId] = useState<string | null>(null);
   const [trimTargetFile, setTrimTargetFile] = useState<FileRecord | null>(null);
@@ -543,6 +544,7 @@ export default function FileManager() {
     if (!recognizeTargetFile) return;
 
     setRecognizing(true);
+    setRecognizeProgress(null);
     setRecognizeModalVisible(false);
 
     try {
@@ -561,14 +563,12 @@ export default function FileManager() {
         maxSplit,
         options,
         recognizeTargetFile.file_type as "audio" | "video",
+        (progress) => setRecognizeProgress(progress),
       );
 
-      if (result.is_split) {
-        message.success(
-          `识别完成！已自动拆分为 ${result.child_count} 个片段，跳过 ${result.skipped_count} 个已有结果`,
-        );
-      } else {
-        message.success("识别完成");
+      message.success(result.summary || "识别完成");
+      if (result.warnings?.length) {
+        message.warning(`部分分段失败：${result.warnings[0]}`);
       }
 
       setRecognizeTargetFile(null);
@@ -577,6 +577,7 @@ export default function FileManager() {
       message.error("识别失败: " + (error as Error).message);
     } finally {
       setRecognizing(false);
+      setRecognizeProgress(null);
     }
   };
 
@@ -1218,7 +1219,11 @@ export default function FileManager() {
     >
       <Spin
         spinning={recognizing}
-        tip="正在识别中...长音频可能需要较长时间，请耐心等待"
+        tip={
+          recognizeProgress
+            ? `${recognizeProgress.message}，已用 ${Math.round(recognizeProgress.elapsed)} 秒`
+            : "正在识别中…（首次识别要加载模型，约 1 分钟）"
+        }
         style={{ height: "100%" }}
       >
         <div

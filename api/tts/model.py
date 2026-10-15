@@ -13,16 +13,17 @@ import soundfile as sf
 from nb_log import get_logger
 
 from api.config import MODELS_DIR
+from api.gpu import GPU_LOCK, free_cuda_cache, gpu_busy
 
 logger = get_logger(__name__, log_level_int=20)
 
 # 模型路径配置 - 由 .env 的 MODELS_DIR 指定，未配置时回退到项目内 data/models（与 ASR 一致）
 _BASE_MODEL_DIR = str(MODELS_DIR)
 
-# 推理串行锁：接口改为在线程池/后台线程执行后，多个请求会并发调用本模块，
-# 同时进 CUDA 会争抢显存与上下文（1.7B 模型已占约 9.5G/10G），故显式串行化。
+# 推理串行锁：与 ASR 共用的 GPU_LOCK（10G 卡装不下 TTS + ASR 两套模型，
+# 同侧并发也只是排队，串行化能避免显存争抢与 CUDA 上下文损坏）。
 # 用 RLock 是为了允许 generate_* 在持锁期间再进入 get_tts_* 加载模型。
-_INFERENCE_LOCK = threading.RLock()
+_INFERENCE_LOCK = GPU_LOCK
 
 # 语速范围：模型本身没有语速参数，用 ffmpeg atempo 后处理实现（保持音高不变）
 SPEED_MIN = 0.5
@@ -31,12 +32,33 @@ SPEED_MAX = 2.0
 
 def inference_busy() -> bool:
     """当前是否有推理正在执行（用于给排队等待的任务提示，避免看起来像卡死）。"""
-    # RLock 没有 locked()，这里用一次非阻塞 acquire 试探；同线程持锁时会重入，
-    # 那正是「本线程在跑推理」的情况，对排队判断来说等同于不忙。
-    if _INFERENCE_LOCK.acquire(blocking=False):
-        _INFERENCE_LOCK.release()
-        return False
-    return True
+    return gpu_busy()
+
+
+def release_tts_models() -> None:
+    """释放 TTS 模型占用的显存（ASR 需要显存时调用；下次合成会自动重新加载）。
+
+    必须在 GPU_LOCK 内执行：既避免与正在跑的合成抢模型，也保证释放完后没有别的线程
+    立刻又把它加载回来。RLock 可重入，已持锁的调用方直接调用即可。
+    """
+    global _tts_model, _tts_base_model, _tts_design_model
+    with GPU_LOCK:
+        held = [
+            name
+            for name, model in (
+                ("custom_voice", _tts_model),
+                ("base", _tts_base_model),
+                ("design", _tts_design_model),
+            )
+            if model is not None
+        ]
+        if not held:
+            return
+        _tts_model = None
+        _tts_base_model = None
+        _tts_design_model = None
+        free_cuda_cache()
+        logger.info(f"已释放 TTS 模型显存（{', '.join(held)}），下次合成会重新加载")
 
 
 def apply_speed_to_wav(wav_bytes: bytes, speed: float) -> bytes:
@@ -204,6 +226,15 @@ def _download_model(model_id: str, local_path: str) -> None:
     logger.info(f"TTS 模型下载完成: {model_id}")
 
 
+def _free_vram_for_tts() -> None:
+    """加载 TTS 模型前先释放 ASR 模型显存（10G 卡装不下两套模型，残留就会 OOM）。"""
+    try:
+        from api.asr import release_asr_model
+    except Exception:
+        return
+    release_asr_model()
+
+
 def get_tts_model():
     """Get or create the CustomVoice TTS model singleton (lazy load on first use)."""
     global _tts_model
@@ -214,6 +245,7 @@ def get_tts_model():
                     import torch
                     from qwen_tts import Qwen3TTSModel
 
+                    _free_vram_for_tts()
                     local_path = _get_local_model_path(_MODEL_ID)
                     if not _is_model_downloaded(_MODEL_ID):
                         _download_model(_MODEL_ID, local_path)
@@ -240,6 +272,7 @@ def get_tts_base_model():
                     import torch
                     from qwen_tts import Qwen3TTSModel
 
+                    _free_vram_for_tts()
                     local_path = _get_local_model_path(_BASE_MODEL_ID)
                     if not _is_model_downloaded(_BASE_MODEL_ID):
                         _download_model(_BASE_MODEL_ID, local_path)
@@ -266,6 +299,7 @@ def get_tts_design_model():
                     import torch
                     from qwen_tts import Qwen3TTSModel
 
+                    _free_vram_for_tts()
                     local_path = _get_local_model_path(_DESIGN_MODEL_ID)
                     if not _is_model_downloaded(_DESIGN_MODEL_ID):
                         _download_model(_DESIGN_MODEL_ID, local_path)

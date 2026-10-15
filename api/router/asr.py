@@ -7,11 +7,13 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
+import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, File, Form, HTTPException, UploadFile
 from fastapi.websockets import WebSocket, WebSocketDisconnect
 from nb_log import get_logger
 from pydantic import BaseModel
@@ -21,10 +23,12 @@ from api.db.file_manager import (
     FILES_DIR,
     MAX_AUDIO_SEGMENT_DURATION,
     DatabaseManager,
+    FileRecord,
     get_db,
     merge_asr_results,
     split_long_audio,
 )
+from api.gpu import GPU_LOCK
 
 router = APIRouter(prefix="/api/asr", tags=["asr"])
 
@@ -233,154 +237,220 @@ class ASRResult(BaseModel):
     created_at: str
 
 
-async def _recognize_offline_audio(file_id: str, request: RecognizeRequest):
-    """Shared helper for offline recognition endpoints.
+# ============== 离线识别：后台任务 ==============
 
-    The helper performs database lookup, type checking, optional audio
-    extraction for videos, and dispatches either the single-file or split-
-    file processing logic.  The ``expected_type`` argument is either
-    ``"audio"`` or ``"video"`` and controls validation as well as
-    video-specific behavior.
-    """
-    db = get_db()
-
-    file = db.get_file(file_id)
-    if not file:
-        raise HTTPException(status_code=404, detail="文件不存在")
-
-    extracted_audio_file = None
-
-    try:
-        # Determine which file will actually be passed to ASR
-        audio_file_path = db.get_full_file_path(file.file_path)
-
-        max_duration = request.max_split_duration or MAX_AUDIO_SEGMENT_DURATION
-
-        child_files = split_long_audio(
-            db,
-            file_id,
-            file_record=file,
-            max_duration=max_duration,
-            file_path_to_split=audio_file_path,  # type: ignore
-        )
-        result = await _process_split_files(
-            db=db,
-            parent_file_id=file_id,
-            child_files=child_files,
-            model_name=request.model_name,
-            generate_lyrics=request.generate_lyrics,
-            generate_subtitle=request.generate_subtitle,
-            original_video_file=None,
-            extracted_audio_file=extracted_audio_file,
-        )
-        return result
-
-    except Exception as e:
-        logger.exception(f"Recognition error for file {file_id}")
-        raise HTTPException(status_code=500, detail=str(e))
+# 识别是分钟级的活：模型加载（含强制对齐，实测约 1 分钟）+ 逐段推理，长音频还会更久。
+# 挂在单个 HTTP 请求上，前端 10 分钟就超时并误报「识别失败」，而后端其实还在跑。
+# 因此 POST 只登记任务并立即返回，前端用 GET /asr/tasks/{task_id} 轮询进度。
+_asr_tasks: dict[str, dict] = {}
+_MAX_ASR_TASKS = 20
 
 
-async def _recognize_offline_video(file_id: str, request: RecognizeRequest):
-    """Shared helper for offline recognition endpoints.
+def _prune_asr_tasks() -> None:
+    """只保留最近若干条已结束的任务，避免任务表无限增长。"""
+    if len(_asr_tasks) <= _MAX_ASR_TASKS:
+        return
+    for tid in list(_asr_tasks):
+        if len(_asr_tasks) <= _MAX_ASR_TASKS:
+            break
+        if _asr_tasks[tid]["status"] in ("completed", "failed"):
+            _asr_tasks.pop(tid, None)
 
-    The helper performs database lookup, type checking, optional audio
-    extraction for videos, and dispatches either the single-file or split-
-    file processing logic.  The ``expected_type`` argument is either
-    ``"audio"`` or ``"video"`` and controls validation as well as
-    video-specific behavior.
-    """
-    db = get_db()
 
-    file = db.get_file(file_id)
-    if not file:
-        raise HTTPException(status_code=404, detail="文件不存在")
+def _create_asr_task(message: str) -> str:
+    """登记一个后台识别任务并返回 task_id。"""
+    task_id = uuid.uuid4().hex[:12]
+    _asr_tasks[task_id] = {
+        "task_id": task_id,
+        "status": "pending",
+        "progress": 0.0,
+        "message": message,
+        "total": 0,
+        "done": 0,
+        "result": None,
+        "error": None,
+        "started": time.time(),
+    }
+    _prune_asr_tasks()
+    return task_id
 
-    extracted_audio_file = None
 
-    logger.info(f"Processing video file {file_id}: {file.original_filename}")
+def _friendly_error(exc: Exception) -> str:
+    """把底层异常翻成用户能据此行动的说法。"""
+    text = str(exc)
+    if "out of memory" in text.lower():
+        return "显存不足（CUDA out of memory）：等待其它合成/识别任务结束后重试；仍失败请重启后端服务"
+    return text
 
-    # Get full file path for processing
+
+def _extract_video_audio(db: DatabaseManager, file: FileRecord) -> FileRecord:
+    """把视频里的音轨抽成 wav 并登记为「提取」文件，返回该文件记录。"""
     full_file_path = db.get_full_file_path(file.file_path)
 
-    # Check if video has audio stream
     if not has_audio_stream(str(full_file_path)):
         raise HTTPException(status_code=400, detail="视频文件没有音频轨道，无法识别")
 
-    # Extract audio from video to a temporary file first
     temp_dir = Path(tempfile.gettempdir())
-    temp_audio_path = str(temp_dir / f"{file_id}_extracted_audio.wav")
+    temp_audio_path = str(temp_dir / f"{file.id}_extracted_audio.wav")
 
     success, error_msg = extract_audio_from_video(str(full_file_path), temp_audio_path)
     if not success:
-        logger.error(f"Failed to extract audio from video {file_id}: {error_msg}")
+        logger.error(f"Failed to extract audio from video {file.id}: {error_msg}")
         raise HTTPException(status_code=500, detail=f"音频提取失败: {error_msg}")
 
-    logger.info(f"Successfully extracted audio from video {file_id} to {temp_audio_path}")
+    logger.info(f"Successfully extracted audio from video {file.id} to {temp_audio_path}")
 
     extracted_audio_file = db.add_file(
         source_path=temp_audio_path,
         original_filename=f"{Path(file.original_filename).stem}_extracted_audio.wav",
         file_type="audio",
         file_category="extract",
-        ref_id=file_id,
+        ref_id=file.id,
     )
     logger.info(f"Added extracted audio file to database: {extracted_audio_file.id}")
 
-    # Clean up temp file after adding to database
     try:
         Path(temp_audio_path).unlink(missing_ok=True)
     except Exception as e:
         logger.warning(f"Failed to clean up temp audio file: {e}")
 
+    return extracted_audio_file
+
+
+async def _start_offline_task(
+    file_id: str,
+    request: RecognizeRequest,
+    expect_video: bool,
+    background_tasks: BackgroundTasks,
+):
+    """校验文件后立即返回 task_id，真正的识别丢到后台线程执行。"""
+    db = get_db()
+    file = db.get_file(file_id)
+    if not file:
+        raise HTTPException(status_code=404, detail="文件不存在")
+
+    if expect_video and file.file_type != "video":
+        raise HTTPException(status_code=400, detail="只能识别视频文件")
+    if not expect_video and file.file_type not in ("audio", "video"):
+        raise HTTPException(status_code=400, detail="只能识别音频或视频文件")
+
+    task_id = _create_asr_task("等待开始…")
+    background_tasks.add_task(_run_offline_task, task_id, file_id, request, expect_video)
+    return {"task_id": task_id, "status": "pending", "total": 0}
+
+
+def _run_offline_task(
+    task_id: str,
+    file_id: str,
+    request: RecognizeRequest,
+    expect_video: bool,
+) -> None:
+    """后台完成整条离线识别链路（BackgroundTasks 对同步函数会用线程池执行）。"""
+    state = _asr_tasks[task_id]
+    db = get_db()
     try:
-        # Determine which file will actually be passed to ASR
-        audio_file_path = db.get_full_file_path(extracted_audio_file.file_path)
+        state["status"] = "processing"
+        file = db.get_file(file_id)
+        if not file:
+            raise HTTPException(status_code=404, detail="文件不存在")
+
+        extracted_audio_file = None
+        if expect_video:
+            state["message"] = "正在从视频中提取音频…"
+            logger.info(f"Processing video file {file_id}: {file.original_filename}")
+            extracted_audio_file = _extract_video_audio(db, file)
+            audio_file_path = str(db.get_full_file_path(extracted_audio_file.file_path))
+        else:
+            audio_file_path = str(db.get_full_file_path(file.file_path))
 
         max_duration = request.max_split_duration or MAX_AUDIO_SEGMENT_DURATION
-        child_files = split_long_audio(
+        state["message"] = "正在检查音频长度…"
+
+        # 只有超长音频才拆分子文件；短音频直接用原文件识别，避免多出一个音频子文件
+        units = split_long_audio(
             db,
             file_id,
             file_record=file,
             max_duration=max_duration,
-            file_path_to_split=str(audio_file_path),  # type: ignore
+            file_path_to_split=audio_file_path,
+        )
+        if not units:
+            units = [file]
+        is_split = units[0].id != file_id and len(units) > 1
+
+        state["total"] = len(units)
+        state["message"] = (
+            f"音频较长，已拆分为 {len(units)} 段，开始识别…" if is_split else "开始识别…"
         )
 
-        result = await _process_split_files(
+        result = _process_units(
             db=db,
             parent_file_id=file_id,
-            child_files=child_files,
+            units=units,
+            is_split=is_split,
             model_name=request.model_name,
             generate_lyrics=request.generate_lyrics,
             generate_subtitle=request.generate_subtitle,
-            original_video_file=file,
+            original_video_file=file if expect_video else None,
             extracted_audio_file=extracted_audio_file,
+            state=state,
         )
 
-        result["is_video"] = True
-        result["video_filename"] = file.original_filename
-        result["extracted_audio_file_id"] = extracted_audio_file.id if extracted_audio_file else None
+        if expect_video:
+            result["is_video"] = True
+            result["video_filename"] = file.original_filename
+            result["extracted_audio_file_id"] = (
+                extracted_audio_file.id if extracted_audio_file else None
+            )
 
-        return result
-
+        state["result"] = result
+        state["done"] = state["total"]
+        state["progress"] = 100.0
+        state["status"] = "completed"
+        state["message"] = result.get("summary") or "识别完成"
+    except HTTPException as e:
+        logger.warning(f"ASR task {task_id} failed: {e.detail}")
+        state["status"] = "failed"
+        state["error"] = e.detail
     except Exception as e:
-        logger.exception(f"Recognition error for file {file_id}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception(f"ASR task {task_id} failed: {e}")
+        state["status"] = "failed"
+        state["error"] = _friendly_error(e)
+
+
+@router.get("/tasks/{task_id}")
+async def asr_task_progress(task_id: str):
+    """查询后台识别任务进度，完成后从 result 取识别结果与生成的歌词/字幕文件。"""
+    task = _asr_tasks.get(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return {
+        "task_id": task["task_id"],
+        "status": task["status"],
+        "progress": task["progress"],
+        "message": task["message"],
+        "total": task["total"],
+        "done": task["done"],
+        "elapsed": round(time.time() - task["started"], 1),
+        "result": task["result"],
+        "error": task["error"],
+    }
 
 
 @router.post("/offline/audio/{file_id}")
-async def recognize_audio(file_id: str, request: RecognizeRequest):
-    """Recognize speech from an existing audio file."""
-    return await _recognize_offline_audio(file_id, request)
+async def recognize_audio(file_id: str, request: RecognizeRequest, background_tasks: BackgroundTasks):
+    """识别已有音频文件：立即返回 task_id，进度用 GET /asr/tasks/{task_id} 轮询。"""
+    return await _start_offline_task(file_id, request, expect_video=False, background_tasks=background_tasks)
 
 
 @router.post("/offline/video/{file_id}")
-async def recognize_video(file_id: str, request: RecognizeRequest):
-    """Recognize speech from an existing video file."""
-    return await _recognize_offline_video(file_id, request)
+async def recognize_video(file_id: str, request: RecognizeRequest, background_tasks: BackgroundTasks):
+    """识别已有视频文件：立即返回 task_id，进度用 GET /asr/tasks/{task_id} 轮询。"""
+    return await _start_offline_task(file_id, request, expect_video=True, background_tasks=background_tasks)
 
 
 @router.post("/offline/{file_id}")
-async def recognize_file(file_id: str, request: RecognizeRequest):
+async def recognize_file(file_id: str, request: RecognizeRequest, background_tasks: BackgroundTasks):
     """Legacy endpoint preserved for compatibility.
 
     This route inspects the file type in the database and forwards the
@@ -393,27 +463,47 @@ async def recognize_file(file_id: str, request: RecognizeRequest):
     if not file:
         raise HTTPException(status_code=404, detail="文件不存在")
 
+    if file.file_type == "video":
+        return await _start_offline_task(file_id, request, expect_video=True, background_tasks=background_tasks)
     if file.file_type == "audio":
-        return await _recognize_offline_audio(file_id, request)
-    elif file.file_type == "video":
-        return await _recognize_offline_video(file_id, request)
-    else:
-        raise HTTPException(status_code=400, detail="只能识别音频或视频文件")
+        return await _start_offline_task(file_id, request, expect_video=False, background_tasks=background_tasks)
+    raise HTTPException(status_code=400, detail="只能识别音频或视频文件")
 
 
-async def _process_split_files(
+def _transcribe_unit(asr: ASRModel, audio_path: str, need_timestamps: bool):
+    """识别单个单元，返回 (ASRResult, 是否退化为无时间戳)。
+
+    带时间戳识别要额外加载强制对齐模型（0.6B）；它加载失败（最典型是显存不足）
+    不该让整条识别白跑——退化为纯文本识别，时间轴按文本长度估算（见 _segments_from_full_text）。
+    """
+    try:
+        return asr.transcribe_file(audio_path, return_timestamps=need_timestamps), False
+    except Exception as e:
+        if not need_timestamps:
+            raise
+        logger.warning(f"带时间戳识别失败，退化为无时间戳识别（时间轴按文本长度估算）: {e}")
+        return asr.transcribe_file(audio_path, return_timestamps=False), True
+
+
+def _process_units(
     db: DatabaseManager,
     parent_file_id: str,
-    child_files: List,
+    units: List,
+    is_split: bool,
     model_name: str,
     generate_lyrics: bool = False,
     generate_subtitle: bool = False,
     original_video_file=None,
     extracted_audio_file=None,
+    state: Optional[dict] = None,
 ):
-    """Process split child files sequentially and merge results."""
+    """识别各音频单元、合并结果，并按需生成歌词(.lrc)/字幕(.srt)文件。
+
+    ``units`` 是待识别的音频单元：长音频被拆分时是拆分子文件；未拆分时就是文件本身
+    ——这样短音频不会再平白多出一个音频子文件。识别结果与生成的文件都挂在父文件上。
+    """
     asr = ASRModel()
-    asr.load_model(model_name)
+    need_timestamps = bool(generate_lyrics or generate_subtitle)
 
     parent_file = db.get_file(parent_file_id)
 
@@ -421,127 +511,181 @@ async def _process_split_files(
     skipped_count = 0
     all_segments = []
     cumulative_time = 0.0
+    errors: List[str] = []
+    detected_language = None
+    # 强制对齐（时间戳）起不来时就整体降级：整批按文本长度估算时间轴，不再每段重试
+    timestamps_unavailable = False
+    timestamps_enabled = need_timestamps
 
-    for idx, child in enumerate(child_files):
-        logger.info(f"Processing child file {idx + 1}/{len(child_files)}: {child.id}")
-
-        # Check if this child already has a valid ASR history
-        existing_history = db.get_latest_valid_asr_history(child.id)
-
-        if existing_history and existing_history.get("text"):
-            # Skip recognition, use existing result
-            logger.info(f"Skipping child {child.id}: already has valid result")
-            skipped_count += 1
-            processed_results.append(
-                {
-                    "file_id": child.id,
-                    "original_filename": child.original_filename,
-                    "duration": child.duration,
-                    "text": existing_history["text"],
-                    "history_id": existing_history["id"],
-                    "skipped": True,
-                }
-            )
-
-            # Collect segments from existing history with time offset
-            if generate_subtitle:
-                existing_metadata = existing_history.get("metadata", {})
-                if isinstance(existing_metadata, str):
-                    try:
-                        existing_metadata = json.loads(existing_metadata)
-                    except Exception:
-                        existing_metadata = {}
-                existing_segments = existing_metadata.get("segments", [])
-                for seg in existing_segments:
-                    all_segments.append(
-                        {
-                            "text": seg.get("text", ""),
-                            "start": seg.get("start", 0) + cumulative_time,
-                            "end": seg.get("end", 0) + cumulative_time,
-                        }
-                    )
-
-            cumulative_time += child.duration
-            continue
-
-        # Run ASR on this child
+    # 整批识别期间持有 GPU 锁：既不与 TTS 抢显存，也避免识别到一半模型被释放、每段都要重新加载
+    with GPU_LOCK:
+        # 先加载模型，让「加载模型」这段耗时对用户可见
         try:
-            # Get full file path for child file
-            child_full_path = db.get_full_file_path(child.file_path)
-            result = asr.transcribe_file(
-                str(child_full_path),
-                return_timestamps=generate_lyrics or generate_subtitle,
-            )
-
-            # Prepare child metadata with segments for future retrieval
-            child_metadata = {}
-            child_segments = []
-
-            # Collect segments with time offset
-            if generate_subtitle and result.segments:
-                for seg in result.segments:
-                    child_segments.append(
-                        {
-                            "text": seg["text"],
-                            "start": seg["start"],
-                            "end": seg["end"],
-                        }
-                    )
-                    all_segments.append(
-                        {
-                            "text": seg["text"],
-                            "start": seg["start"] + cumulative_time,
-                            "end": seg["end"] + cumulative_time,
-                        }
-                    )
-
-                if child_segments:
-                    child_metadata["segments"] = child_segments
-
-            # Save history for this child
-            history_id = db.add_asr_history(
-                file_id=child.id,
-                text=result.text,
-                model_name=model_name,
-                language=result.language,
-                source_type="offline",
-                metadata=child_metadata if child_metadata else None,
-            )
-
-            processed_results.append(
-                {
-                    "file_id": child.id,
-                    "original_filename": child.original_filename,
-                    "duration": child.duration,
-                    "text": result.text,
-                    "history_id": history_id,
-                    "skipped": False,
-                }
-            )
-
-            cumulative_time += child.duration
-            logger.info(f"Completed child {child.id}: text length = {len(result.text)}")
-
+            asr.load_model(model_name, with_forced_aligner=need_timestamps)
         except Exception as e:
-            logger.exception(f"Failed to process child {child.id}")
-            processed_results.append(
-                {
-                    "file_id": child.id,
-                    "original_filename": child.original_filename,
-                    "duration": child.duration,
-                    "text": "",
-                    "error": str(e),
-                }
-            )
-            if child.duration:
-                cumulative_time += child.duration
+            if not need_timestamps:
+                raise
+            timestamps_unavailable = True
+            timestamps_enabled = False
+            logger.warning(f"强制对齐模型加载失败，本次改为无时间戳识别（时间轴按文本长度估算）: {e}")
+            if state is not None:
+                state["message"] = "时间戳对齐不可用，改按文本长度估算时间轴…"
 
-    # Merge results from all children
-    merged_text, results = merge_asr_results(db, child_files)
+        for idx, unit in enumerate(units):
+            logger.info(f"Processing unit {idx + 1}/{len(units)}: {unit.id}")
+            if state is not None:
+                state["done"] = idx
+                state["progress"] = round(idx / len(units) * 100, 1)
+                state["message"] = (
+                    f"正在识别第 {idx + 1}/{len(units)} 段…（{unit.original_filename}）"
+                )
+
+            # 单元就是父文件本身时（未拆分）不写单元历史，最后统一写父文件的历史，避免留下两条
+            save_unit_history = unit.id != parent_file_id
+
+            # 派生的音频（拆分子文件、视频提取的音频）已有有效结果时跳过；
+            # 未拆分时单元就是原文件，不跳过——用户点识别就是想重跑并生成歌词/字幕
+            existing_history = (
+                db.get_latest_valid_asr_history(unit.id) if save_unit_history else None
+            )
+
+            if existing_history and existing_history.get("text"):
+                logger.info(f"Skipping unit {unit.id}: already has valid result")
+                skipped_count += 1
+                processed_results.append(
+                    {
+                        "file_id": unit.id,
+                        "original_filename": unit.original_filename,
+                        "duration": unit.duration,
+                        "text": existing_history["text"],
+                        "history_id": existing_history["id"],
+                        "skipped": True,
+                    }
+                )
+
+                # Collect segments from existing history with time offset
+                if need_timestamps:
+                    existing_metadata = existing_history.get("metadata", {})
+                    if isinstance(existing_metadata, str):
+                        try:
+                            existing_metadata = json.loads(existing_metadata)
+                        except Exception:
+                            existing_metadata = {}
+                    existing_segments = existing_metadata.get("segments", [])
+                    for seg in existing_segments:
+                        all_segments.append(
+                            {
+                                "text": seg.get("text", ""),
+                                "start": seg.get("start", 0) + cumulative_time,
+                                "end": seg.get("end", 0) + cumulative_time,
+                            }
+                        )
+
+                cumulative_time += unit.duration or 0.0
+                continue
+
+            # Run ASR on this unit
+            try:
+                unit_full_path = db.get_full_file_path(unit.file_path)
+                result, timestamps_fallback = _transcribe_unit(
+                    asr, str(unit_full_path), timestamps_enabled
+                )
+                if detected_language is None:
+                    detected_language = result.language
+                if timestamps_fallback:
+                    timestamps_unavailable = True
+                    timestamps_enabled = False
+                    if state is not None:
+                        state["message"] = "时间戳对齐不可用，改按文本长度估算时间轴…"
+
+                # Prepare unit metadata with segments for future retrieval
+                unit_metadata = {}
+                unit_segments = []
+
+                # Collect segments with time offset
+                if need_timestamps and result.segments:
+                    for seg in result.segments:
+                        unit_segments.append(
+                            {
+                                "text": seg["text"],
+                                "start": seg["start"],
+                                "end": seg["end"],
+                            }
+                        )
+                        all_segments.append(
+                            {
+                                "text": seg["text"],
+                                "start": seg["start"] + cumulative_time,
+                                "end": seg["end"] + cumulative_time,
+                            }
+                        )
+
+                    if unit_segments:
+                        unit_metadata["segments"] = unit_segments
+
+                history_id = None
+                if save_unit_history:
+                    history_id = db.add_asr_history(
+                        file_id=unit.id,
+                        text=result.text,
+                        model_name=model_name,
+                        language=result.language,
+                        source_type="offline",
+                        metadata=unit_metadata if unit_metadata else None,
+                    )
+
+                processed_results.append(
+                    {
+                        "file_id": unit.id,
+                        "original_filename": unit.original_filename,
+                        "duration": unit.duration,
+                        "text": result.text,
+                        "history_id": history_id,
+                        "skipped": False,
+                        "timestamps_fallback": timestamps_fallback,
+                    }
+                )
+
+                cumulative_time += unit.duration or 0.0
+                logger.info(f"Completed unit {unit.id}: text length = {len(result.text)}")
+
+            except Exception as e:
+                logger.exception(f"Failed to process unit {unit.id}")
+                errors.append(f"{unit.original_filename}: {_friendly_error(e)}")
+                processed_results.append(
+                    {
+                        "file_id": unit.id,
+                        "original_filename": unit.original_filename,
+                        "duration": unit.duration,
+                        "text": "",
+                        "error": str(e),
+                    }
+                )
+                cumulative_time += unit.duration or 0.0
+
+        if state is not None:
+            state["done"] = len(units)
+            state["message"] = "正在整理识别结果…"
+
+    # Merge results
+    if is_split:
+        merged_text, results = merge_asr_results(db, units)
+    else:
+        merged_text = "\n".join(
+            r.get("text", "") for r in processed_results if r.get("text")
+        )
+        results = processed_results
+
+    if not merged_text and errors:
+        # 每段都失败时以前会「假成功」（返回空文本），用户只看到一个空的识别记录
+        raise HTTPException(
+            status_code=500,
+            detail="识别失败：" + "；".join(errors[:3]),
+        )
 
     total_duration = cumulative_time
     segments_to_use = all_segments
-    if generate_lyrics or generate_subtitle:
+    if need_timestamps:
         if not _segments_coverage_ok(all_segments, merged_text):
             logger.warning(
                 "ASR segments do not cover full text, using fallback segments from full text"
@@ -554,48 +698,53 @@ async def _process_split_files(
     metadata = {}
     lyrics_file_record = None
     subtitle_file_record = None
+    lyrics_filename = None
+    subtitle_filename = None
 
-    if generate_lyrics and segments_to_use:
-        lyrics_filename = Path(parent_file.original_filename).stem + ".lrc"
-        lyrics_path = FILES_DIR / lyrics_filename
-        generate_lrc_file(segments_to_use, lyrics_path)
+    # 歌词/字幕先落在临时目录，入库时由 add_file 拷进 FILES_DIR，避免在文件目录里留下同名副本
+    with tempfile.TemporaryDirectory() as temp_dir:
+        if generate_lyrics and segments_to_use:
+            lyrics_filename = Path(parent_file.original_filename).stem + ".lrc"
+            lyrics_path = Path(temp_dir) / lyrics_filename
+            generate_lrc_file(segments_to_use, lyrics_path)
 
-        # Add lyrics file to files table
-        if lyrics_path.exists():
-            lyrics_file_record = db.add_file(
-                source_path=str(lyrics_path),
-                original_filename=lyrics_filename,
-                file_type="lyrics",
-                file_category="convert",
-                ref_id=parent_file_id,
-            )
-            metadata["lyrics_file_id"] = lyrics_file_record.id
-            metadata["lyrics_file"] = lyrics_filename
+            # Add lyrics file to files table
+            if lyrics_path.exists():
+                lyrics_file_record = db.add_file(
+                    source_path=str(lyrics_path),
+                    original_filename=lyrics_filename,
+                    file_type="lyrics",
+                    file_category="convert",
+                    ref_id=parent_file_id,
+                )
+                metadata["lyrics_file_id"] = lyrics_file_record.id
+                metadata["lyrics_file"] = lyrics_filename
 
-    if generate_subtitle and segments_to_use:
-        srt_filename = Path(parent_file.original_filename).stem + ".srt"
-        srt_path = FILES_DIR / srt_filename
-        generate_srt_file(segments_to_use, srt_path)
+        if generate_subtitle and segments_to_use:
+            subtitle_filename = Path(parent_file.original_filename).stem + ".srt"
+            srt_path = Path(temp_dir) / subtitle_filename
+            generate_srt_file(segments_to_use, srt_path)
 
-        # Add subtitle file to files table
-        if srt_path.exists():
-            subtitle_file_record = db.add_file(
-                source_path=str(srt_path),
-                original_filename=srt_filename,
-                file_type="subtitles",
-                file_category="convert",
-                ref_id=parent_file_id,
-            )
-            metadata["subtitle_file_id"] = subtitle_file_record.id
-            metadata["subtitle_file"] = srt_filename
+            # Add subtitle file to files table
+            if srt_path.exists():
+                subtitle_file_record = db.add_file(
+                    source_path=str(srt_path),
+                    original_filename=subtitle_filename,
+                    file_type="subtitles",
+                    file_category="convert",
+                    ref_id=parent_file_id,
+                )
+                metadata["subtitle_file_id"] = subtitle_file_record.id
+                metadata["subtitle_file"] = subtitle_filename
 
     # Add ASR history for the parent file (extracted audio or original audio)
+    source_type = "offline_split" if is_split else "offline"
     parent_history_id = db.add_asr_history(
         file_id=parent_file_id,
         text=merged_text,
         model_name=model_name,
-        language=None,
-        source_type="offline_split",
+        language=detected_language,
+        source_type=source_type,
         metadata=metadata if metadata else None,
     )
 
@@ -605,35 +754,50 @@ async def _process_split_files(
         video_metadata = metadata.copy() if metadata else {}
         video_metadata["extracted_audio_file_id"] = extracted_audio_file.id
         video_metadata["processed_as_audio"] = True
-        video_metadata["is_split"] = True
-        video_metadata["child_count"] = len(child_files)
+        video_metadata["is_split"] = is_split
+        video_metadata["child_count"] = len(units) if is_split else 0
 
         video_history_id = db.add_asr_history(
             file_id=original_video_file.id,
             text=merged_text,
             model_name=model_name,
-            language=None,
-            source_type="offline_split",
+            language=detected_language,
+            source_type=source_type,
             metadata=video_metadata if video_metadata else None,
         )
-        logger.info(f"Added ASR history for video file (split): {video_history_id}")
+        logger.info(f"Added ASR history for video file: {video_history_id}")
+
+    generated_files = [f for f in (lyrics_filename, subtitle_filename) if f]
+    if merged_text:
+        summary = "识别完成"
+        if generated_files:
+            summary += "，已生成 " + "、".join(generated_files)
+        if timestamps_unavailable and generated_files:
+            summary += "（时间轴按文本长度估算）"
+    else:
+        summary = "识别完成，但没有识别到文本内容（音频中可能没有语音），未生成歌词/字幕文件"
 
     response_segments = (
         segments_to_use
-        if (generate_lyrics or generate_subtitle) and segments_to_use
+        if need_timestamps and segments_to_use
         else all_segments
     )
     response = {
         "id": parent_history_id,
         "file_id": parent_file_id,
         "text": merged_text,
-        "is_split": True,
-        "child_count": len(child_files),
+        "is_split": is_split,
+        "child_count": len(units) if is_split else 0,
+        "skipped_count": skipped_count,
+        "unit_count": len(units),
         "segments": response_segments,
         "model_name": model_name,
-        "language": None,
-        "source_type": "offline_split",
+        "language": detected_language,
+        "source_type": source_type,
         "created_at": datetime.now().isoformat(),
+        "summary": summary,
+        "warnings": errors,
+        "timestamps_fallback": len(units) if timestamps_unavailable else 0,
     }
 
     # Add video-related info if applicable

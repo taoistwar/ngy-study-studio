@@ -786,10 +786,22 @@ async def get_children(
         file_category: Optional filter - 'child' returns only child files, 'related' returns non-child files
     """
     db = get_db()
+    file = db.get_file(file_id)
+    if not file:
+        raise HTTPException(status_code=404, detail="文件不存在")
 
     if file_category == "related":
         # Get related files (file_category != 'child')
         files = db.get_related_files_by_parent(file_id)
+
+        # 派生文件（识别出的歌词/字幕、视频提取的音频）自己没有下级，它的「相关文件」
+        # 取「来源文件 + 同一来源产出的其它文件」，这样音频、歌词、字幕互为相关、可互相跳转
+        if file.ref_id and file.file_category != "child":
+            source = db.get_file(file.ref_id)
+            siblings = [
+                f for f in db.get_related_files_by_parent(file.ref_id) if f.id != file_id
+            ]
+            files = ([source] if source else []) + siblings
     else:
         # Get all ref files (default behavior)
         # files = db.get_ref_files(file_id)
@@ -799,6 +811,9 @@ async def get_children(
         {
             "id": f.id,
             "original_filename": f.original_filename,
+            "file_path": f.file_path,
+            "file_type": f.file_type,
+            "mime_type": f.mime_type,
             "file_size": f.file_size,
             "duration": f.duration,
             "sample_rate": f.sample_rate,

@@ -80,6 +80,13 @@ export interface LongAudioASRResult extends ASRHistory {
   is_split: boolean
   child_count?: number
   skipped_count?: number
+  unit_count?: number
+  /** 后端给的一句话小结（如「识别完成，已生成 xxx.lrc、xxx.srt」） */
+  summary?: string
+  /** 识别过程中的非致命问题（如某段失败、时间戳退化为估算） */
+  warnings?: string[]
+  /** 带时间戳识别失败后按文本长度估算时间轴的段数 */
+  timestamps_fallback?: number
   segments?: SegmentResult[]
   // 歌词和字幕文件
   lyrics_file?: string

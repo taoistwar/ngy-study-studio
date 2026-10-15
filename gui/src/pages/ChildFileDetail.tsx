@@ -34,7 +34,7 @@ import {
   FolderOutlined,
 } from "@ant-design/icons";
 import type { ColumnsType } from "antd/es/table";
-import { fileApi, historyApi, asrApi, type Folder } from "@/services/api";
+import { fileApi, historyApi, asrApi, type ASRTaskProgress, type Folder } from "@/services/api";
 import type { FileRecord, ASRHistory } from "@/types";
 import Waveform from "@/components/Waveform";
 import { formatTime } from "@/utils/audio";
@@ -58,6 +58,7 @@ export default function ChildFileDetail() {
   const [selectedHistory, setSelectedHistory] = useState<ASRHistory | null>(null);
   const [parentFile, setParentFile] = useState<FileRecord | null>(null);
   const [recognizing, setRecognizing] = useState(false);
+  const [recognizeProgress, setRecognizeProgress] = useState<ASRTaskProgress | null>(null);
   const [splitModalVisible, setSplitModalVisible] = useState(false);
   const [convertModalVisible, setConvertModalVisible] = useState(false);
   const [trimModalVisible, setTrimModalVisible] = useState(false);
@@ -155,6 +156,7 @@ export default function ChildFileDetail() {
   const handleRecognize = async () => {
     if (!fileId) return;
     setRecognizing(true);
+    setRecognizeProgress(null);
 
     try {
       const result = await asrApi.recognizeFile(
@@ -162,13 +164,13 @@ export default function ChildFileDetail() {
         undefined,
         undefined,
         undefined,
-        file?.file_type as "audio" | "video"
+        file?.file_type as "audio" | "video",
+        (progress) => setRecognizeProgress(progress)
       );
 
-      if (result.is_split) {
-        message.success(`识别完成！已自动拆分为 ${result.child_count} 个片段，跳过 ${result.skipped_count} 个已有结果`);
-      } else {
-        message.success("识别完成");
+      message.success(result.summary || "识别完成");
+      if (result.warnings?.length) {
+        message.warning(`部分分段失败：${result.warnings[0]}`);
       }
 
       loadFileDetail();
@@ -176,6 +178,7 @@ export default function ChildFileDetail() {
       message.error("识别失败: " + (error as Error).message);
     } finally {
       setRecognizing(false);
+      setRecognizeProgress(null);
     }
   };
 
@@ -403,8 +406,12 @@ export default function ChildFileDetail() {
     return <Empty description="文件不存在" />;
   }
 
+  const recognizeTip = recognizeProgress
+    ? `${recognizeProgress.message}，已用 ${Math.round(recognizeProgress.elapsed)} 秒`
+    : "正在识别中…（首次识别要加载模型，约 1 分钟）";
+
   return (
-    <Spin spinning={recognizing} tip="正在识别中...长音频可能需要较长时间，请耐心等待">
+    <Spin spinning={recognizing} tip={recognizeTip}>
       <div>
         <div className="mb-4 flex justify-between items-center">
           <Space>

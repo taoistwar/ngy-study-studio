@@ -17,6 +17,7 @@ import {
   Slider,
   Empty,
   Tree,
+  Progress,
 } from "antd";
 import {
   InboxOutlined,
@@ -29,7 +30,7 @@ import {
 } from "@ant-design/icons";
 import type { UploadFile } from "antd/es/upload/interface";
 import type { ColumnsType } from "antd/es/table";
-import { asrApi, fileApi, type Folder } from "@/services/api";
+import { asrApi, fileApi, type ASRTaskProgress, type Folder } from "@/services/api";
 import type { FileRecord, LongAudioASRResult, SegmentResult } from "@/types";
 
 const { Title, Paragraph, Text } = Typography;
@@ -76,6 +77,7 @@ export default function OfflineASR() {
   const [status, setStatus] = useState<Status>("idle");
   const [result, setResult] = useState<LongAudioASRResult | null>(null);
   const [error, setError] = useState<string>("");
+  const [progress, setProgress] = useState<ASRTaskProgress | null>(null);
 
   const fetchMainFiles = async (page: number = 1, search: string = "", folderId?: string | null) => {
     setMainFilesLoading(true);
@@ -346,6 +348,9 @@ export default function OfflineASR() {
     setStatus("loading");
     setResult(null);
     setError("");
+    setProgress(null);
+
+    const onProgress = (p: ASRTaskProgress) => setProgress(p);
 
     try {
       const options = {
@@ -375,7 +380,8 @@ export default function OfflineASR() {
           model,
           undefined,
           options,
-          uploadedFile.file_type as "audio" | "video"
+          uploadedFile.file_type as "audio" | "video",
+          onProgress
         );
         setResult(history);
         setStatus("success");
@@ -391,7 +397,8 @@ export default function OfflineASR() {
             model,
             undefined,
             options,
-            selectedChildFile.file_type as "audio" | "video"
+            selectedChildFile.file_type as "audio" | "video",
+            onProgress
           );
           setResult({
             ...history,
@@ -414,7 +421,8 @@ export default function OfflineASR() {
               model,
               maxSplitDuration,
               options,
-              selectedFile.file_type as "audio" | "video"
+              selectedFile.file_type as "audio" | "video",
+              onProgress
             );
             setResult(history);
           } else {
@@ -423,7 +431,8 @@ export default function OfflineASR() {
               model,
               undefined,
               options,
-              selectedFile.file_type as "audio" | "video"
+              selectedFile.file_type as "audio" | "video",
+              onProgress
             );
             setResult(history);
           }
@@ -442,6 +451,7 @@ export default function OfflineASR() {
     setStatus("idle");
     setResult(null);
     setError("");
+    setProgress(null);
     if (audioSource === "upload") {
       setFileList([]);
     }
@@ -666,21 +676,34 @@ export default function OfflineASR() {
       </Card>
 
       <Card title="识别结果">
-        <Spin spinning={status === "loading"} tip="正在识别中，请稍候...长音频可能需要较长时间">
+        <Spin spinning={status === "loading"} tip={progress?.message || "正在识别中，请稍候..."}>
           <div className="min-h-[200px]">
             {status === "idle" && !result && !error && (
               <div className="text-center text-gray-400 py-12">识别结果将在此显示</div>
             )}
 
-            {status === "loading" && <div className="text-center text-gray-400 py-12">正在进行语音识别...</div>}
+            {status === "loading" && (
+              <div className="py-8 px-4">
+                <Progress percent={progress?.progress ?? 0} status="active" />
+                <div className="text-center text-gray-500 mt-4">
+                  {progress?.message || "正在准备识别（首次识别要先加载模型，约 1 分钟）…"}
+                </div>
+                {progress && progress.total > 1 && (
+                  <div className="text-center text-gray-400 mt-1 text-xs">
+                    第 {progress.done}/{progress.total} 段 · 已用 {Math.round(progress.elapsed)} 秒
+                  </div>
+                )}
+              </div>
+            )}
 
             {status === "success" && result && (
               <div>
                 <Alert
                   message={
-                    result.is_split
+                    result.summary ||
+                    (result.is_split
                       ? `识别完成！已自动拆分为 ${result.child_count} 个片段，跳过 ${result.skipped_count} 个已有结果`
-                      : "识别完成"
+                      : "识别完成")
                   }
                   type="success"
                   icon={<CheckCircleOutlined />}

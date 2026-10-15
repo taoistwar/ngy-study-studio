@@ -43,7 +43,7 @@ import {
   EditOutlined,
 } from "@ant-design/icons";
 import type { ColumnsType } from "antd/es/table";
-import { fileApi, historyApi, asrApi, type Folder } from "@/services/api";
+import { fileApi, historyApi, asrApi, type ASRTaskProgress, type Folder } from "@/services/api";
 import type { FileRecord, ASRHistory } from "@/types";
 import Waveform from "@/components/Waveform";
 import { formatTime } from "@/utils/audio";
@@ -72,6 +72,7 @@ export default function FileDetail() {
   const [selectedHistory, setSelectedHistory] = useState<ASRHistory | null>(null);
   const [childPagination, setChildPagination] = useState({ current: 1, pageSize: 20, total: 0 });
   const [recognizing, setRecognizing] = useState(false);
+  const [recognizeProgress, setRecognizeProgress] = useState<ASRTaskProgress | null>(null);
   const [splitModalVisible, setSplitModalVisible] = useState(false);
   const [convertModalVisible, setConvertModalVisible] = useState(false);
   const [trimModalVisible, setTrimModalVisible] = useState(false);
@@ -132,6 +133,11 @@ export default function FileDetail() {
       const related = await fileApi.getChildren(fileId, "related");
       setRelatedFiles(related);
 
+      // 歌词/字幕这类文件没有子文件，默认直接展示相关文件（原音频 + 另一份文本）
+      if (childFiles.length === 0 && related.length > 0) {
+        setActiveTab("related");
+      }
+
       setChildPagination({ current: 1, pageSize: 20, total: childFiles.length });
 
       if (fileData.file_type === "lyrics" || fileData.file_type === "subtitles") {
@@ -191,8 +197,10 @@ export default function FileDetail() {
   const openRecognizeModal = (record: FileRecord, isMainFile: boolean) => {
     setRecognizeTargetFileId(record.id);
     setRecognizeTargetFileType(record.file_type as "audio" | "video" | undefined);
+    // 只看音频类子文件：识别生成的 srt/lrc 不算「已经拆过」
+    const hasAudioChildren = children.some(isPlayableMediaFile);
     setRecognizeIsMainLongFile(
-      isMainFile && children.length === 0 && (record.duration ?? 0) > 180
+      isMainFile && !hasAudioChildren && (record.duration ?? 0) > 180
     );
     setRecognizeModalVisible(true);
   };
@@ -201,6 +209,7 @@ export default function FileDetail() {
     if (!recognizeTargetFileId) return;
 
     setRecognizing(true);
+    setRecognizeProgress(null);
     setRecognizeModalVisible(false);
 
     try {
@@ -215,13 +224,20 @@ export default function FileDetail() {
         recognizeModel,
         maxSplit,
         options,
-        recognizeTargetFileType
+        recognizeTargetFileType,
+        (progress) => setRecognizeProgress(progress)
       );
 
-      if (result.is_split) {
-        message.success(`识别完成！已自动拆分为 ${result.child_count} 个片段，跳过 ${result.skipped_count} 个已有结果`);
-      } else {
-        message.success("识别完成");
+      const parts = [result.summary || "识别完成"];
+      if (result.is_split && result.child_count) {
+        parts.push(`已自动拆分为 ${result.child_count} 段`);
+      }
+      if (result.skipped_count) {
+        parts.push(`跳过 ${result.skipped_count} 段已有结果`);
+      }
+      message.success(parts.join("；"));
+      if (result.warnings?.length) {
+        message.warning(`部分分段失败：${result.warnings[0]}`);
       }
 
       setRecognizeTargetFileId(null);
@@ -231,6 +247,7 @@ export default function FileDetail() {
       message.error("识别失败: " + (error as Error).message);
     } finally {
       setRecognizing(false);
+      setRecognizeProgress(null);
     }
   };
 
@@ -406,7 +423,13 @@ export default function FileDetail() {
   };
 
   const handleChildFileClick = (record: FileRecord) => {
-    navigate(`/files/child/${record.id}`);
+    // 只有拆分片段（category=child）用子文件详情页；原文件、歌词、字幕都用文件详情页，
+    // 这样在相关文件里点回原音频时能看到它的子文件/相关文件两个列表
+    if (record.file_category === "child") {
+      navigate(`/files/child/${record.id}`);
+      return;
+    }
+    navigate(`/files/${record.id}`);
   };
 
   const isVideoFile = (mimeType: string | undefined, fileType: string | undefined): boolean => {
@@ -473,6 +496,55 @@ export default function FileDetail() {
       key: "action",
       width: 150,
       render: (_, record) => {
+        const mediaRowItems: NonNullable<MenuProps["items"]> = [];
+        if (isPlayableMediaFile(record)) {
+          mediaRowItems.push(
+            {
+              key: "recognize",
+              label: "识别",
+              icon: <AudioOutlined />,
+              onClick: (e) => {
+                e.domEvent.stopPropagation();
+                openRecognizeModal(record, false);
+              },
+            },
+            {
+              key: "trim",
+              label: "剪切",
+              icon: <ScissorOutlined />,
+              onClick: (e) => {
+                e.domEvent.stopPropagation();
+                openTrimModal(record.id, record);
+              },
+            },
+          );
+        }
+
+        // 拆分/转换作用在当前打开的文件上，当前文件不是音视频时不给入口
+        const pageMediaItems: NonNullable<MenuProps["items"]> =
+          file && isPlayableMediaFile(file)
+            ? [
+                {
+                  key: "split",
+                  label: "拆分",
+                  icon: <SwapOutlined />,
+                  onClick: async (e) => {
+                    e.domEvent.stopPropagation();
+                    openSplitModal();
+                  },
+                },
+                {
+                  key: "convert",
+                  label: "转换",
+                  icon: <SwapOutlined />,
+                  onClick: (e) => {
+                    e.domEvent.stopPropagation();
+                    openConvertModal();
+                  },
+                },
+              ]
+            : [];
+
         const menuItems: MenuProps["items"] = [
           {
             key: "download",
@@ -483,42 +555,8 @@ export default function FileDetail() {
               handleDownload(record);
             },
           },
-          {
-            key: "recognize",
-            label: "识别",
-            icon: <AudioOutlined />,
-            onClick: (e) => {
-              e.domEvent.stopPropagation();
-              openRecognizeModal(record, false);
-            },
-          },
-          {
-            key: "trim",
-            label: "剪切",
-            icon: <ScissorOutlined />,
-            onClick: (e) => {
-              e.domEvent.stopPropagation();
-              openTrimModal(record.id, record);
-            },
-          },
-          {
-            key: "split",
-            label: "拆分",
-            icon: <SwapOutlined />,
-            onClick: async (e) => {
-              e.domEvent.stopPropagation();
-              openSplitModal();
-            },
-          },
-          {
-            key: "convert",
-            label: "转换",
-            icon: <SwapOutlined />,
-            onClick: (e) => {
-              e.domEvent.stopPropagation();
-              openConvertModal();
-            },
-          },
+          ...mediaRowItems,
+          ...pageMediaItems,
           { type: "divider" },
           {
             key: "delete",
@@ -612,8 +650,14 @@ export default function FileDetail() {
     return <Empty description="文件不存在" />;
   }
 
+  const recognizeTip = recognizeProgress
+    ? `${recognizeProgress.message}${
+        recognizeProgress.total > 1 ? `（${recognizeProgress.done}/${recognizeProgress.total} 段）` : ""
+      }，已用 ${Math.round(recognizeProgress.elapsed)} 秒`
+    : "正在识别中…（首次识别要加载模型，约 1 分钟；长音频会更久）";
+
   return (
-    <Spin spinning={recognizing} tip="正在识别中...长音频可能需要较长时间，请耐心等待">
+    <Spin spinning={recognizing} tip={recognizeTip}>
       <div>
         <div className="mb-4 flex justify-between items-center">
           <Button icon={<ArrowLeftOutlined />} onClick={() => navigate("/files")}>

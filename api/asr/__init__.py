@@ -5,6 +5,7 @@ ASR module for loading and using Qwen3-ASR models.
 import os
 
 from api.config import MODELS_DIR
+from api.gpu import GPU_LOCK, free_cuda_cache
 
 # Set HuggingFace mirror endpoint before importing any HF-related modules
 # This ensures downloads use the mirror if HF_ENDPOINT is set in environment
@@ -157,6 +158,28 @@ class ASRModel:
     _current_model_name = None
     _current_with_forced_aligner = False
 
+    @classmethod
+    def release(cls) -> None:
+        """释放 ASR（含强制对齐）模型占用的显存，下次推理会自动重新加载。
+
+        必须在 GPU_LOCK 内执行，避免与正在跑的识别抢模型。RLock 可重入。
+
+        注意：模型引用是 load_model 里 `self._model = ...` 赋的**实例**属性，
+        只看类属性会「以为释放了、其实显存还在」，所以实例与类属性都要清掉。
+        """
+        with GPU_LOCK:
+            instance = cls._instance
+            if instance is None or instance._model is None:
+                return
+            instance._model = None
+            instance._current_model_name = None
+            instance._current_with_forced_aligner = False
+            cls._model = None
+            cls._current_model_name = None
+            cls._current_with_forced_aligner = False
+            free_cuda_cache()
+            print("[ASR] 已释放显存（ASR 模型 + 强制对齐），下次识别会重新加载")
+
     # 模型路径配置 - 由 .env 的 MODELS_DIR 指定，未配置时回退到项目内 data/models
     _BASE_MODEL_DIR = str(MODELS_DIR)
 
@@ -209,6 +232,18 @@ class ASRModel:
             print(f"[ASR] 模型下载失败: {e}")
             raise RuntimeError(f"Failed to download model {model_id}: {e}")
 
+    def _free_vram_for_asr(self) -> None:
+        """加载 ASR 模型前先释放 TTS 模型显存。
+
+        10G 卡上 TTS(1.7B) 与 ASR+强制对齐(1.7B+0.6B) 不能同时驻留，
+        TTS 残留就会让强制对齐模型加载失败（CUDA error: out of memory）。
+        """
+        try:
+            from api.tts.model import release_tts_models
+        except Exception:
+            return
+        release_tts_models()
+
     def load_model(
         self,
         model_name: str = "Qwen3-ASR-1.7B",
@@ -229,59 +264,70 @@ class ASRModel:
         if not model_id:
             raise ValueError(f"Unknown model: {model_name}")
 
-        print(f"[ASR] 正在加载模型: {model_name}" + (" (含时间戳对齐)" if with_forced_aligner else ""))
-        print(f"[ASR] 模型ID: {model_id}")
-        print(f"[ASR] HF_ENDPOINT: {os.environ.get('HF_ENDPOINT', 'not set')}")
+        # 加载期间独占 GPU：先释放 TTS 显存，避免 10G 卡上两套模型叠加导致 OOM
+        with GPU_LOCK:
+            if (
+                self._model is not None
+                and self._current_model_name == model_name
+                and self._current_with_forced_aligner == with_forced_aligner
+            ):
+                return self._model
 
-        try:
-            from qwen_asr import Qwen3ASRModel
-        except ImportError:
-            raise ImportError(
-                "qwen-asr is not installed. Please install it with: pip install qwen-asr"
-            )
+            self._free_vram_for_asr()
 
-        # Check if model is downloaded locally
-        local_model_path = self.get_local_model_path(model_id)
-        if self.is_model_downloaded(model_id):
-            print(f"[ASR] 使用本地模型: {local_model_path}")
-            model_path_to_load = local_model_path
-        else:
-            # Download model if not found locally
-            self._download_model(model_id, local_model_path)
-            model_path_to_load = local_model_path
+            print(f"[ASR] 正在加载模型: {model_name}" + (" (含时间戳对齐)" if with_forced_aligner else ""))
+            print(f"[ASR] 模型ID: {model_id}")
+            print(f"[ASR] HF_ENDPOINT: {os.environ.get('HF_ENDPOINT', 'not set')}")
 
-        # Determine device and dtype
-        if torch.cuda.is_available():
-            device_map = "cuda:0"
-            dtype = torch.bfloat16
-        else:
-            device_map = "cpu"
-            dtype = torch.float32
+            try:
+                from qwen_asr import Qwen3ASRModel
+            except ImportError:
+                raise ImportError(
+                    "qwen-asr is not installed. Please install it with: pip install qwen-asr"
+                )
 
-        print(f"[ASR] 设备: {device_map}, 数据类型: {dtype}")
+            # Check if model is downloaded locally
+            local_model_path = self.get_local_model_path(model_id)
+            if self.is_model_downloaded(model_id):
+                print(f"[ASR] 使用本地模型: {local_model_path}")
+                model_path_to_load = local_model_path
+            else:
+                # Download model if not found locally
+                self._download_model(model_id, local_model_path)
+                model_path_to_load = local_model_path
 
-        load_kwargs: dict = {
-            "dtype": dtype,
-            "device_map": device_map,
-            "max_inference_batch_size": 16,
-            "max_new_tokens": 256,
-        }
-        if with_forced_aligner:
-            # Check and download forced aligner model if needed
-            aligner_local_path = self.get_local_model_path(self.FORCED_ALIGNER_MODEL_ID)
-            if not self.is_model_downloaded(self.FORCED_ALIGNER_MODEL_ID):
-                self._download_model(self.FORCED_ALIGNER_MODEL_ID, aligner_local_path)
-            load_kwargs["forced_aligner"] = aligner_local_path
-            load_kwargs["forced_aligner_kwargs"] = dict(
-                dtype=dtype,
-                device_map=device_map,
-            )
+            # Determine device and dtype
+            if torch.cuda.is_available():
+                device_map = "cuda:0"
+                dtype = torch.bfloat16
+            else:
+                device_map = "cpu"
+                dtype = torch.float32
 
-        self._model = Qwen3ASRModel.from_pretrained(model_path_to_load, **load_kwargs)
-        self._current_model_name = model_name
-        self._current_with_forced_aligner = with_forced_aligner
-        print(f"[ASR] 模型加载完成: {model_name}")
-        return self._model
+            print(f"[ASR] 设备: {device_map}, 数据类型: {dtype}")
+
+            load_kwargs: dict = {
+                "dtype": dtype,
+                "device_map": device_map,
+                "max_inference_batch_size": 16,
+                "max_new_tokens": 256,
+            }
+            if with_forced_aligner:
+                # Check and download forced aligner model if needed
+                aligner_local_path = self.get_local_model_path(self.FORCED_ALIGNER_MODEL_ID)
+                if not self.is_model_downloaded(self.FORCED_ALIGNER_MODEL_ID):
+                    self._download_model(self.FORCED_ALIGNER_MODEL_ID, aligner_local_path)
+                load_kwargs["forced_aligner"] = aligner_local_path
+                load_kwargs["forced_aligner_kwargs"] = dict(
+                    dtype=dtype,
+                    device_map=device_map,
+                )
+
+            self._model = Qwen3ASRModel.from_pretrained(model_path_to_load, **load_kwargs)
+            self._current_model_name = model_name
+            self._current_with_forced_aligner = with_forced_aligner
+            print(f"[ASR] 模型加载完成: {model_name}")
+            return self._model
 
     def transcribe_file(
         self,
@@ -301,28 +347,31 @@ class ASRModel:
         Returns:
             ASRResult with transcription text and detected language
         """
-        model = self.load_model(model_name, with_forced_aligner=return_timestamps)
+        # 整个「加载 + 推理」期间持有 GPU 锁：否则 TTS 可能同时加载模型抢显存，
+        # 或者把我们刚加载的模型释放掉（见 release_asr_model / release_tts_models）。
+        with GPU_LOCK:
+            model = self.load_model(model_name, with_forced_aligner=return_timestamps)
 
-        results = model.transcribe(
-            audio=audio_path,
-            language=language,
-            return_time_stamps=return_timestamps,
-        )
-
-        segments: List[dict] = []
-        if results and len(results) > 0:
-            if return_timestamps and getattr(results[0], "time_stamps", None):
-                full_text = results[0].text if hasattr(results[0], "text") else ""
-                if full_text.strip():
-                    segments = _build_segments_from_forced_align(full_text, results[0].time_stamps)
-            return ASRResult(
-                text=results[0].text,
-                language=results[0].language
-                if hasattr(results[0], "language")
-                else None,
-                segments=segments,
+            results = model.transcribe(
+                audio=audio_path,
+                language=language,
+                return_time_stamps=return_timestamps,
             )
-        return ASRResult(text="", language=None, segments=[])
+
+            segments: List[dict] = []
+            if results and len(results) > 0:
+                if return_timestamps and getattr(results[0], "time_stamps", None):
+                    full_text = results[0].text if hasattr(results[0], "text") else ""
+                    if full_text.strip():
+                        segments = _build_segments_from_forced_align(full_text, results[0].time_stamps)
+                return ASRResult(
+                    text=results[0].text,
+                    language=results[0].language
+                    if hasattr(results[0], "language")
+                    else None,
+                    segments=segments,
+                )
+            return ASRResult(text="", language=None, segments=[])
 
     def transcribe_array(
         self,
@@ -342,7 +391,8 @@ class ASRModel:
         Returns:
             ASRResult with transcription text
         """
-        model = self.load_model(model_name)
+        with GPU_LOCK:
+            model = self.load_model(model_name)
 
         # Resample to 16kHz if needed
         if sample_rate != 16000:
@@ -356,10 +406,11 @@ class ASRModel:
         if len(audio_array.shape) > 1:
             audio_array = audio_array[:, 0]
 
-        results = model.transcribe(
-            audio=audio_array,
-            language=language,
-        )
+        with GPU_LOCK:
+            results = model.transcribe(
+                audio=audio_array,
+                language=language,
+            )
 
         if results and len(results) > 0:
             return ASRResult(
@@ -392,3 +443,8 @@ class ASRModel:
 
 # Global instance
 asr_model = ASRModel()
+
+
+def release_asr_model() -> None:
+    """释放 ASR（含强制对齐）模型显存，供 TTS 侧加载模型前调用。"""
+    ASRModel.release()
