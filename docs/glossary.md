@@ -67,7 +67,7 @@ Automatic Speech Recognition，自动语音识别技术，将人类语音转换�
 
 ### WebSocket
 
-一种在单个 TCP 连接上进行全双工通信的协议。在 ASR App 中用于实时语音识别，支持客户端和服务器之间的实时数据传输。
+一种在单个 TCP 连接上进行全双工通信的协议。在 ASR App 后端用于流式语音识别接口，支持客户端和服务器之间的双向数据传输。
 
 ### 格式转换 (Format Conversion)
 

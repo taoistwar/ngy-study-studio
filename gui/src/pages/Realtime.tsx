@@ -337,9 +337,9 @@ export default function Realtime() {
 
   return (
     <div className="max-w-4xl mx-auto">
-      <Title level={3}>实时语音识别</Title>
+      <Title level={3}>录音识别</Title>
       <Paragraph className="text-gray-500">
-        使用麦克风进行实时语音转写，支持录音编辑和剪辑功能
+        用麦克风录制语音，录音结束后对录好的音频文件进行识别，支持录音编辑和剪辑功能
       </Paragraph>
 
       {/* Recording Section */}
@@ -558,7 +558,7 @@ export default function Realtime() {
                   const url = URL.createObjectURL(blob)
                   const a = document.createElement('a')
                   a.href = url
-                  a.download = 'realtime-result.txt'
+                  a.download = 'recording-result.txt'
                   a.click()
                   URL.revokeObjectURL(url)
                 }}

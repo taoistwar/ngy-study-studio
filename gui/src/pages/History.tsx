@@ -623,7 +623,7 @@ export default function History() {
       width: 100,
       render: (text: string) => (
         <Tag color={text === 'realtime' ? 'green' : 'blue'}>
-          {text === 'realtime' ? '实时' : '离线'}
+          {text === 'realtime' ? '录音' : '离线'}
         </Tag>
       ),
     },
@@ -1089,7 +1089,7 @@ export default function History() {
                 </Descriptions.Item>
                 <Descriptions.Item label="来源">
                   <Tag color={selectedHistory.source_type === 'realtime' ? 'green' : 'blue'}>
-                    {selectedHistory.source_type === 'realtime' ? '实时' : '离线'}
+                    {selectedHistory.source_type === 'realtime' ? '录音' : '离线'}
                   </Tag>
                 </Descriptions.Item>
                 <Descriptions.Item label="模型">

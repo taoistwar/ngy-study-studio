@@ -58,7 +58,7 @@ const menuItems: MenuProps['items'] = [
     label: '语音识别',
     children: [
       { key: '/offline', icon: <AudioOutlined />, label: '离线识别' },
-      { key: '/realtime', icon: <SoundOutlined />, label: '实时识别' },
+      { key: '/realtime', icon: <SoundOutlined />, label: '录音识别' },
       { key: '/history', icon: <HistoryOutlined />, label: '识别记录' },
       { key: 'asr-files', icon: <FolderOutlined />, label: '文件管理' },
     ],

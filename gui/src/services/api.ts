@@ -412,7 +412,7 @@ export const asrApi = {
     }
   },
 
-  // 实时识别 - HTTP上传
+  // 录音识别 - HTTP上传
   recognizeRealtime: async (file: File, modelName: string = "Qwen3-ASR-1.7B"): Promise<ASRHistory> => {
     try {
       const formData = new FormData();
@@ -427,7 +427,7 @@ export const asrApi = {
     }
   },
 
-  // 实时识别 WebSocket
+  // 流式识别 WebSocket
   createRealtimeConnection: (onMessage: (data: { text: string; is_final: boolean }) => void): WebSocket => {
     const ws = new WebSocket(`${API_BASE_URL.replace("http", "ws")}/asr/realtime`);
     ws.onmessage = (event) => {
