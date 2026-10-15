@@ -8,6 +8,7 @@ import {
   Table,
   Alert,
   Select,
+  Slider,
   Progress,
 } from "antd";
 import {
@@ -27,6 +28,11 @@ import {
 
 const { Title, Paragraph, Text } = Typography;
 const { TextArea } = Input;
+
+// 语速倍率范围，与后端 api/tts/model.py 的 SPEED_MIN/SPEED_MAX 保持一致
+const SPEED_MIN = 0.5;
+const SPEED_MAX = 2.0;
+const SPEED_STEP = 0.05;
 
 const DEFAULT_VOICES: TTSVoice[] = [
   { id: "Vivian", name: "薇薇安 - 明亮清晰，适合快语速", type: "builtin" },
@@ -60,6 +66,7 @@ export default function VoicePreview() {
   const [previewResultMessage, setPreviewResultMessage] = useState<string | null>(null);
   const [previewGenerateProgress, setPreviewGenerateProgress] =
     useState<TTSPreviewGenerateProgress | null>(null);
+  const [speed, setSpeed] = useState(1.0);
   const [selectedVoiceId, setSelectedVoiceId] = useState<string | null>(null);
 
   const loadVoices = () => {
@@ -148,7 +155,7 @@ export default function VoicePreview() {
     setPreviewGenerateProgress(null);
     let lastGenerated = 0;
     ttsApi
-      .generatePreviewAudios({ mode: "all" }, (p) => {
+      .generatePreviewAudios({ mode: "all", speed }, (p) => {
         setPreviewGenerateProgress(p);
         // 每完成一条就刷新一次状态，让已生成的预览立即出现在表格里
         if (p.generated !== lastGenerated) {
@@ -172,7 +179,7 @@ export default function VoicePreview() {
     const key = `${voiceId}-${previewTextId}`;
     setGenerateOneLoading(key);
     ttsApi
-      .generatePreviewAudios({ mode: "one", voice_id: voiceId, preview_text_id: previewTextId })
+      .generatePreviewAudios({ mode: "one", voice_id: voiceId, preview_text_id: previewTextId, speed })
       .then((res) => {
         loadPreviewStatus();
         if (res.errors?.length) setError(res.errors.map((e) => e.error).join("; "));
@@ -245,6 +252,26 @@ export default function VoicePreview() {
           >
             为所有音色生成预览
           </Button>
+        </div>
+        <div className="mb-4">
+          <div className="mb-1">
+            <span className="text-sm font-medium">语速：</span>
+            <Text type="secondary">{speed.toFixed(2)}x</Text>
+          </div>
+          <div className="max-w-xs">
+            <Slider
+              value={speed}
+              onChange={setSpeed}
+              min={SPEED_MIN}
+              max={SPEED_MAX}
+              step={SPEED_STEP}
+              marks={{ 0.5: "0.5x", 1: "1x", 1.5: "1.5x", 2: "2x" }}
+              tooltip={{ formatter: (v) => (v == null ? "" : `${v.toFixed(2)}x`) }}
+            />
+          </div>
+          <div className="text-gray-400 text-xs">
+            变速保持音高不变；已有预览不会被批量生成覆盖，改了语速后请点该行的「生成」重新生成
+          </div>
         </div>
         <div className="mb-4 flex flex-wrap items-center gap-2">
           <span className="text-sm font-medium">音色：</span>

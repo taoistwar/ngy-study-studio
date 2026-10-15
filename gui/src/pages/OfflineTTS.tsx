@@ -4,6 +4,7 @@ import {
   Card,
   Button,
   Select,
+  Slider,
   Typography,
   Spin,
   Input,
@@ -14,6 +15,7 @@ import {
   Checkbox,
   Tabs,
   Tag,
+  Progress,
 } from "antd";
 import {
   CustomerServiceOutlined,
@@ -24,7 +26,7 @@ import {
   FileOutlined,
 } from "@ant-design/icons";
 import type { ColumnsType } from "antd/es/table";
-import { ttsApi, fileApi, type Folder, type TTSVoice } from "@/services/api";
+import { ttsApi, fileApi, type Folder, type TTSVoice, type TTSTaskProgress } from "@/services/api";
 import type { FileRecord } from "@/types";
 
 const { Title, Paragraph, Text } = Typography;
@@ -35,6 +37,11 @@ const LANGUAGE_OPTIONS = [
   { value: "English", label: "English" },
   { value: "Auto", label: "自动检测" },
 ];
+
+// 语速倍率范围，与后端 api/tts/model.py 的 SPEED_MIN/SPEED_MAX 保持一致
+const SPEED_MIN = 0.5;
+const SPEED_MAX = 2.0;
+const SPEED_STEP = 0.05;
 
 // Fallback if API fails (builtin voices)
 const DEFAULT_VOICES: TTSVoice[] = [
@@ -61,6 +68,7 @@ interface StoredTTSState {
   speaker?: string;
   voiceId?: string;
   language: string;
+  speed?: number;
   linkAsChild: boolean;
   folderId: string | null;
   parentId: string | null;
@@ -98,6 +106,7 @@ export default function OfflineTTS() {
   const [text, setText] = useState("");
   const [voiceId, setVoiceId] = useState("Vivian");
   const [language, setLanguage] = useState("Chinese");
+  const [speed, setSpeed] = useState(1.0);
   const [linkAsChild, setLinkAsChild] = useState(false);
   const [folderId, setFolderId] = useState<string | null>(null);
   const [parentId, setParentId] = useState<string | null>(null);
@@ -107,6 +116,7 @@ export default function OfflineTTS() {
   const [status, setStatus] = useState<Status>("idle");
   const [result, setResult] = useState<FileRecord | null>(null);
   const [error, setError] = useState<string>("");
+  const [taskProgress, setTaskProgress] = useState<TTSTaskProgress | null>(null);
 
   const [folderModalVisible, setFolderModalVisible] = useState(false);
   const [parentModalVisible, setParentModalVisible] = useState(false);
@@ -158,6 +168,7 @@ export default function OfflineTTS() {
     const savedVoiceId = stored.voiceId ?? stored.speaker;
     if (savedVoiceId != null) setVoiceId(savedVoiceId);
     if (stored.language != null) setLanguage(stored.language);
+    if (stored.speed != null) setSpeed(stored.speed);
     if (stored.linkAsChild != null) setLinkAsChild(stored.linkAsChild);
     if (stored.folderId != null) setFolderId(stored.folderId);
     if (stored.parentId != null) setParentId(stored.parentId);
@@ -174,6 +185,7 @@ export default function OfflineTTS() {
         text,
         voiceId,
         language,
+        speed,
         linkAsChild,
         folderId,
         parentId,
@@ -187,13 +199,14 @@ export default function OfflineTTS() {
         text,
         voiceId,
         language,
+        speed,
         linkAsChild,
         folderId,
         parentId,
         parentFile,
       });
     }
-  }, [status, result, error, text, voiceId, language, linkAsChild, folderId, parentId, parentFile]);
+  }, [status, result, error, text, voiceId, language, speed, linkAsChild, folderId, parentId, parentFile]);
 
   useEffect(() => {
     if (folderModalVisible) {
@@ -263,6 +276,12 @@ export default function OfflineTTS() {
     const mins = Math.floor(seconds / 60);
     const secs = Math.floor(seconds % 60);
     return `${mins}:${secs.toString().padStart(2, "0")}`;
+  };
+
+  const formatElapsed = (seconds: number) => {
+    const mins = Math.floor(seconds / 60);
+    const secs = Math.round(seconds % 60);
+    return mins > 0 ? `${mins} 分 ${secs} 秒` : `${secs} 秒`;
   };
 
   const formatSize = (bytes: number) => {
@@ -397,15 +416,20 @@ export default function OfflineTTS() {
     setStatus("loading");
     setResult(null);
     setError("");
+    setTaskProgress(null);
 
     try {
-      const fileRecord = await ttsApi.generate({
-        text: trimmed,
-        voice_id: voiceId,
-        language,
-        folder_id: folderId || undefined,
-        parent_id: linkAsChild ? parentId || undefined : undefined,
-      });
+      const fileRecord = await ttsApi.generate(
+        {
+          text: trimmed,
+          voice_id: voiceId,
+          language,
+          speed,
+          folder_id: folderId || undefined,
+          parent_id: linkAsChild ? parentId || undefined : undefined,
+        },
+        setTaskProgress
+      );
       setResult(fileRecord);
       setStatus("success");
     } catch (err) {
@@ -437,14 +461,19 @@ export default function OfflineTTS() {
     setStatus("loading");
     setResult(null);
     setError("");
+    setTaskProgress(null);
     try {
-      const fileRecord = await ttsApi.dub({
-        subtitle_file_id: name.endsWith(".srt") ? dubFile.id : undefined,
-        lyrics_file_id: name.endsWith(".lrc") ? dubFile.id : undefined,
-        voice_id: voiceId,
-        language,
-        folder_id: folderId || undefined,
-      });
+      const fileRecord = await ttsApi.dub(
+        {
+          subtitle_file_id: name.endsWith(".srt") ? dubFile.id : undefined,
+          lyrics_file_id: name.endsWith(".lrc") ? dubFile.id : undefined,
+          voice_id: voiceId,
+          language,
+          speed,
+          folder_id: folderId || undefined,
+        },
+        setTaskProgress
+      );
       setResult(fileRecord);
       setStatus("success");
     } catch (err) {
@@ -608,6 +637,24 @@ export default function OfflineTTS() {
                   />
                 </div>
 
+                <div className="mb-4">
+                  <label className="block mb-2 font-medium">
+                    语速 <Text type="secondary">{speed.toFixed(2)}x</Text>
+                  </label>
+                  <div className="max-w-xs">
+                    <Slider
+                      value={speed}
+                      onChange={setSpeed}
+                      min={SPEED_MIN}
+                      max={SPEED_MAX}
+                      step={SPEED_STEP}
+                      marks={{ 0.5: "0.5x", 1: "1x", 1.5: "1.5x", 2: "2x" }}
+                      tooltip={{ formatter: (v) => (v == null ? "" : `${v.toFixed(2)}x`) }}
+                    />
+                  </div>
+                  <div className="text-gray-400 text-xs">小于 1 变慢，大于 1 变快（变速保持音高不变）</div>
+                </div>
+
                 <div className="mb-4 flex flex-wrap items-center gap-4">
                   <Button
                     type="default"
@@ -707,6 +754,26 @@ export default function OfflineTTS() {
                 </div>
 
                 <div className="mb-4">
+                  <label className="block mb-2 font-medium">
+                    语速 <Text type="secondary">{speed.toFixed(2)}x</Text>
+                  </label>
+                  <div className="max-w-xs">
+                    <Slider
+                      value={speed}
+                      onChange={setSpeed}
+                      min={SPEED_MIN}
+                      max={SPEED_MAX}
+                      step={SPEED_STEP}
+                      marks={{ 0.5: "0.5x", 1: "1x", 1.5: "1.5x", 2: "2x" }}
+                      tooltip={{ formatter: (v) => (v == null ? "" : `${v.toFixed(2)}x`) }}
+                    />
+                  </div>
+                  <div className="text-gray-400 text-xs">
+                    小于 1 变慢，大于 1 变快（变速保持音高不变）；每行按起始时间对齐，语速变化不影响行位置
+                  </div>
+                </div>
+
+                <div className="mb-4">
                   <Button
                     type="default"
                     icon={<FolderOutlined />}
@@ -750,7 +817,25 @@ export default function OfflineTTS() {
             )}
 
             {status === "loading" && (
-              <div className="text-center text-gray-400 py-12">正在合成语音...</div>
+              <div className="text-center text-gray-400 py-12">
+                {taskProgress ? (
+                  <div className="max-w-md mx-auto text-left">
+                    <div className="mb-2 text-gray-600">{taskProgress.message}</div>
+                    <Progress
+                      percent={Math.round(taskProgress.progress)}
+                      status="active"
+                      size="small"
+                    />
+                    <div className="text-xs mt-2">
+                      已用时 {formatElapsed(taskProgress.elapsed)}
+                      {taskProgress.total > 1 && ` · 已完成 ${taskProgress.done}/${taskProgress.total} 行`}
+                      ；长文本或整篇字幕单次可能十几分钟，可先离开本页，完成后回来查看结果
+                    </div>
+                  </div>
+                ) : (
+                  "正在合成语音..."
+                )}
+              </div>
             )}
 
             {status === "success" && result && (

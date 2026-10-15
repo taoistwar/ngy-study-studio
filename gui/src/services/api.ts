@@ -419,6 +419,7 @@ export interface TTSPreviewGenerateParams {
   mode: "all" | "voice" | "one";
   voice_id?: string;
   preview_text_id?: string;
+  speed?: number;
 }
 
 export interface TTSPreviewGenerateProgress {
@@ -448,6 +449,43 @@ const getPreviewGenerateProgress = async (
 ): Promise<TTSPreviewGenerateProgress> => {
   const response = await api.get(`/tts/preview/generate/progress/${taskId}`);
   return response.data;
+};
+
+export interface TTSTaskProgress {
+  task_id: string;
+  status: "pending" | "processing" | "completed" | "failed";
+  progress: number;
+  message: string;
+  total: number;
+  done: number;
+  elapsed: number;
+  result: FileRecord | null;
+  error?: string | null;
+}
+
+// 单句合成与配音也可能跑十几分钟，后端同样改成了后台任务：启动后轮询进度，
+// 避免单个长请求撞上 10 分钟超时，前端误报「合成失败」而后端其实还在跑。
+const TASK_POLL_INTERVAL_MS = 1000;
+
+const getTtsTaskProgress = async (taskId: string): Promise<TTSTaskProgress> => {
+  const response = await api.get(`/tts/tasks/${taskId}`);
+  return response.data;
+};
+
+const waitTtsTask = async (
+  taskId: string,
+  onProgress?: (progress: TTSTaskProgress) => void
+): Promise<FileRecord> => {
+  for (;;) {
+    await new Promise((resolve) => setTimeout(resolve, TASK_POLL_INTERVAL_MS));
+    const progress = await getTtsTaskProgress(taskId);
+    onProgress?.(progress);
+    if (progress.status === "completed") {
+      if (!progress.result) throw new Error("任务已完成，但没有返回生成的文件");
+      return progress.result;
+    }
+    if (progress.status === "failed") throw new Error(progress.error || "合成失败");
+  }
 };
 
 export const ttsApi = {
@@ -486,40 +524,53 @@ export const ttsApi = {
     await api.delete(`/tts/voices/${voiceId}`);
   },
 
-  generate: async (params: {
-    text: string;
-    voice_id: string;
-    language?: string;
-    folder_id?: string | null;
-    parent_id?: string | null;
-  }): Promise<FileRecord> => {
+  // 单句合成：启动后台任务并轮询，直到生成完成返回文件
+  generate: async (
+    params: {
+      text: string;
+      voice_id: string;
+      language?: string;
+      speed?: number;
+      folder_id?: string | null;
+      parent_id?: string | null;
+    },
+    onProgress?: (progress: TTSTaskProgress) => void
+  ): Promise<FileRecord> => {
     const response = await api.post("/tts/generate", {
       text: params.text,
       voice_id: params.voice_id,
       language: params.language ?? "Chinese",
+      speed: params.speed ?? 1.0,
       folder_id: params.folder_id ?? undefined,
       parent_id: params.parent_id ?? undefined,
     });
-    return response.data;
+    return waitTtsTask(response.data.task_id, onProgress);
   },
 
   /** Dubbing: generate audio from subtitle (.srt) or lyrics (.lrc) with voice, aligned by start time. */
-  dub: async (params: {
-    subtitle_file_id?: string | null;
-    lyrics_file_id?: string | null;
-    voice_id: string;
-    language?: string;
-    folder_id?: string | null;
-  }): Promise<FileRecord> => {
+  dub: async (
+    params: {
+      subtitle_file_id?: string | null;
+      lyrics_file_id?: string | null;
+      voice_id: string;
+      language?: string;
+      speed?: number;
+      folder_id?: string | null;
+    },
+    onProgress?: (progress: TTSTaskProgress) => void
+  ): Promise<FileRecord> => {
     const response = await api.post("/tts/dub", {
       subtitle_file_id: params.subtitle_file_id ?? undefined,
       lyrics_file_id: params.lyrics_file_id ?? undefined,
       voice_id: params.voice_id,
       language: params.language ?? "Chinese",
+      speed: params.speed ?? 1.0,
       folder_id: params.folder_id ?? undefined,
     });
-    return response.data;
+    return waitTtsTask(response.data.task_id, onProgress);
   },
+
+  getTaskProgress: getTtsTaskProgress,
 
   // ---------- TTS voice preview ----------
   previewTexts: {

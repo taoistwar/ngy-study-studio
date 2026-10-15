@@ -2,7 +2,10 @@
 
 import io
 import os
+import subprocess
+import tempfile
 import threading
+from pathlib import Path
 from typing import Any, List, Optional, Tuple, Union
 
 import numpy as np
@@ -20,6 +23,48 @@ _BASE_MODEL_DIR = str(MODELS_DIR)
 # 同时进 CUDA 会争抢显存与上下文（1.7B 模型已占约 9.5G/10G），故显式串行化。
 # 用 RLock 是为了允许 generate_* 在持锁期间再进入 get_tts_* 加载模型。
 _INFERENCE_LOCK = threading.RLock()
+
+# 语速范围：模型本身没有语速参数，用 ffmpeg atempo 后处理实现（保持音高不变）
+SPEED_MIN = 0.5
+SPEED_MAX = 2.0
+
+
+def inference_busy() -> bool:
+    """当前是否有推理正在执行（用于给排队等待的任务提示，避免看起来像卡死）。"""
+    # RLock 没有 locked()，这里用一次非阻塞 acquire 试探；同线程持锁时会重入，
+    # 那正是「本线程在跑推理」的情况，对排队判断来说等同于不忙。
+    if _INFERENCE_LOCK.acquire(blocking=False):
+        _INFERENCE_LOCK.release()
+        return False
+    return True
+
+
+def apply_speed_to_wav(wav_bytes: bytes, speed: float) -> bytes:
+    """
+    调整语速：ffmpeg 的 atempo 滤镜做时长伸缩，音高不变（适合语音）。
+    speed < 1 变慢，> 1 变快；等于 1.0 时原样返回。
+    """
+    if abs(speed - 1.0) < 1e-6:
+        return wav_bytes
+
+    with tempfile.TemporaryDirectory(prefix="tts_speed_") as tmp_dir:
+        src = Path(tmp_dir) / "in.wav"
+        dst = Path(tmp_dir) / "out.wav"
+        src.write_bytes(wav_bytes)
+        proc = subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(src),
+                "-filter:a", f"atempo={speed:.4f}",
+                "-c:a", "pcm_s16le",
+                str(dst),
+            ],
+            capture_output=True,
+        )
+        if proc.returncode != 0 or not dst.exists():
+            detail = proc.stderr.decode("utf-8", errors="replace").strip()[-300:]
+            raise RuntimeError(f"语速调整失败（ffmpeg）: {detail}")
+        return dst.read_bytes()
 
 # Lazy-loaded singletons
 _tts_model = None
@@ -144,6 +189,7 @@ def generate_speech(
     speaker: str,
     language: str = "Chinese",
     instruct: Optional[str] = None,
+    speed: float = 1.0,
 ) -> Tuple[bytes, int]:
     """
     Generate speech audio from text.
@@ -153,6 +199,7 @@ def generate_speech(
         speaker: Speaker id (e.g. Vivian, Serena, Uncle_Fu).
         language: Language name (Chinese, English, Auto, etc.).
         instruct: Optional natural language style instruction.
+        speed: 语速倍率（SPEED_MIN~SPEED_MAX，1.0 为原始速度，变速保持音高）。
 
     Returns:
         Tuple of (wav_bytes, sample_rate).
@@ -170,8 +217,9 @@ def generate_speech(
         # Take first segment if multiple
         audio = wavs[0] if isinstance(wavs[0], np.ndarray) else np.array(wavs[0])
         sf.write(buf, audio, sr, format="WAV")
-        buf.seek(0)
-        return buf.read(), int(sr)
+        wav_bytes = buf.getvalue()
+    # 变速在锁外做（ffmpeg 子进程，不需要占用 GPU）
+    return apply_speed_to_wav(wav_bytes, speed), int(sr)
 
 
 # Qwen3 默认 temperature=0.9 会导致同一人每句听感/音色漂移，此处用较低温度作稳定默认值。
@@ -214,6 +262,7 @@ def generate_speech_clone(
     voice_clone_prompt: Optional[Union[List[Any], Any]] = None,
     x_vector_only_mode: bool = False,
     generate_overrides: Optional[dict[str, Any]] = None,
+    speed: float = 1.0,
 ) -> Tuple[bytes, int]:
     """
     Generate speech using the Base model with a cloned voice (reference audio + transcript).
@@ -226,6 +275,7 @@ def generate_speech_clone(
         voice_clone_prompt: 由 create_voice_clone_prompt 预计算的结果，与 ref_audio 二选一传入。
         x_vector_only_mode: 未传 voice_clone_prompt 时，构建提示是否仅用 x-vector（与 precompute 一致时勿重复设）。
         generate_overrides: 覆盖默认的 temperature/top_p 等，合并进 model.generate。
+        speed: 语速倍率（SPEED_MIN~SPEED_MAX，1.0 为原始速度，变速保持音高）。
 
     Returns:
         Tuple of (wav_bytes, sample_rate).
@@ -255,14 +305,16 @@ def generate_speech_clone(
         buf = io.BytesIO()
         audio = wavs[0] if isinstance(wavs[0], np.ndarray) else np.array(wavs[0])
         sf.write(buf, audio, sr, format="WAV")
-        buf.seek(0)
-        return buf.read(), int(sr)
+        wav_bytes = buf.getvalue()
+    # 变速在锁外做（ffmpeg 子进程，不需要占用 GPU）
+    return apply_speed_to_wav(wav_bytes, speed), int(sr)
 
 
 def generate_speech_design(
     text: str,
     language: str,
     instruct: str,
+    speed: float = 1.0,
 ) -> Tuple[bytes, int]:
     """
     Generate speech using the VoiceDesign model with a natural language voice description.
@@ -271,6 +323,7 @@ def generate_speech_design(
         text: Input text to synthesize.
         language: Language name (Chinese, English, Auto, etc.).
         instruct: Natural language description of the target voice (e.g. age, gender, style).
+        speed: 语速倍率（SPEED_MIN~SPEED_MAX，1.0 为原始速度，变速保持音高）。
 
     Returns:
         Tuple of (wav_bytes, sample_rate).
@@ -285,5 +338,6 @@ def generate_speech_design(
         buf = io.BytesIO()
         audio = wavs[0] if isinstance(wavs[0], np.ndarray) else np.array(wavs[0])
         sf.write(buf, audio, sr, format="WAV")
-        buf.seek(0)
-        return buf.read(), int(sr)
+        wav_bytes = buf.getvalue()
+    # 变速在锁外做（ffmpeg 子进程，不需要占用 GPU）
+    return apply_speed_to_wav(wav_bytes, speed), int(sr)

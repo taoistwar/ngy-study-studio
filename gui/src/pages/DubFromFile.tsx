@@ -5,13 +5,15 @@ import {
   Button,
   Typography,
   Select,
+  Slider,
   Alert,
   Spin,
   Modal,
   Tree,
+  Progress,
 } from "antd";
 import { ArrowLeftOutlined, CustomerServiceOutlined, CheckCircleOutlined, CloseCircleOutlined, FolderOutlined, FolderOpenOutlined } from "@ant-design/icons";
-import { fileApi, ttsApi, type Folder, type TTSVoice } from "@/services/api";
+import { fileApi, ttsApi, type Folder, type TTSVoice, type TTSTaskProgress } from "@/services/api";
 import type { FileRecord } from "@/types";
 
 const { Title, Text } = Typography;
@@ -21,6 +23,11 @@ const LANGUAGE_OPTIONS = [
   { value: "English", label: "English" },
   { value: "Auto", label: "自动检测" },
 ];
+
+// 语速倍率范围，与后端 api/tts/model.py 的 SPEED_MIN/SPEED_MAX 保持一致
+const SPEED_MIN = 0.5;
+const SPEED_MAX = 2.0;
+const SPEED_STEP = 0.05;
 
 function formatDuration(seconds: number | null) {
   if (!seconds) return "-";
@@ -53,6 +60,7 @@ export default function DubFromFile() {
   const [voices, setVoices] = useState<TTSVoice[]>([]);
   const [voiceId, setVoiceId] = useState("");
   const [language, setLanguage] = useState("Chinese");
+  const [speed, setSpeed] = useState(1.0);
   const [folderId, setFolderId] = useState<string | null>(null);
   const [folderModalVisible, setFolderModalVisible] = useState(false);
   const [folders, setFolders] = useState<Folder[]>([]);
@@ -61,6 +69,7 @@ export default function DubFromFile() {
   const [dubbing, setDubbing] = useState(false);
   const [result, setResult] = useState<FileRecord | null>(null);
   const [dubError, setDubError] = useState("");
+  const [dubProgress, setDubProgress] = useState<TTSTaskProgress | null>(null);
 
   useEffect(() => {
     if (!fileId) return;
@@ -144,14 +153,19 @@ export default function DubFromFile() {
     setDubbing(true);
     setDubError("");
     setResult(null);
+    setDubProgress(null);
     try {
-      const fileRecord = await ttsApi.dub({
-        subtitle_file_id: isSrt ? fileId : undefined,
-        lyrics_file_id: isLrc ? fileId : undefined,
-        voice_id: voiceId,
-        language,
-        folder_id: folderId || undefined,
-      });
+      const fileRecord = await ttsApi.dub(
+        {
+          subtitle_file_id: isSrt ? fileId : undefined,
+          lyrics_file_id: isLrc ? fileId : undefined,
+          voice_id: voiceId,
+          language,
+          speed,
+          folder_id: folderId || undefined,
+        },
+        setDubProgress
+      );
       setResult(fileRecord);
     } catch (err) {
       setDubError(err instanceof Error ? err.message : "配音合成失败");
@@ -223,6 +237,25 @@ export default function DubFromFile() {
           />
         </div>
         <div className="mb-4">
+          <label className="block mb-2 font-medium">
+            语速 <Text type="secondary">{speed.toFixed(2)}x</Text>
+          </label>
+          <div className="max-w-xs">
+            <Slider
+              value={speed}
+              onChange={setSpeed}
+              min={SPEED_MIN}
+              max={SPEED_MAX}
+              step={SPEED_STEP}
+              marks={{ 0.5: "0.5x", 1: "1x", 1.5: "1.5x", 2: "2x" }}
+              tooltip={{ formatter: (v) => (v == null ? "" : `${v.toFixed(2)}x`) }}
+            />
+          </div>
+          <div className="text-gray-400 text-xs">
+            小于 1 变慢，大于 1 变快（变速保持音高不变）；每行按起始时间对齐，语速变化不影响行位置
+          </div>
+        </div>
+        <div className="mb-4">
           <Button
             type="default"
             icon={<FolderOutlined />}
@@ -246,6 +279,16 @@ export default function DubFromFile() {
             生成配音
           </Button>
         </div>
+        {dubbing && dubProgress && (
+          <div className="mt-3 max-w-md">
+            <div className="mb-1 text-gray-600 text-sm">{dubProgress.message}</div>
+            <Progress percent={Math.round(dubProgress.progress)} status="active" size="small" />
+            <div className="text-gray-400 text-xs mt-1">
+              已用时 {Math.round(dubProgress.elapsed)} 秒
+              {dubProgress.total > 1 && ` · 已完成 ${dubProgress.done}/${dubProgress.total} 行`}
+            </div>
+          </div>
+        )}
         {dubError && (
           <Alert
             message={dubError}

@@ -1,18 +1,25 @@
 """TTS (Text-to-Speech) API routes."""
 
 import tempfile
+import time
 import uuid
 from pathlib import Path
 from typing import List, Optional
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException
-from fastapi.concurrency import run_in_threadpool
 from nb_log import get_logger
 from pydantic import BaseModel
 
 from api.db.file_manager import get_db
 from api.tts.dub import mix_timeline
-from api.tts.model import generate_speech, generate_speech_clone, generate_speech_design
+from api.tts.model import (
+    SPEED_MAX,
+    SPEED_MIN,
+    generate_speech,
+    generate_speech_clone,
+    generate_speech_design,
+    inference_busy,
+)
 from api.utils.subtitle_parser import parse_lrc, parse_srt
 
 router = APIRouter(prefix="/api/tts", tags=["tts"])
@@ -24,6 +31,7 @@ class TTSGenerateRequest(BaseModel):
     voice_id: Optional[str] = None  # id from tts_voices
     speaker: Optional[str] = None  # backward compat: treated as voice_id if voice_id not set
     language: Optional[str] = "Chinese"
+    speed: Optional[float] = 1.0  # 语速倍率，1.0 为原始速度
     folder_id: Optional[str] = None
     parent_id: Optional[str] = None
 
@@ -44,6 +52,7 @@ class TTSDubRequest(BaseModel):
     lyrics_file_id: Optional[str] = None
     voice_id: str
     language: Optional[str] = "Chinese"
+    speed: Optional[float] = 1.0  # 语速倍率，1.0 为原始速度
     folder_id: Optional[str] = None
 
 
@@ -61,6 +70,99 @@ class PreviewGenerateRequest(BaseModel):
     mode: str  # "all" | "voice" | "one"
     voice_id: Optional[str] = None
     preview_text_id: Optional[str] = None
+    speed: Optional[float] = 1.0  # 语速倍率，1.0 为原始速度
+
+
+def _resolve_speed(speed: Optional[float]) -> float:
+    """校验并归一化语速倍率（模型无原生语速参数，由 ffmpeg 后处理实现）。"""
+    value = 1.0 if speed is None else speed
+    if not SPEED_MIN <= value <= SPEED_MAX:
+        raise HTTPException(
+            status_code=400,
+            detail=f"语速需在 {SPEED_MIN}~{SPEED_MAX} 之间（1.0 为原始速度）",
+        )
+    return value
+
+
+# 单句合成 / 配音的后台任务表：这两种合成同样可能耗时十几分钟以上（长文本或整篇字幕），
+# 若挂在单个 HTTP 请求上，会被前端 10 分钟超时误判为「合成失败」，而后端其实还在跑。
+_tts_tasks: dict[str, dict] = {}
+_MAX_TTS_TASKS = 20
+
+
+def _prune_tts_tasks() -> None:
+    """只保留最近若干条已结束的任务，避免任务表无限增长。"""
+    if len(_tts_tasks) <= _MAX_TTS_TASKS:
+        return
+    for tid in list(_tts_tasks):
+        if len(_tts_tasks) <= _MAX_TTS_TASKS:
+            break
+        if _tts_tasks[tid]["status"] in ("completed", "failed"):
+            _tts_tasks.pop(tid, None)
+
+
+def _create_tts_task(total: int, message: str) -> str:
+    """登记一个后台合成任务并返回 task_id。"""
+    task_id = uuid.uuid4().hex[:12]
+    _tts_tasks[task_id] = {
+        "task_id": task_id,
+        "status": "pending",
+        "progress": 0.0,
+        "message": message,
+        "total": total,
+        "done": 0,
+        "result": None,
+        "error": None,
+        "started": time.time(),
+    }
+    _prune_tts_tasks()
+    return task_id
+
+
+def _wait_for_gpu(state: dict, interval: float = 2.0) -> None:
+    """GPU 被其他合成任务占用时，先向把「排队中」透出给前端，避免看起来像卡死。"""
+    while inference_busy():
+        state["message"] = f"排队等待其他合成任务…（已等待 {int(time.time() - state['started'])} 秒）"
+        time.sleep(interval)
+
+
+def _save_tts_audio(
+    db,
+    wav_bytes: bytes,
+    original_filename: str,
+    *,
+    file_category: str,
+    folder_id: Optional[str] = None,
+    ref_id: Optional[str] = None,
+    metadata: Optional[dict] = None,
+) -> dict:
+    """把合成结果落盘并登记到文件库，返回给前端的文件信息。"""
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+        f.write(wav_bytes)
+        temp_path = f.name
+    try:
+        new_file = db.add_file(
+            source_path=temp_path,
+            original_filename=original_filename,
+            file_type="audio",
+            file_category=file_category,
+            ref_id=ref_id,
+            folder_id=folder_id,
+            metadata=metadata or {},
+        )
+        return {
+            "id": new_file.id,
+            "original_filename": new_file.original_filename,
+            "file_size": new_file.file_size,
+            "duration": new_file.duration,
+            "file_type": new_file.file_type,
+            "file_path": new_file.file_path,
+            "created_at": new_file.created_at,
+            "file_category": new_file.file_category,
+            "ref_id": new_file.ref_id,
+        }
+    finally:
+        Path(temp_path).unlink(missing_ok=True)
 
 
 # 预览生成任务进度表（与 merge 的 _merge_tasks 同一模式）。
@@ -189,11 +291,11 @@ async def delete_voice(voice_id: str):
 
 
 @router.post("/generate")
-async def tts_generate(req: TTSGenerateRequest):
+async def tts_generate(req: TTSGenerateRequest, background_tasks: BackgroundTasks):
     """
-    Generate speech from text and save to file system.
-    Uses voice_id to look up voice (builtin -> CustomVoice, cloned -> Base model).
-    Optionally attach to a folder (folder_id) or as child of a parent file (parent_id).
+    启动单句合成任务：校验通过后立即返回 task_id，真正合成交给后台线程。
+    长文本单条就可能跑十几分钟，挂在请求上会被前端 10 分钟超时误判为失败，
+    前端用 GET /tts/tasks/{task_id} 轮询进度，完成后从 result 取文件信息。
     """
     if not req.text or not req.text.strip():
         raise HTTPException(status_code=400, detail="文本不能为空")
@@ -208,90 +310,75 @@ async def tts_generate(req: TTSGenerateRequest):
         raise HTTPException(status_code=400, detail=f"不支持的音色: {voice_id}")
 
     language = req.language or "Chinese"
-    if language == "Auto":
-        language = "Auto"
+    speed = _resolve_speed(req.speed)
 
+    task_id = _create_tts_task(total=1, message="等待开始…")
+    background_tasks.add_task(
+        _run_generate_task,
+        task_id,
+        req.text.strip(),
+        voice_id,
+        language,
+        speed,
+        req.folder_id or None,
+        req.parent_id or None,
+    )
+    return {"task_id": task_id, "status": "pending", "total": 1}
+
+
+def _run_generate_task(
+    task_id: str,
+    text: str,
+    voice_id: str,
+    language: str,
+    speed: float,
+    folder_id: Optional[str],
+    parent_id: Optional[str],
+) -> None:
+    """后台完成单句合成并落库（BackgroundTasks 对同步函数会用线程池执行）。"""
+    state = _tts_tasks[task_id]
+    db = get_db()
     try:
-        if voice.type == "builtin":
-            # 推理是同步阻塞的，必须放线程池，否则会卡住事件循环导致整个服务无响应
-            wav_bytes, sample_rate = await run_in_threadpool(
-                generate_speech,
-                text=req.text.strip(),
-                speaker=voice.id,
-                language=language,
-            )
-        elif voice.type == "designed":
-            instruct = getattr(voice, "instruct", None) or ""
-            if not instruct:
-                raise HTTPException(status_code=400, detail="该设计音色缺少语音描述")
-            wav_bytes, sample_rate = await run_in_threadpool(
-                generate_speech_design,
-                text=req.text.strip(),
-                language=language,
-                instruct=instruct,
-            )
-        else:
-            ref_file = db.get_file(voice.ref_audio_file_id)
-            if not ref_file:
-                raise HTTPException(status_code=500, detail="参考音频文件不存在")
-            ref_path = db.get_full_file_path(ref_file.file_path)
-            if not ref_path.exists():
-                raise HTTPException(status_code=500, detail="参考音频文件丢失")
-            wav_bytes, sample_rate = await run_in_threadpool(
-                generate_speech_clone,
-                text=req.text.strip(),
-                language=language,
-                ref_audio_path=str(ref_path),
-                ref_text=voice.ref_text or "",
-            )
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception(f"TTS generation failed: {e}")
-        raise HTTPException(status_code=500, detail=f"语音合成失败: {str(e)}")
+        voice = db.get_tts_voice(voice_id)
+        if not voice:
+            raise HTTPException(status_code=404, detail=f"音色不存在: {voice_id}")
 
-    suffix = ".wav"
-    unique_name = f"tts_{uuid.uuid4().hex[:12]}{suffix}"
-    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as f:
-        f.write(wav_bytes)
-        temp_path = f.name
+        _wait_for_gpu(state)
+        state["status"] = "processing"
+        state["message"] = "正在合成语音…"
+        wav_bytes, _ = _generate_one_segment(db, voice, text, language, speed)
 
-    try:
-        file_category = "child" if req.parent_id else "raw"
-        ref_id = req.parent_id if req.parent_id else None
-        folder_id = req.folder_id if req.folder_id else None
-
-        new_file = db.add_file(
-            source_path=temp_path,
-            original_filename=unique_name,
-            file_type="audio",
-            file_category=file_category,
-            ref_id=ref_id,
+        state["message"] = "正在保存文件…"
+        state["result"] = _save_tts_audio(
+            db,
+            wav_bytes,
+            f"tts_{uuid.uuid4().hex[:12]}.wav",
+            file_category="child" if parent_id else "raw",
             folder_id=folder_id,
-            metadata={"tts_voice_id": voice_id},
+            ref_id=parent_id,
+            metadata={"tts_voice_id": voice_id, "tts_speed": speed},
         )
-        return {
-            "id": new_file.id,
-            "original_filename": new_file.original_filename,
-            "file_size": new_file.file_size,
-            "duration": new_file.duration,
-            "file_type": new_file.file_type,
-            "file_path": new_file.file_path,
-            "created_at": new_file.created_at,
-            "file_category": new_file.file_category,
-            "ref_id": new_file.ref_id,
-        }
-    finally:
-        Path(temp_path).unlink(missing_ok=True)
+        state["done"] = 1
+        state["progress"] = 100.0
+        state["status"] = "completed"
+        state["message"] = "合成完成"
+    except HTTPException as e:
+        logger.warning(f"Generate task {task_id} failed: {e.detail}")
+        state["status"] = "failed"
+        state["error"] = e.detail
+    except Exception as e:
+        logger.exception(f"Generate task {task_id} failed: {e}")
+        state["status"] = "failed"
+        state["error"] = f"语音合成失败: {e}"
 
 
-def _generate_one_segment(db, voice, text: str, language: str):
+def _generate_one_segment(db, voice, text: str, language: str, speed: float = 1.0):
     """Generate TTS for one segment; same voice dispatch as tts_generate. Returns (wav_bytes, sample_rate)."""
     if voice.type == "builtin":
-        return generate_speech(text=text, speaker=voice.id, language=language)
+        return generate_speech(text=text, speaker=voice.id, language=language, speed=speed)
     if voice.type == "designed":
         instruct = getattr(voice, "instruct", None) or ""
-        return generate_speech_design(text=text, language=language, instruct=instruct)
+        return generate_speech_design(text=text, language=language, instruct=instruct, speed=speed)
     ref_file = db.get_file(voice.ref_audio_file_id)
     if not ref_file:
         raise HTTPException(status_code=500, detail="参考音频文件不存在")
@@ -303,14 +390,15 @@ def _generate_one_segment(db, voice, text: str, language: str):
         language=language,
         ref_audio_path=str(ref_path),
         ref_text=voice.ref_text or "",
+        speed=speed,
     )
 
 
 @router.post("/dub")
-async def tts_dub(req: TTSDubRequest):
+async def tts_dub(req: TTSDubRequest, background_tasks: BackgroundTasks):
     """
-    Generate dubbing from a subtitle (.srt) or lyrics (.lrc) file.
-    Each line is synthesized with the selected voice and placed at its start time.
+    启动配音任务：校验通过后立即返回 task_id，逐行合成在后台线程执行。
+    整篇字幕往往远超前端 10 分钟超时，前端用 GET /tts/tasks/{task_id} 轮询进度。
     """
     if not req.subtitle_file_id and not req.lyrics_file_id:
         raise HTTPException(status_code=400, detail="请选择字幕文件或歌词文件（二选一）")
@@ -348,64 +436,104 @@ async def tts_dub(req: TTSDubRequest):
         raise HTTPException(status_code=400, detail="字幕/歌词中没有有效文本行")
 
     language = req.language or "Chinese"
-    if language == "Auto":
-        language = "Auto"
+    speed = _resolve_speed(req.speed)
 
-    segments = []
-    try:
-        for i, item in enumerate(lines):
-            start_sec = float(item["time"])
-            text = (item.get("text") or "").strip()
-            if not text:
-                continue
-            # 每行一个同步推理任务，放线程池后事件循环在行与行之间仍可服务其他请求
-            wav_bytes, sr = await run_in_threadpool(_generate_one_segment, db, voice, text, language)
-            segments.append((start_sec, wav_bytes, sr))
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception(f"Dub TTS segment failed: {e}")
-        raise HTTPException(status_code=500, detail=f"配音合成失败: {str(e)}")
-
-    if not segments:
-        raise HTTPException(status_code=400, detail="没有可合成的有效行")
-
-    wav_bytes, sample_rate = mix_timeline(segments)
-
-    suffix_out = ".wav"
     base_name = Path(file_record.original_filename or path.name).stem
-    original_filename = f"{base_name}_dub{suffix_out}"
+    task_id = _create_tts_task(total=len(lines), message=f"等待开始…（共 {len(lines)} 行）")
+    background_tasks.add_task(
+        _run_dub_task,
+        task_id,
+        [(float(x["time"]), (x.get("text") or "").strip()) for x in lines],
+        req.voice_id,
+        language,
+        speed,
+        f"{base_name}_dub.wav",
+        file_id,
+        req.folder_id or None,
+    )
+    return {"task_id": task_id, "status": "pending", "total": len(lines)}
 
-    with tempfile.NamedTemporaryFile(suffix=suffix_out, delete=False) as f:
-        f.write(wav_bytes)
-        temp_path = f.name
 
+def _run_dub_task(
+    task_id: str,
+    lines: List,
+    voice_id: str,
+    language: str,
+    speed: float,
+    output_filename: str,
+    source_file_id: str,
+    folder_id: Optional[str],
+) -> None:
+    """后台逐行合成并按起始时间混音；逐行更新进度供前端轮询。"""
+    state = _tts_tasks[task_id]
+    db = get_db()
+    total = len(lines)
     try:
-        folder_id = req.folder_id if req.folder_id else None
-        new_file = db.add_file(
-            source_path=temp_path,
-            original_filename=original_filename,
-            file_type="audio",
+        voice = db.get_tts_voice(voice_id)
+        if not voice:
+            raise HTTPException(status_code=404, detail=f"音色不存在: {voice_id}")
+
+        _wait_for_gpu(state)
+        state["status"] = "processing"
+
+        segments = []
+        for idx, (start_sec, text) in enumerate(lines, start=1):
+            if not text:
+                state["done"] = idx
+                continue
+            state["message"] = f"正在合成第 {idx}/{total} 行…"
+            wav_bytes, sr = _generate_one_segment(db, voice, text, language, speed)
+            segments.append((start_sec, wav_bytes, sr))
+            state["done"] = idx
+            state["progress"] = round(idx / total * 100, 1)
+
+        if not segments:
+            raise HTTPException(status_code=400, detail="没有可合成的有效行")
+
+        state["message"] = "正在混音并保存…"
+        mixed_bytes, _ = mix_timeline(segments)
+        state["result"] = _save_tts_audio(
+            db,
+            mixed_bytes,
+            output_filename,
             file_category="raw",
             folder_id=folder_id,
             metadata={
-                "dubbing_source_file_id": file_id,
-                "tts_voice_id": req.voice_id,
+                "dubbing_source_file_id": source_file_id,
+                "tts_voice_id": voice_id,
+                "tts_speed": speed,
             },
         )
-        return {
-            "id": new_file.id,
-            "original_filename": new_file.original_filename,
-            "file_size": new_file.file_size,
-            "duration": new_file.duration,
-            "file_type": new_file.file_type,
-            "file_path": new_file.file_path,
-            "created_at": new_file.created_at,
-            "file_category": new_file.file_category,
-            "ref_id": new_file.ref_id,
-        }
-    finally:
-        Path(temp_path).unlink(missing_ok=True)
+        state["progress"] = 100.0
+        state["status"] = "completed"
+        state["message"] = f"配音完成（{len(segments)} 行）"
+    except HTTPException as e:
+        logger.warning(f"Dub task {task_id} failed: {e.detail}")
+        state["status"] = "failed"
+        state["error"] = e.detail
+    except Exception as e:
+        logger.exception(f"Dub task {task_id} failed: {e}")
+        state["status"] = "failed"
+        state["error"] = f"配音合成失败: {e}"
+
+
+@router.get("/tasks/{task_id}")
+async def tts_task_progress(task_id: str):
+    """查询单句合成 / 配音任务进度；完成后 result 即生成的文件信息。"""
+    task = _tts_tasks.get(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return {
+        "task_id": task["task_id"],
+        "status": task["status"],
+        "progress": task["progress"],
+        "message": task["message"],
+        "total": task["total"],
+        "done": task["done"],
+        "elapsed": round(time.time() - task["started"], 1),
+        "result": task["result"],
+        "error": task["error"],
+    }
 
 
 # ---------- TTS voice preview: preview texts CRUD ----------
@@ -495,6 +623,7 @@ async def preview_generate(req: PreviewGenerateRequest, background_tasks: Backgr
         raise HTTPException(status_code=400, detail="没有预览文本，请先添加")
 
     total = len(voices) * len(preview_texts)
+    speed = _resolve_speed(req.speed)
     task_id = uuid.uuid4().hex[:12]
     _preview_tasks[task_id] = {
         "task_id": task_id,
@@ -516,11 +645,18 @@ async def preview_generate(req: PreviewGenerateRequest, background_tasks: Backgr
         req.mode,
         [v.id for v in voices],
         [p.id for p in preview_texts],
+        speed,
     )
     return {"task_id": task_id, "status": "pending", "total": total}
 
 
-def _run_preview_generate(task_id: str, mode: str, voice_ids: List[str], preview_text_ids: List[str]) -> None:
+def _run_preview_generate(
+    task_id: str,
+    mode: str,
+    voice_ids: List[str],
+    preview_text_ids: List[str],
+    speed: float = 1.0,
+) -> None:
     """后台逐条合成预览音频并记录进度；单条失败只记录错误，不中断整个任务。"""
     state = _preview_tasks[task_id]
     state["status"] = "processing"
@@ -548,7 +684,7 @@ def _run_preview_generate(task_id: str, mode: str, voice_ids: List[str], preview
                     if mode != "one" and db.get_preview_file_id(voice_id, preview_text_id):
                         state["skipped"] += 1
                     else:
-                        wav_bytes, _ = _generate_one_segment(db, voice, pt.text, "Chinese")
+                        wav_bytes, _ = _generate_one_segment(db, voice, pt.text, "Chinese", speed)
                         unique_name = f"preview_{uuid.uuid4().hex[:12]}.wav"
                         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
                             f.write(wav_bytes)
@@ -560,7 +696,11 @@ def _run_preview_generate(task_id: str, mode: str, voice_ids: List[str], preview
                                 file_type="audio",
                                 file_category="tts_preview",
                                 folder_id=None,
-                                metadata={"voice_id": voice_id, "preview_text_id": preview_text_id},
+                                metadata={
+                                    "voice_id": voice_id,
+                                    "preview_text_id": preview_text_id,
+                                    "tts_speed": speed,
+                                },
                             )
                             db.set_preview_file(voice_id, preview_text_id, new_file.id)
                             state["generated"] += 1
