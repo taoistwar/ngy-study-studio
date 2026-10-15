@@ -94,9 +94,15 @@ def apply_speed_to_wav(wav_bytes: bytes, speed: float) -> bytes:
 # 因此统一按 TTS_CHUNK_MAX_CHARS 字左右切成小段，逐段合成后再首尾拼成一条音频。
 TTS_CHUNK_MAX_CHARS = 100
 
-# 切分优先级：句末标点/换行 > 句内标点/空格 > 按长度硬切
-_SENTENCE_END_CHARS = "。！？!?；;…\n"
-_CLAUSE_END_CHARS = "，,、：:）)】」』 \t"
+# max_chars 是目标值而不是硬上限：句子完整性优先。为了让一句话（或一个从句）不被拦腰断到下一段，
+# 允许超到 SOFT_RATIO；过短的尾巴（一个词、半句话）宁可并回上一段，也不单独成段。
+_TTS_CHUNK_SOFT_RATIO = 1.25
+
+# 切分优先级：换行（行级硬边界）> 句末标点 > 句内标点 > 按长度硬切
+_SENTENCE_END_CHARS = "。！？!?；;…"
+# 句内断点只认标点，刻意不含空格：中英混排里的空格不是句子边界，
+# 否则「…又求爷爷告奶奶地配 prompt。」会在空格处断开，把半句话甩到下一段
+_CLAUSE_END_CHARS = "，,、：:）)】」』"
 
 
 def _split_keep_separator(text: str, separators: str) -> List[str]:
@@ -113,36 +119,87 @@ def _split_keep_separator(text: str, separators: str) -> List[str]:
     return parts
 
 
+def _hard_split(piece: str, max_chars: int) -> List[str]:
+    """没有任何标点可断的超长片段：按长度硬切，尽量切在空格上，别把英文单词劈开。"""
+    parts: List[str] = []
+    rest = piece
+    while len(rest) > max_chars:
+        cut = max_chars
+        space = rest.rfind(" ", 0, max_chars + 1)
+        if space > max_chars // 2:
+            cut = space + 1
+        parts.append(rest[:cut])
+        rest = rest[cut:]
+    if rest:
+        parts.append(rest)
+    return parts
+
+
+def _split_line_into_units(line: str, max_chars: int, soft_max: int) -> List[str]:
+    """把一行文本切成「尽量完整」的单元：整句 > 从句 > 按长度硬切。"""
+    if len(line) <= soft_max:
+        return [line]
+
+    units: List[str] = []
+    for sentence in _split_keep_separator(line, _SENTENCE_END_CHARS):
+        if not sentence.strip():
+            continue
+        if len(sentence) <= soft_max:
+            units.append(sentence)
+            continue
+        for clause in _split_keep_separator(sentence, _CLAUSE_END_CHARS):
+            if len(clause) <= soft_max:
+                units.append(clause)
+            else:
+                units.extend(_hard_split(clause, max_chars))
+    return units
+
+
+def _pack_units(units: List[str], max_chars: int, soft_max: int, min_tail: int) -> List[str]:
+    """把同一行内的单元贪心合并成不超过 max_chars 的段，过短的尾巴并回上一段。"""
+    chunks: List[str] = []
+    for unit in units:
+        if not chunks:
+            chunks.append(unit)
+            continue
+        merged_len = len(chunks[-1]) + len(unit)
+        if merged_len <= max_chars:
+            chunks[-1] += unit
+        elif len(unit) <= min_tail and merged_len <= soft_max:
+            # 尾巴太短：并回上一段，宁可这段略超长，也不要它单独成段
+            chunks[-1] += unit
+        else:
+            chunks.append(unit)
+    return chunks
+
+
 def split_text_for_tts(text: str, max_chars: int = TTS_CHUNK_MAX_CHARS) -> List[str]:
     """
-    把文本切成每段不超过 max_chars 字的小段，供分段合成使用。
+    把文本切成每段 max_chars 字左右的小段，供分段合成使用。
 
-    优先在句末标点/换行处断开，其次在句内标点/空格处断开，没有断点才按长度硬切；
-    最后把过短的相邻片段合并，减少推理次数（每段都是一次完整前向推理，很贵）。
+    切分规则（优先级由高到低）：
+    1. **换行是硬边界**：一行（独立成行的短句、口播词）至少成一段，绝不与上一行/下一行混合；
+    2. 行内优先整句成段（略超 max_chars 也保持整句，见 _TTS_CHUNK_SOFT_RATIO）；整句过长才在句内
+       标点处切成从句，仍放不下才按长度硬切；
+    3. 行内合并时，过短的尾巴并回上一段，避免把一句话的后半截（如「…配 prompt。」）单独甩成一段。
     """
     text = (text or "").strip()
     if not text:
         return []
-    if len(text) <= max_chars:
+    if "\n" not in text and len(text) <= max_chars:
         return [text]
 
-    pieces: List[str] = []
-    for sentence in _split_keep_separator(text, _SENTENCE_END_CHARS):
-        if len(sentence) <= max_chars:
-            pieces.append(sentence)
-            continue
-        for clause in _split_keep_separator(sentence, _CLAUSE_END_CHARS):
-            if len(clause) <= max_chars:
-                pieces.append(clause)
-            else:
-                pieces.extend(clause[i : i + max_chars] for i in range(0, len(clause), max_chars))
+    soft_max = max(max_chars, int(max_chars * _TTS_CHUNK_SOFT_RATIO))
+    min_tail = max(8, max_chars // 6)
 
     chunks: List[str] = []
-    for piece in pieces:
-        if chunks and len(chunks[-1]) + len(piece) <= max_chars:
-            chunks[-1] += piece
-        else:
-            chunks.append(piece)
+    for raw_line in text.split("\n"):
+        line = raw_line.strip()
+        if not line:
+            continue
+        chunks.extend(
+            _pack_units(_split_line_into_units(line, max_chars, soft_max), max_chars, soft_max, min_tail)
+        )
     # 只去掉段首空白：段尾空白是分段时留下的单词分隔符（英文），保留可避免拼接时把词粘在一起
     return [c.lstrip() for c in chunks if c.strip()]
 
