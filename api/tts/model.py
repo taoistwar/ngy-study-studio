@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import threading
 from pathlib import Path
-from typing import Any, List, Optional, Tuple, Union
+from typing import Any, Callable, List, Optional, Tuple, Union
 
 import numpy as np
 import soundfile as sf
@@ -65,6 +65,104 @@ def apply_speed_to_wav(wav_bytes: bytes, speed: float) -> bytes:
             detail = proc.stderr.decode("utf-8", errors="replace").strip()[-300:]
             raise RuntimeError(f"语速调整失败（ffmpeg）: {detail}")
         return dst.read_bytes()
+
+
+# ==================== 长文本分段合成 ====================
+# Qwen3-TTS-1.7B 一次喂整篇长文本会出问题（漏字、后半段跑飞、音色漂移），
+# 因此统一按 TTS_CHUNK_MAX_CHARS 字左右切成小段，逐段合成后再首尾拼成一条音频。
+TTS_CHUNK_MAX_CHARS = 100
+
+# 切分优先级：句末标点/换行 > 句内标点/空格 > 按长度硬切
+_SENTENCE_END_CHARS = "。！？!?；;…\n"
+_CLAUSE_END_CHARS = "，,、：:）)】」』 \t"
+
+
+def _split_keep_separator(text: str, separators: str) -> List[str]:
+    """按分隔符切分，分隔符保留在前一段末尾（原样拼回去不丢字符）。"""
+    parts: List[str] = []
+    buf = ""
+    for ch in text:
+        buf += ch
+        if ch in separators:
+            parts.append(buf)
+            buf = ""
+    if buf:
+        parts.append(buf)
+    return parts
+
+
+def split_text_for_tts(text: str, max_chars: int = TTS_CHUNK_MAX_CHARS) -> List[str]:
+    """
+    把文本切成每段不超过 max_chars 字的小段，供分段合成使用。
+
+    优先在句末标点/换行处断开，其次在句内标点/空格处断开，没有断点才按长度硬切；
+    最后把过短的相邻片段合并，减少推理次数（每段都是一次完整前向推理，很贵）。
+    """
+    text = (text or "").strip()
+    if not text:
+        return []
+    if len(text) <= max_chars:
+        return [text]
+
+    pieces: List[str] = []
+    for sentence in _split_keep_separator(text, _SENTENCE_END_CHARS):
+        if len(sentence) <= max_chars:
+            pieces.append(sentence)
+            continue
+        for clause in _split_keep_separator(sentence, _CLAUSE_END_CHARS):
+            if len(clause) <= max_chars:
+                pieces.append(clause)
+            else:
+                pieces.extend(clause[i : i + max_chars] for i in range(0, len(clause), max_chars))
+
+    chunks: List[str] = []
+    for piece in pieces:
+        if chunks and len(chunks[-1]) + len(piece) <= max_chars:
+            chunks[-1] += piece
+        else:
+            chunks.append(piece)
+    # 只去掉段首空白：段尾空白是分段时留下的单词分隔符（英文），保留可避免拼接时把词粘在一起
+    return [c.lstrip() for c in chunks if c.strip()]
+
+
+def _concat_audio(audios: List[Any]) -> np.ndarray:
+    """把分段音频首尾拼接（同一模型、同一采样率）。"""
+    if not audios:
+        raise RuntimeError("没有可拼接的音频片段")
+    flat = [np.asarray(a, dtype=np.float32).reshape(-1) for a in audios]
+    return flat[0] if len(flat) == 1 else np.concatenate(flat)
+
+
+def _write_wav_bytes(audio: np.ndarray, sr: int) -> bytes:
+    buf = io.BytesIO()
+    sf.write(buf, audio, sr, format="WAV")
+    return buf.getvalue()
+
+
+def _synthesize_by_chunks(
+    text: str,
+    synthesize_one: Callable[[str], Tuple[Any, int]],
+    on_progress: Optional[Callable[[int, int], None]] = None,
+) -> Tuple[np.ndarray, int]:
+    """
+    按段合成再拼接：`synthesize_one` 每次只收到不超过 TTS_CHUNK_MAX_CHARS 字的文本。
+
+    逐段串行调用（不批量），避免多段同时进 CUDA —— 1.7B 模型显存已接近占满。
+    on_progress(done, total) 用于把段进度透出给任务轮询。
+    """
+    chunks = split_text_for_tts(text)
+    if not chunks:
+        raise ValueError("文本为空，无法合成")
+
+    audios: List[np.ndarray] = []
+    sr = 0
+    for idx, chunk in enumerate(chunks, start=1):
+        audio, sr = synthesize_one(chunk)
+        audios.append(audio)
+        if on_progress is not None:
+            on_progress(idx, len(chunks))
+    return _concat_audio(audios), int(sr)
+
 
 # Lazy-loaded singletons
 _tts_model = None
@@ -190,34 +288,37 @@ def generate_speech(
     language: str = "Chinese",
     instruct: Optional[str] = None,
     speed: float = 1.0,
+    on_progress: Optional[Callable[[int, int], None]] = None,
 ) -> Tuple[bytes, int]:
     """
     Generate speech audio from text.
 
     Args:
-        text: Input text to synthesize.
+        text: Input text to synthesize（超过 TTS_CHUNK_MAX_CHARS 会自动分段合成后拼接）.
         speaker: Speaker id (e.g. Vivian, Serena, Uncle_Fu).
         language: Language name (Chinese, English, Auto, etc.).
         instruct: Optional natural language style instruction.
         speed: 语速倍率（SPEED_MIN~SPEED_MAX，1.0 为原始速度，变速保持音高）。
+        on_progress: 可选回调 on_progress(已合成段数, 总段数)。
 
     Returns:
         Tuple of (wav_bytes, sample_rate).
     """
     with _INFERENCE_LOCK:
         model = get_tts_model()
-        wavs, sr = model.generate_custom_voice(
-            text=text,
-            language=language,
-            speaker=speaker,
-            instruct=instruct or "",
-        )
-        # wavs is list of numpy arrays, sr is int
-        buf = io.BytesIO()
-        # Take first segment if multiple
-        audio = wavs[0] if isinstance(wavs[0], np.ndarray) else np.array(wavs[0])
-        sf.write(buf, audio, sr, format="WAV")
-        wav_bytes = buf.getvalue()
+
+        def _synthesize_one(chunk: str) -> Tuple[Any, int]:
+            wavs, sr = model.generate_custom_voice(
+                text=chunk,
+                language=language,
+                speaker=speaker,
+                instruct=instruct or "",
+            )
+            # wavs is list of numpy arrays, sr is int
+            return wavs[0], sr
+
+        audio, sr = _synthesize_by_chunks(text, _synthesize_one, on_progress)
+        wav_bytes = _write_wav_bytes(audio, sr)
     # 变速在锁外做（ffmpeg 子进程，不需要占用 GPU）
     return apply_speed_to_wav(wav_bytes, speed), int(sr)
 
@@ -263,12 +364,13 @@ def generate_speech_clone(
     x_vector_only_mode: bool = False,
     generate_overrides: Optional[dict[str, Any]] = None,
     speed: float = 1.0,
+    on_progress: Optional[Callable[[int, int], None]] = None,
 ) -> Tuple[bytes, int]:
     """
     Generate speech using the Base model with a cloned voice (reference audio + transcript).
 
     Args:
-        text: Input text to synthesize.
+        text: Input text to synthesize（超过 TTS_CHUNK_MAX_CHARS 会自动分段合成后拼接）.
         language: Language name (Chinese, English, Auto, etc.).
         ref_audio_path: Path to reference audio file (e.g. 3-second clip).
         ref_text: Transcript of the reference audio.
@@ -276,6 +378,7 @@ def generate_speech_clone(
         x_vector_only_mode: 未传 voice_clone_prompt 时，构建提示是否仅用 x-vector（与 precompute 一致时勿重复设）。
         generate_overrides: 覆盖默认的 temperature/top_p 等，合并进 model.generate。
         speed: 语速倍率（SPEED_MIN~SPEED_MAX，1.0 为原始速度，变速保持音高）。
+        on_progress: 可选回调 on_progress(已合成段数, 总段数)。
 
     Returns:
         Tuple of (wav_bytes, sample_rate).
@@ -286,26 +389,29 @@ def generate_speech_clone(
 
     with _INFERENCE_LOCK:
         model = get_tts_base_model()
-        if voice_clone_prompt is not None:
-            wavs, sr = model.generate_voice_clone(
-                text=text,
-                language=language,
-                voice_clone_prompt=voice_clone_prompt,
-                **gen,
-            )
-        else:
-            wavs, sr = model.generate_voice_clone(
-                text=text,
-                language=language,
-                ref_audio=ref_audio_path,
-                ref_text=ref_text or "",
-                x_vector_only_mode=x_vector_only_mode,
-                **gen,
-            )
-        buf = io.BytesIO()
-        audio = wavs[0] if isinstance(wavs[0], np.ndarray) else np.array(wavs[0])
-        sf.write(buf, audio, sr, format="WAV")
-        wav_bytes = buf.getvalue()
+
+        def _synthesize_one(chunk: str) -> Tuple[Any, int]:
+            # 同一段 voice clone 提示在所有分段间复用，保证音色一致
+            if voice_clone_prompt is not None:
+                wavs, sr = model.generate_voice_clone(
+                    text=chunk,
+                    language=language,
+                    voice_clone_prompt=voice_clone_prompt,
+                    **gen,
+                )
+            else:
+                wavs, sr = model.generate_voice_clone(
+                    text=chunk,
+                    language=language,
+                    ref_audio=ref_audio_path,
+                    ref_text=ref_text or "",
+                    x_vector_only_mode=x_vector_only_mode,
+                    **gen,
+                )
+            return wavs[0], sr
+
+        audio, sr = _synthesize_by_chunks(text, _synthesize_one, on_progress)
+        wav_bytes = _write_wav_bytes(audio, sr)
     # 变速在锁外做（ffmpeg 子进程，不需要占用 GPU）
     return apply_speed_to_wav(wav_bytes, speed), int(sr)
 
@@ -315,29 +421,33 @@ def generate_speech_design(
     language: str,
     instruct: str,
     speed: float = 1.0,
+    on_progress: Optional[Callable[[int, int], None]] = None,
 ) -> Tuple[bytes, int]:
     """
     Generate speech using the VoiceDesign model with a natural language voice description.
 
     Args:
-        text: Input text to synthesize.
+        text: Input text to synthesize（超过 TTS_CHUNK_MAX_CHARS 会自动分段合成后拼接）.
         language: Language name (Chinese, English, Auto, etc.).
         instruct: Natural language description of the target voice (e.g. age, gender, style).
         speed: 语速倍率（SPEED_MIN~SPEED_MAX，1.0 为原始速度，变速保持音高）。
+        on_progress: 可选回调 on_progress(已合成段数, 总段数)。
 
     Returns:
         Tuple of (wav_bytes, sample_rate).
     """
     with _INFERENCE_LOCK:
         model = get_tts_design_model()
-        wavs, sr = model.generate_voice_design(
-            text=text,
-            language=language,
-            instruct=instruct or "",
-        )
-        buf = io.BytesIO()
-        audio = wavs[0] if isinstance(wavs[0], np.ndarray) else np.array(wavs[0])
-        sf.write(buf, audio, sr, format="WAV")
-        wav_bytes = buf.getvalue()
+
+        def _synthesize_one(chunk: str) -> Tuple[Any, int]:
+            wavs, sr = model.generate_voice_design(
+                text=chunk,
+                language=language,
+                instruct=instruct or "",
+            )
+            return wavs[0], sr
+
+        audio, sr = _synthesize_by_chunks(text, _synthesize_one, on_progress)
+        wav_bytes = _write_wav_bytes(audio, sr)
     # 变速在锁外做（ffmpeg 子进程，不需要占用 GPU）
     return apply_speed_to_wav(wav_bytes, speed), int(sr)

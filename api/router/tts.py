@@ -4,21 +4,23 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 from nb_log import get_logger
 from pydantic import BaseModel
 
 from api.db.file_manager import get_db
-from api.tts.dub import mix_timeline
+from api.tts.dub import concat_wav_files, mix_timeline
 from api.tts.model import (
     SPEED_MAX,
     SPEED_MIN,
+    TTS_CHUNK_MAX_CHARS,
     generate_speech,
     generate_speech_clone,
     generate_speech_design,
     inference_busy,
+    split_text_for_tts,
 )
 from api.utils.subtitle_parser import parse_lrc, parse_srt
 
@@ -32,6 +34,20 @@ class TTSGenerateRequest(BaseModel):
     speaker: Optional[str] = None  # backward compat: treated as voice_id if voice_id not set
     language: Optional[str] = "Chinese"
     speed: Optional[float] = 1.0  # 语速倍率，1.0 为原始速度
+    folder_id: Optional[str] = None
+    parent_id: Optional[str] = None
+    # 传入表示这是在分段合成流程里单独重做某一段：结果按「片段音频」单独落库，便于逐段试听
+    segment_index: Optional[int] = None
+
+
+class TTSSplitRequest(BaseModel):
+    text: str
+    max_chars: Optional[int] = None
+
+
+class TTSComposeRequest(BaseModel):
+    file_ids: List[str]  # 按顺序拼接（通常是同一段文本的各分段音频）
+    filename: Optional[str] = None
     folder_id: Optional[str] = None
     parent_id: Optional[str] = None
 
@@ -312,7 +328,9 @@ async def tts_generate(req: TTSGenerateRequest, background_tasks: BackgroundTask
     language = req.language or "Chinese"
     speed = _resolve_speed(req.speed)
 
-    task_id = _create_tts_task(total=1, message="等待开始…")
+    # 长文本会在模型层按 ~100 字自动分段合成，这里用同一规则先算出段数，进度才有意义
+    total_chunks = len(split_text_for_tts(req.text)) or 1
+    task_id = _create_tts_task(total=total_chunks, message="等待开始…")
     background_tasks.add_task(
         _run_generate_task,
         task_id,
@@ -322,8 +340,9 @@ async def tts_generate(req: TTSGenerateRequest, background_tasks: BackgroundTask
         speed,
         req.folder_id or None,
         req.parent_id or None,
+        req.segment_index,
     )
-    return {"task_id": task_id, "status": "pending", "total": 1}
+    return {"task_id": task_id, "status": "pending", "total": total_chunks}
 
 
 def _run_generate_task(
@@ -334,6 +353,7 @@ def _run_generate_task(
     speed: float,
     folder_id: Optional[str],
     parent_id: Optional[str],
+    segment_index: Optional[int] = None,
 ) -> None:
     """后台完成单句合成并落库（BackgroundTasks 对同步函数会用线程池执行）。"""
     state = _tts_tasks[task_id]
@@ -345,20 +365,38 @@ def _run_generate_task(
 
         _wait_for_gpu(state)
         state["status"] = "processing"
-        state["message"] = "正在合成语音…"
-        wav_bytes, _ = _generate_one_segment(db, voice, text, language, speed)
+        total_chunks = len(split_text_for_tts(text)) or 1
+        state["total"] = total_chunks
+        state["message"] = f"正在合成语音…（共 {total_chunks} 段）" if total_chunks > 1 else "正在合成语音…"
+
+        def _on_chunk(done: int, total: int) -> None:
+            state["done"] = done
+            state["total"] = total
+            state["progress"] = round(done / total * 100, 1)
+            state["message"] = f"正在合成第 {done}/{total} 段…"
+
+        wav_bytes, _ = _generate_one_segment(db, voice, text, language, speed, on_progress=_on_chunk)
 
         state["message"] = "正在保存文件…"
+        if segment_index is None:
+            filename = f"tts_{uuid.uuid4().hex[:12]}.wav"
+            file_category = "child" if parent_id else "raw"
+            metadata = {"tts_voice_id": voice_id, "tts_speed": speed}
+        else:
+            # 分段合成流程里单独重做的一段：单独落库，供页面逐段试听与后续拼接
+            filename = f"tts_seg{segment_index + 1:02d}_{uuid.uuid4().hex[:8]}.wav"
+            file_category = "tts_segment"
+            metadata = {"tts_voice_id": voice_id, "tts_speed": speed, "tts_segment_index": segment_index}
         state["result"] = _save_tts_audio(
             db,
             wav_bytes,
-            f"tts_{uuid.uuid4().hex[:12]}.wav",
-            file_category="child" if parent_id else "raw",
+            filename,
+            file_category=file_category,
             folder_id=folder_id,
-            ref_id=parent_id,
-            metadata={"tts_voice_id": voice_id, "tts_speed": speed},
+            ref_id=parent_id if segment_index is None else None,
+            metadata=metadata,
         )
-        state["done"] = 1
+        state["done"] = state["total"]
         state["progress"] = 100.0
         state["status"] = "completed"
         state["message"] = "合成完成"
@@ -372,13 +410,27 @@ def _run_generate_task(
         state["error"] = f"语音合成失败: {e}"
 
 
-def _generate_one_segment(db, voice, text: str, language: str, speed: float = 1.0):
-    """Generate TTS for one segment; same voice dispatch as tts_generate. Returns (wav_bytes, sample_rate)."""
+def _generate_one_segment(
+    db,
+    voice,
+    text: str,
+    language: str,
+    speed: float = 1.0,
+    on_progress: Optional[Callable[[int, int], None]] = None,
+):
+    """
+    Generate TTS for one segment; same voice dispatch as tts_generate. Returns (wav_bytes, sample_rate).
+
+    文本超过 TTS_CHUNK_MAX_CHARS（~100 字）时由模型层自动分段合成再拼接，
+    on_progress(已合成段数, 总段数) 用于把段进度报给任务轮询。
+    """
     if voice.type == "builtin":
-        return generate_speech(text=text, speaker=voice.id, language=language, speed=speed)
+        return generate_speech(text=text, speaker=voice.id, language=language, speed=speed, on_progress=on_progress)
     if voice.type == "designed":
         instruct = getattr(voice, "instruct", None) or ""
-        return generate_speech_design(text=text, language=language, instruct=instruct, speed=speed)
+        return generate_speech_design(
+            text=text, language=language, instruct=instruct, speed=speed, on_progress=on_progress
+        )
     ref_file = db.get_file(voice.ref_audio_file_id)
     if not ref_file:
         raise HTTPException(status_code=500, detail="参考音频文件不存在")
@@ -391,6 +443,72 @@ def _generate_one_segment(db, voice, text: str, language: str, speed: float = 1.
         ref_audio_path=str(ref_path),
         ref_text=voice.ref_text or "",
         speed=speed,
+        on_progress=on_progress,
+    )
+
+
+@router.post("/split")
+async def tts_split_text(req: TTSSplitRequest):
+    """
+    按合成时的同一套规则把文本切成片段，返回每段文本。
+
+    供前端在页面下方列出「拆分成的文本」，逐段合成/重做，保证页面展示的分段与实际合成一致。
+    """
+    text = (req.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="文本不能为空")
+    max_chars = req.max_chars or TTS_CHUNK_MAX_CHARS
+    if max_chars < 1:
+        raise HTTPException(status_code=400, detail="分段长度上限需大于 0")
+
+    chunks = split_text_for_tts(text, max_chars)
+    return {
+        "max_chars": max_chars,
+        "total": len(chunks),
+        "chunks": [{"index": i, "text": c, "chars": len(c)} for i, c in enumerate(chunks)],
+    }
+
+
+@router.post("/compose")
+async def tts_compose(req: TTSComposeRequest):
+    """
+    把若干段音频按顺序拼成整段（手工触发的「合成整段音频」）。
+
+    纯 CPU 拼接（同一模型各段采样率一致），不占用 GPU，所以直接同步返回结果文件。
+    """
+    if not req.file_ids:
+        raise HTTPException(status_code=400, detail="请提供要拼接的音频文件")
+
+    db = get_db()
+    paths = []
+    for file_id in req.file_ids:
+        record = db.get_file(file_id)
+        if not record:
+            raise HTTPException(status_code=404, detail=f"音频文件不存在: {file_id}")
+        if record.file_type != "audio":
+            raise HTTPException(status_code=400, detail=f"只能拼接音频文件: {record.original_filename}")
+        full_path = db.get_full_file_path(record.file_path)
+        if not full_path.exists():
+            raise HTTPException(status_code=404, detail=f"音频文件已丢失: {record.original_filename}")
+        paths.append(full_path)
+
+    try:
+        wav_bytes, _ = concat_wav_files(paths)
+    except Exception as e:
+        logger.exception(f"Compose failed: {e}")
+        raise HTTPException(status_code=500, detail=f"拼接音频失败: {e}")
+
+    filename = (req.filename or "").strip() or f"tts_{uuid.uuid4().hex[:12]}.wav"
+    if not filename.lower().endswith(".wav"):
+        filename += ".wav"
+    return _save_tts_audio(
+        db,
+        wav_bytes,
+        filename,
+        file_category="child" if req.parent_id else "raw",
+        folder_id=req.folder_id or None,
+        ref_id=req.parent_id or None,
+        metadata={"tts_composed_from": list(req.file_ids), "tts_segment_count": len(paths)},
     )
 
 

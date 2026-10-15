@@ -463,6 +463,18 @@ export interface TTSTaskProgress {
   error?: string | null;
 }
 
+export interface TTSSplitChunk {
+  index: number;
+  text: string;
+  chars: number;
+}
+
+export interface TTSSplitResult {
+  max_chars: number;
+  total: number;
+  chunks: TTSSplitChunk[];
+}
+
 // 单句合成与配音也可能跑十几分钟，后端同样改成了后台任务：启动后轮询进度，
 // 避免单个长请求撞上 10 分钟超时，前端误报「合成失败」而后端其实还在跑。
 const TASK_POLL_INTERVAL_MS = 1000;
@@ -533,6 +545,8 @@ export const ttsApi = {
       speed?: number;
       folder_id?: string | null;
       parent_id?: string | null;
+      /** 分段合成流程里单独重做某一段时传入，结果按「片段音频」单独落库 */
+      segment_index?: number;
     },
     onProgress?: (progress: TTSTaskProgress) => void
   ): Promise<FileRecord> => {
@@ -543,8 +557,31 @@ export const ttsApi = {
       speed: params.speed ?? 1.0,
       folder_id: params.folder_id ?? undefined,
       parent_id: params.parent_id ?? undefined,
+      segment_index: params.segment_index,
     });
     return waitTtsTask(response.data.task_id, onProgress);
+  },
+
+  /** 按合成时的分段规则取回文本分段，供页面列出每段文本并逐段合成 */
+  splitText: async (text: string, maxChars?: number): Promise<TTSSplitResult> => {
+    const response = await api.post("/tts/split", { text, max_chars: maxChars });
+    return response.data;
+  },
+
+  /** 手工把若干段音频按顺序拼成整段（片段重新生成后由用户触发） */
+  compose: async (params: {
+    file_ids: string[];
+    filename?: string;
+    folder_id?: string | null;
+    parent_id?: string | null;
+  }): Promise<FileRecord> => {
+    const response = await api.post("/tts/compose", {
+      file_ids: params.file_ids,
+      filename: params.filename,
+      folder_id: params.folder_id ?? undefined,
+      parent_id: params.parent_id ?? undefined,
+    });
+    return response.data;
   },
 
   /** Dubbing: generate audio from subtitle (.srt) or lyrics (.lrc) with voice, aligned by start time. */

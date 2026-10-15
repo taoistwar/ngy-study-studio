@@ -4,7 +4,8 @@ Used for subtitle/lyrics dubbing (each line at its start time).
 """
 
 import io
-from typing import List, Tuple
+from pathlib import Path
+from typing import List, Sequence, Tuple
 
 import numpy as np
 import soundfile as sf
@@ -106,5 +107,37 @@ def mix_timeline(
 
     out = io.BytesIO()
     sf.write(out, buffer, target_sr, format="WAV")
+    out.seek(0)
+    return out.read(), target_sr
+
+
+def concat_wav_files(paths: Sequence[Path | str]) -> Tuple[bytes, int]:
+    """
+    把多个 wav 文件按给定顺序首尾拼接成一条音频。
+
+    用于「文本分段合成」：某一段重新生成后，手工把最新的各段音频重新拼成整段。
+    同一模型各段采样率一致，直接拼接；万一不一致，按第一段的采样率重采样后再拼。
+    """
+    if not paths:
+        raise ValueError("paths must not be empty")
+
+    target_sr = 0
+    audios: List[np.ndarray] = []
+    for idx, item in enumerate(paths, start=1):
+        path = Path(item)
+        if not path.exists():
+            raise FileNotFoundError(f"音频文件不存在: {path}")
+        audio, sr = sf.read(str(path), dtype="float32")
+        if audio.ndim == 2:
+            audio = audio.mean(axis=1)
+        if idx == 1:
+            target_sr = int(sr)
+        elif int(sr) != target_sr:
+            audio = _resample(audio, int(sr), target_sr)
+        audios.append(audio)
+
+    merged = audios[0] if len(audios) == 1 else np.concatenate(audios)
+    out = io.BytesIO()
+    sf.write(out, merged, target_sr, format="WAV")
     out.seek(0)
     return out.read(), target_sr
