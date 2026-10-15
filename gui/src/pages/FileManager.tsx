@@ -44,6 +44,7 @@ import {
   EyeOutlined,
   TranslationOutlined,
   CustomerServiceOutlined,
+  ApartmentOutlined,
 } from "@ant-design/icons";
 import type { ColumnsType } from "antd/es/table";
 import type { UploadFile } from "antd/es/upload/interface";
@@ -128,6 +129,21 @@ export default function FileManager() {
   const [editFolderForm] = Form.useForm();
   const [moveFileModalVisible, setMoveFileModalVisible] = useState(false);
   const [moveTargetFileId, setMoveTargetFileId] = useState<string | null>(null);
+  // 设为子文件：从文件列表里挑一个父文件
+  const [parentPickerVisible, setParentPickerVisible] = useState(false);
+  const [parentTargetIds, setParentTargetIds] = useState<string[]>([]);
+  const [parentCandidates, setParentCandidates] = useState<FileRecord[]>([]);
+  const [parentCandidatesLoading, setParentCandidatesLoading] = useState(false);
+  const [parentCandidateSearch, setParentCandidateSearch] = useState("");
+  const [parentCandidateType, setParentCandidateType] = useState<"audio" | "video" | "all">("audio");
+  const [parentCandidatePagination, setParentCandidatePagination] = useState({
+    current: 1,
+    pageSize: 10,
+    total: 0,
+  });
+  const [selectedParentFile, setSelectedParentFile] = useState<FileRecord | null>(null);
+  const [settingParent, setSettingParent] = useState(false);
+  const [parentCandidateFolderId, setParentCandidateFolderId] = useState<string | null>(null);
   const [moveFolderModalVisible, setMoveFolderModalVisible] = useState(false);
   const [moveTargetFolderId, setMoveTargetFolderId] = useState<string | null>(
     null,
@@ -865,6 +881,15 @@ export default function FileManager() {
               setMoveFileModalVisible(true);
             },
           },
+          {
+            key: "set-parent",
+            label: "设为子文件",
+            icon: <ApartmentOutlined />,
+            onClick: (e) => {
+              e.domEvent.stopPropagation();
+              openParentPicker([record.id]);
+            },
+          },
           { type: "divider" },
           {
             key: "delete",
@@ -978,6 +1003,72 @@ export default function FileManager() {
       fetchData(pagination.current, selectedFolderId);
     } catch (error) {
       message.error("移动失败");
+    }
+  };
+
+  const fetchParentCandidates = async (
+    page: number = 1,
+    search: string = parentCandidateSearch,
+    mediaType: "audio" | "video" | "all" = parentCandidateType,
+    folderId: string | null = parentCandidateFolderId,
+    excludeIds: string[] = parentTargetIds,
+  ) => {
+    setParentCandidatesLoading(true);
+    try {
+      const response = await fileApi.getList(page, parentCandidatePagination.pageSize, folderId, {
+        search: search.trim() || undefined,
+        media_type: mediaType === "all" ? undefined : mediaType,
+      });
+      // 不能把自己设成自己的父文件
+      setParentCandidates((response.items as FileRecord[]).filter((f) => !excludeIds.includes(f.id)));
+      setParentCandidatePagination((prev) => ({ ...prev, current: page, total: response.total }));
+    } catch (error) {
+      message.error("加载文件列表失败");
+    } finally {
+      setParentCandidatesLoading(false);
+    }
+  };
+
+  const openParentPicker = (targetIds: string[]) => {
+    if (targetIds.length === 0) {
+      message.warning("请先选择要设置的文件");
+      return;
+    }
+    setParentTargetIds(targetIds);
+    setSelectedParentFile(null);
+    setParentCandidateSearch("");
+    // 默认定位到文件管理当前所在的目录，父文件一般就在同一目录
+    setParentCandidateFolderId(selectedFolderId);
+    setParentPickerVisible(true);
+    fetchParentCandidates(1, "", parentCandidateType, selectedFolderId, targetIds);
+  };
+
+  const handleConfirmParent = async () => {
+    if (!selectedParentFile || parentTargetIds.length === 0) return;
+    setSettingParent(true);
+    try {
+      let done = 0;
+      const failures: string[] = [];
+      for (const fileId of parentTargetIds) {
+        try {
+          await fileApi.setParent(fileId, selectedParentFile.id);
+          done += 1;
+        } catch (error) {
+          failures.push((error as Error).message || fileId);
+        }
+      }
+      if (done > 0) {
+        message.success(`已将 ${done} 个文件设为「${selectedParentFile.original_filename}」的子文件`);
+      }
+      if (failures.length > 0) {
+        message.error(`${failures.length} 个文件设置失败：${failures[0]}`);
+      }
+      setParentPickerVisible(false);
+      setSelectedParentFile(null);
+      setSelectedRowKeys([]);
+      fetchData(pagination.current, selectedFolderId);
+    } finally {
+      setSettingParent(false);
     }
   };
 
@@ -1166,6 +1257,32 @@ export default function FileManager() {
             ),
           })) || [],
       })),
+    },
+  ];
+
+  // 设为子文件弹窗里的目录树（纯选择，无右键菜单）
+  const buildPickerFolderTree = (folderList: Folder[]): any[] =>
+    folderList.map((folder) => ({
+      key: folder.id,
+      title: (
+        <span className="flex items-center gap-1">
+          <FolderOutlined className="text-yellow-500" />
+          {folder.name}
+        </span>
+      ),
+      children: folder.children ? buildPickerFolderTree(folder.children) : [],
+    }));
+
+  const parentPickerTreeData = [
+    {
+      key: "root",
+      title: (
+        <span className="flex items-center gap-1">
+          <FolderOpenOutlined className="text-yellow-500" />
+          根目录
+        </span>
+      ),
+      children: buildPickerFolderTree(folders),
     },
   ];
 
@@ -1365,6 +1482,13 @@ export default function FileManager() {
                 <span className="font-medium">{`原始文件列表${selectedFolderId ? " - 当前目录" : " - 根目录"}`}</span>
                 {selectedRowKeys.length > 0 && (
                   <Space size="small">
+                    <Button
+                      size="small"
+                      icon={<ApartmentOutlined />}
+                      onClick={() => openParentPicker(selectedRowKeys as string[])}
+                    >
+                      批量设为子文件 ({selectedRowKeys.length})
+                    </Button>
                     <Button
                       type="primary"
                       size="small"
@@ -1862,6 +1986,116 @@ export default function FileManager() {
             <Input placeholder="请输入文件夹名称" />
           </Form.Item>
         </Form>
+      </Modal>
+
+      {/* Set Parent (设为子文件) Modal */}
+      <Modal
+        title={
+          parentTargetIds.length > 1
+            ? `把 ${parentTargetIds.length} 个文件设为子文件`
+            : "设为子文件"
+        }
+        open={parentPickerVisible}
+        onCancel={() => {
+          setParentPickerVisible(false);
+          setSelectedParentFile(null);
+        }}
+        onOk={handleConfirmParent}
+        okText="确定"
+        cancelText="取消"
+        confirmLoading={settingParent}
+        okButtonProps={{ disabled: !selectedParentFile }}
+        width={1000}
+      >
+        <div className="flex gap-3" style={{ minHeight: 380 }}>
+          <div
+            className="border border-gray-200 rounded flex-shrink-0"
+            style={{ width: 200, maxHeight: 420, overflow: "auto" }}
+          >
+            <Tree
+              treeData={parentPickerTreeData}
+              selectedKeys={[parentCandidateFolderId || "root"]}
+              defaultExpandAll
+              onSelect={(keys) => {
+                const key = keys[0];
+                // 重复点击已选中的节点时 keys 为空，保持当前目录不变
+                if (!key) return;
+                const folderId = key === "root" ? null : (key as string);
+                setParentCandidateFolderId(folderId);
+                fetchParentCandidates(1, parentCandidateSearch, parentCandidateType, folderId);
+              }}
+            />
+          </div>
+          <div className="flex-1" style={{ minWidth: 0 }}>
+            <div className="mb-3 flex items-center gap-2 flex-wrap">
+              <Input.Search
+                placeholder="搜索当前目录的文件名"
+                allowClear
+                size="small"
+                style={{ width: 200 }}
+                value={parentCandidateSearch}
+                onChange={(e) => setParentCandidateSearch(e.target.value)}
+                onSearch={(value) => fetchParentCandidates(1, value)}
+              />
+              <Radio.Group
+                size="small"
+                value={parentCandidateType}
+                onChange={(e) => {
+                  setParentCandidateType(e.target.value);
+                  fetchParentCandidates(1, parentCandidateSearch, e.target.value);
+                }}
+                options={[
+                  { label: "音频", value: "audio" },
+                  { label: "视频", value: "video" },
+                  { label: "全部", value: "all" },
+                ]}
+              />
+            </div>
+            <Table
+              size="small"
+              rowKey="id"
+              loading={parentCandidatesLoading}
+              dataSource={parentCandidates}
+              rowSelection={{
+                type: "radio",
+                selectedRowKeys: selectedParentFile ? [selectedParentFile.id] : [],
+                onChange: (_, rows) => setSelectedParentFile((rows[0] as FileRecord) || null),
+              }}
+              pagination={{
+                current: parentCandidatePagination.current,
+                pageSize: parentCandidatePagination.pageSize,
+                total: parentCandidatePagination.total,
+                showSizeChanger: false,
+                size: "small",
+                onChange: (page) => fetchParentCandidates(page),
+              }}
+              columns={[
+                { title: "文件名", dataIndex: "original_filename", ellipsis: true },
+                {
+                  title: "类型",
+                  dataIndex: "file_type",
+                  width: 70,
+                },
+                {
+                  title: "时长",
+                  dataIndex: "duration",
+                  width: 80,
+                  render: (v: number | null) => (v ? `${v.toFixed(1)}s` : "-"),
+                },
+                {
+                  title: "创建时间",
+                  dataIndex: "created_at",
+                  width: 160,
+                  render: (v: string) => (v ? new Date(v).toLocaleString() : "-"),
+                },
+              ]}
+              scroll={{ y: 300 }}
+            />
+          </div>
+        </div>
+        <Text type="secondary" className="text-xs">
+          选中的文件会成为它的子文件，只在它的「子文件列表」里，并随它一起删除
+        </Text>
       </Modal>
 
       {/* Move File Modal */}

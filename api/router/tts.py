@@ -469,6 +469,18 @@ async def tts_split_text(req: TTSSplitRequest):
     }
 
 
+def _is_synth_segment(record) -> bool:
+    """是否为分段合成流程落库的片段音频（可以挂到整段音频下面）。
+
+    片段被挂过一次后 file_category 会变成 'child'，但 metadata 里的 tts_segment_index
+    会保留，所以重复合成时仍能认出它还是片段。
+    """
+    if record.file_category == "tts_segment":
+        return True
+    metadata = record.metadata or {}
+    return metadata.get("tts_segment_index") is not None
+
+
 @router.post("/compose")
 async def tts_compose(req: TTSComposeRequest):
     """
@@ -501,7 +513,7 @@ async def tts_compose(req: TTSComposeRequest):
     filename = (req.filename or "").strip() or f"tts_{uuid.uuid4().hex[:12]}.wav"
     if not filename.lower().endswith(".wav"):
         filename += ".wav"
-    return _save_tts_audio(
+    composed = _save_tts_audio(
         db,
         wav_bytes,
         filename,
@@ -510,6 +522,17 @@ async def tts_compose(req: TTSComposeRequest):
         ref_id=req.parent_id or None,
         metadata={"tts_composed_from": list(req.file_ids), "tts_segment_count": len(paths)},
     )
+
+    # 片段音频登记成整段音频的子文件：整段音频的「子文件列表」就是各段，
+    # 也不会再作为独立文件散落在文件管理里；重新合成时片段会转到新的整段音频下面
+    for file_id in req.file_ids:
+        record = db.get_file(file_id)
+        if not record or record.id == composed["id"]:
+            continue
+        if _is_synth_segment(record):
+            db.set_file_parent(record.id, composed["id"], "child")
+
+    return composed
 
 
 @router.post("/dub")

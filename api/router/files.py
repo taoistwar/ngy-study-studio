@@ -258,6 +258,12 @@ class BatchMoveRequest(BaseModel):
     folder_id: Optional[str] = None  # None for root
 
 
+class SetParentRequest(BaseModel):
+    """把文件挂到某个文件下面（成为它的子文件）；parent_id 为 None 表示解除子文件关系。"""
+
+    parent_id: Optional[str] = None
+
+
 @router.post("/batch-delete")
 async def batch_delete_files(request: BatchDeleteRequest):
     """Batch delete multiple files."""
@@ -1188,3 +1194,55 @@ async def move_file(file_id: str, request: FolderMoveRequest):
         return {"success": True, "message": "移动成功"}
     else:
         raise HTTPException(status_code=500, detail="移动失败")
+
+
+@router.post("/{file_id}/set-parent")
+async def set_file_parent(file_id: str, request: SetParentRequest):
+    """把文件挂到另一个文件下面（成为它的子文件），或解除子文件关系。
+
+    子文件不会再出现在文件列表里，只在父文件的「子文件列表」中，随父文件一起删除。
+    """
+    db = get_db()
+
+    file = db.get_file(file_id)
+    if not file:
+        raise HTTPException(status_code=404, detail="文件不存在")
+
+    parent_id = (request.parent_id or "").strip() or None
+
+    if parent_id is None:
+        # 解除子文件关系，回到顶层文件列表
+        if not db.set_file_parent(file_id, None, "raw"):
+            raise HTTPException(status_code=500, detail="解除子文件失败")
+        return {"success": True, "message": f"{file.original_filename} 已移出子文件", "parent_id": None}
+
+    if parent_id == file_id:
+        raise HTTPException(status_code=400, detail="不能把文件设置为自己的子文件")
+
+    parent = db.get_file(parent_id)
+    if not parent:
+        raise HTTPException(status_code=404, detail="父文件不存在")
+
+    # 顺着 ref_id 往上找，避免把文件挂到它自己的子文件下面形成环
+    seen = set()
+    cursor_id: Optional[str] = parent_id
+    while cursor_id and cursor_id not in seen:
+        if cursor_id == file_id:
+            raise HTTPException(status_code=400, detail="不能把文件挂到它自己的子文件下面")
+        seen.add(cursor_id)
+        cursor_record = db.get_file(cursor_id)
+        cursor_id = cursor_record.ref_id if cursor_record else None
+
+    children = db.get_child_files(file_id)
+    if not db.set_file_parent(file_id, parent_id, "child"):
+        raise HTTPException(status_code=500, detail="设置为子文件失败")
+
+    message = f"{file.original_filename} 已设为 {parent.original_filename} 的子文件"
+    if children:
+        message += f"（它自己的 {len(children)} 个子文件仍挂在它下面）"
+    return {
+        "success": True,
+        "message": message,
+        "parent_id": parent_id,
+        "parent_filename": parent.original_filename,
+    }

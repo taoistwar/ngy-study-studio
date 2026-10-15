@@ -88,6 +88,9 @@ export default function TtsSegmentList({
         </Space>
       }
     >
+      <Text type="secondary" className="text-xs block mb-2">
+        各段音频会随「合成整段音频」登记为整段音频的子文件，可单独试听、重做，也能在文件详情里逐段查看
+      </Text>
       <List
         size="small"
         dataSource={segments}

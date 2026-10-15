@@ -305,6 +305,15 @@ export const fileApi = {
     const response = await api.post(`/files/${fileId}/move`, { folder_id: folderId });
     return response.data;
   },
+
+  // 把文件设置为另一个文件的子文件（parentId 传 null 表示解除子文件关系）
+  setParent: async (
+    fileId: string,
+    parentId: string | null
+  ): Promise<ApiResponse<{ parent_id: string | null }>> => {
+    const response = await api.post(`/files/${fileId}/set-parent`, { parent_id: parentId });
+    return response.data;
+  },
 };
 
 // ==================== ASR 识别 API ====================
