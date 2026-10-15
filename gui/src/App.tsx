@@ -16,6 +16,7 @@ import LlmManagement from './pages/LlmManagement'
 import Interpretation from './pages/Interpretation'
 import Study from './pages/Study'
 import CourseManagement from './pages/CourseManagement'
+import CourseSetDetail from './pages/CourseSetDetail'
 import TranslateLyrics from './pages/TranslateLyrics'
 import DubFromFile from './pages/DubFromFile'
 import About from './pages/About'
@@ -26,6 +27,7 @@ export default function App() {
       <Route path="/" element={<Layout />}>
         <Route index path="/" element={<Home />} />
         <Route path="/courses" element={<CourseManagement />} />
+        <Route path="/courses/:courseSetId" element={<CourseSetDetail />} />
         <Route path="/files" element={<FileManager />} />
         <Route path="/files/translate/:fileId" element={<TranslateLyrics />} />
         <Route path="/files/dub/:fileId" element={<DubFromFile />} />
