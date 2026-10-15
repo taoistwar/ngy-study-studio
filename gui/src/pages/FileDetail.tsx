@@ -492,6 +492,14 @@ export default function FileDetail() {
         v === true ? <Tag color="green">无损</Tag> : v === false ? <Tag color="blue">有损</Tag> : <Tag>未知</Tag>,
     },
     {
+      // 同名文件（比如重复识别生成的 .lrc/.srt）靠创建时间区分
+      title: "创建时间",
+      dataIndex: "created_at",
+      key: "created_at",
+      width: 180,
+      render: (text: string) => (text ? new Date(text).toLocaleString() : "-"),
+    },
+    {
       title: "操作",
       key: "action",
       width: 150,
