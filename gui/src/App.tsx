@@ -8,6 +8,7 @@ import HelpCenter from './pages/HelpCenter'
 import OfflineASR from './pages/OfflineASR'
 import OfflineTTS from './pages/OfflineTTS'
 import Realtime from './pages/Realtime'
+import StreamingAsr from './pages/StreamingAsr'
 import History from './pages/History'
 import MediaMerge from './pages/MediaMerge'
 import VoiceManagement from './pages/VoiceManagement'
@@ -43,6 +44,7 @@ export default function App() {
         <Route path="/interpretation" element={<Interpretation />} />
         <Route path="/study/:courseId" element={<Study />} />
         <Route path="/realtime" element={<Realtime />} />
+        <Route path="/streaming" element={<StreamingAsr />} />
         <Route path="/history" element={<History />} />
         <Route path="/about" element={<About />} />
       </Route>

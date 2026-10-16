@@ -2,6 +2,7 @@ import { Card, Typography, Row, Col, Button } from 'antd'
 import {
   AudioOutlined,
   SoundOutlined,
+  ThunderboltOutlined,
   CustomerServiceOutlined,
   HistoryOutlined,
   FolderOutlined,
@@ -31,6 +32,13 @@ const features = [
     description: '用麦克风录制语音，再对录音文件进行识别',
     icon: <SoundOutlined className="text-4xl text-green-500" />,
     path: '/realtime',
+  },
+  {
+    key: 'streaming',
+    title: '实时识别',
+    description: '麦克风流式识别，边说边出文字',
+    icon: <ThunderboltOutlined className="text-4xl text-cyan-500" />,
+    path: '/streaming',
   },
   {
     key: 'history',
@@ -87,6 +95,7 @@ export default function Home() {
           <li>离线识别：上传音频文件，系统将自动进行语音识别</li>
           <li>离线 TTS：输入文本、选择音色，生成语音并纳入文件管理</li>
           <li>录音识别：点击开始录制，录完后系统识别录音文件</li>
+          <li>实时识别：点击开始，说话时文字实时出现（首次需加载引擎）</li>
           <li>文件管理：可以拆分长音频、转换音频格式</li>
           <li>识别记录：查看所有识别结果，支持搜索、下载和音频播放</li>
         </ul>

@@ -2,6 +2,7 @@
 ASR (Automatic Speech Recognition) API routes.
 """
 
+import asyncio
 import json
 import re
 import shutil
@@ -142,6 +143,12 @@ def generate_lrc_file(segments: List[dict], output_path: Path) -> None:
             f.write(f"[{start_time}]{text}\n")
 
 
+def generate_text_file(text: str, output_path: Path) -> None:
+    """Write recognized text to a plain .txt file."""
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write(text.strip() + "\n")
+
+
 # Minimum ratio of segment text length to full text length to consider segments complete
 _SEGMENTS_COVERAGE_RATIO = 0.8
 
@@ -225,6 +232,7 @@ class RecognizeRequest(BaseModel):
     max_split_duration: int | None = None
     generate_lyrics: bool = False
     generate_subtitle: bool = False
+    generate_text: bool = False
 
 
 class ASRResult(BaseModel):
@@ -391,6 +399,7 @@ def _run_offline_task(
             model_name=request.model_name,
             generate_lyrics=request.generate_lyrics,
             generate_subtitle=request.generate_subtitle,
+            generate_text=request.generate_text,
             original_video_file=file if expect_video else None,
             extracted_audio_file=extracted_audio_file,
             state=state,
@@ -493,6 +502,7 @@ def _process_units(
     model_name: str,
     generate_lyrics: bool = False,
     generate_subtitle: bool = False,
+    generate_text: bool = False,
     original_video_file=None,
     extracted_audio_file=None,
     state: Optional[dict] = None,
@@ -698,8 +708,10 @@ def _process_units(
     metadata = {}
     lyrics_file_record = None
     subtitle_file_record = None
+    text_file_record = None
     lyrics_filename = None
     subtitle_filename = None
+    text_filename = None
 
     # 歌词/字幕先落在临时目录，入库时由 add_file 拷进 FILES_DIR，避免在文件目录里留下同名副本
     with tempfile.TemporaryDirectory() as temp_dir:
@@ -737,6 +749,23 @@ def _process_units(
                 metadata["subtitle_file_id"] = subtitle_file_record.id
                 metadata["subtitle_file"] = subtitle_filename
 
+        if generate_text and merged_text:
+            text_filename = Path(parent_file.original_filename).stem + ".txt"
+            text_path = Path(temp_dir) / text_filename
+            generate_text_file(merged_text, text_path)
+
+            # Add plain text file to files table
+            if text_path.exists():
+                text_file_record = db.add_file(
+                    source_path=str(text_path),
+                    original_filename=text_filename,
+                    file_type="text",
+                    file_category="convert",
+                    ref_id=parent_file_id,
+                )
+                metadata["text_file_id"] = text_file_record.id
+                metadata["text_file"] = text_filename
+
     # Add ASR history for the parent file (extracted audio or original audio)
     source_type = "offline_split" if is_split else "offline"
     parent_history_id = db.add_asr_history(
@@ -767,7 +796,7 @@ def _process_units(
         )
         logger.info(f"Added ASR history for video file: {video_history_id}")
 
-    generated_files = [f for f in (lyrics_filename, subtitle_filename) if f]
+    generated_files = [f for f in (lyrics_filename, subtitle_filename, text_filename) if f]
     if merged_text:
         summary = "识别完成"
         if generated_files:
@@ -775,7 +804,7 @@ def _process_units(
         if timestamps_unavailable and generated_files:
             summary += "（时间轴按文本长度估算）"
     else:
-        summary = "识别完成，但没有识别到文本内容（音频中可能没有语音），未生成歌词/字幕文件"
+        summary = "识别完成，但没有识别到文本内容（音频中可能没有语音），未生成歌词/字幕/文本文件"
 
     response_segments = (
         segments_to_use
@@ -811,6 +840,9 @@ def _process_units(
     if subtitle_file_record:
         response["subtitle_file_id"] = subtitle_file_record.id
         response["subtitle_file"] = subtitle_file_record.original_filename
+    if text_file_record:
+        response["text_file_id"] = text_file_record.id
+        response["text_file"] = text_file_record.original_filename
 
     return response
 
@@ -866,44 +898,134 @@ async def realtime_upload(
 
 
 @router.websocket("/realtime")
-async def realtime_recognition(websocket: WebSocket):
-    """WebSocket endpoint for realtime speech recognition."""
-    await websocket.accept()
+async def realtime_streaming(websocket: WebSocket):
+    """实时流式识别（vLLM backend，16k mono float32 PCM 分块输入）。
 
-    asr = ASRModel()
-    asr.load_model("Qwen3-ASR-1.7B")
+    协议：
+      客户端 → 服务端（文本帧 JSON）:
+        {"type": "start", "language": null, "chunk_size_sec": 2.0}
+        {"type": "stop"}
+      客户端 → 服务端（二进制帧）: 16k mono float32 PCM（任意长度分块）
+      服务端 → 客户端（文本帧 JSON）:
+        {"type": "loading", "message": "..."}   # 引擎首次加载中（约 2 分钟）
+        {"type": "ready"}                       # 可以开始发送音频
+        {"type": "partial", "text": "...", "language": "..."}
+        {"type": "final", "text": "...", "duration": 12.3, "file_id": "...", "history_id": "..."}
+        {"type": "error", "message": "..."}
+    """
+    import numpy as np
+
+    from api.asr import streaming as streaming_asr
+
+    await websocket.accept()
+    session: Optional[streaming_asr.StreamingSession] = None
 
     try:
         while True:
-            # Receive audio data
-            data = await websocket.receive_bytes()
+            message = await websocket.receive()
+            if message.get("type") == "websocket.disconnect":
+                break
 
-            # Process audio (simplified - would need proper audio handling)
-            # For now, just acknowledge receipt
-            import numpy as np
+            # ---------- 二进制帧：PCM 分块 ----------
+            if message.get("bytes") is not None:
+                if session is None:
+                    await websocket.send_json({"type": "error", "message": "请先发送 start 消息"})
+                    continue
+                pcm = np.frombuffer(message["bytes"], dtype=np.float32)
+                if pcm.size == 0:
+                    continue
+                text_before = session.text
+                try:
+                    await asyncio.to_thread(streaming_asr.sessions.feed, session, pcm)
+                except Exception as e:
+                    logger.error(f"流式识别解码失败: {e}")
+                    await websocket.send_json({"type": "error", "message": f"识别失败: {e}"})
+                    continue
+                # 仅当本次解码产出新文本时才推送（每 250ms 一个 PCM 帧，避免刷屏）
+                if session.text != text_before:
+                    await websocket.send_json(
+                        {
+                            "type": "partial",
+                            "text": session.text,
+                            "language": session.detected_language,
+                        }
+                    )
+                continue
 
-            # This is a placeholder - actual implementation would need
-            # proper audio format handling
+            # ---------- 文本帧：控制消息 ----------
+            if message.get("text") is None:
+                continue
             try:
-                audio_array = np.frombuffer(data, dtype=np.float32)
-                result = asr.transcribe_array(audio_array)
+                payload = json.loads(message["text"] or "{}")
+            except json.JSONDecodeError:
+                await websocket.send_json({"type": "error", "message": "消息不是合法 JSON"})
+                continue
 
+            msg_type = payload.get("type")
+
+            if msg_type == "start":
+                if session is not None:
+                    await websocket.send_json({"type": "error", "message": "会话已开始"})
+                    continue
+                if not streaming_asr.engine.is_loaded:
+                    await websocket.send_json(
+                        {"type": "loading", "message": "正在加载流式识别引擎（首次约 2 分钟）..."}
+                    )
+                try:
+                    chunk_size_sec = float(payload.get("chunk_size_sec") or 2.0)
+                except (TypeError, ValueError):
+                    chunk_size_sec = 2.0
+                try:
+                    session = await asyncio.to_thread(
+                        streaming_asr.sessions.create,
+                        payload.get("language") or None,
+                        max(0.5, min(chunk_size_sec, 10.0)),
+                    )
+                except Exception as e:
+                    session = None
+                    logger.error(f"流式识别引擎启动失败: {e}")
+                    await websocket.send_json({"type": "error", "message": f"引擎启动失败: {e}"})
+                    continue
+                await websocket.send_json({"type": "ready"})
+
+            elif msg_type == "stop":
+                if session is None:
+                    await websocket.send_json({"type": "error", "message": "没有进行中的识别"})
+                    continue
+                finished = session
+                session = None
+                try:
+                    await asyncio.to_thread(streaming_asr.sessions.finish, finished)
+                    duration = len(finished.audio) / streaming_asr.SAMPLE_RATE
+                    file_id, history_id = await asyncio.to_thread(
+                        streaming_asr.save_session_audio, finished, get_db()
+                    )
+                except Exception as e:
+                    logger.error(f"流式识别收尾失败: {e}")
+                    await websocket.send_json({"type": "error", "message": f"保存结果失败: {e}"})
+                    continue
                 await websocket.send_json(
                     {
-                        "text": result.text,
-                        "is_final": True,
-                        "language": result.language,
+                        "type": "final",
+                        "text": finished.text,
+                        "language": finished.detected_language,
+                        "duration": round(duration, 2),
+                        "file_id": file_id,
+                        "history_id": history_id,
                     }
                 )
-            except Exception as e:
-                await websocket.send_json(
-                    {
-                        "error": str(e),
-                        "is_final": False,
-                    }
-                )
+
+            else:
+                await websocket.send_json({"type": "error", "message": f"未知消息类型: {msg_type}"})
 
     except WebSocketDisconnect:
         pass
     except Exception as e:
-        await websocket.close(code=1011, reason=str(e))
+        logger.error(f"流式识别连接异常: {e}")
+        try:
+            await websocket.close(code=1011, reason=str(e)[:120])
+        except Exception:
+            pass
+    finally:
+        if session is not None:
+            streaming_asr.sessions.drop(session)

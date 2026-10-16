@@ -284,7 +284,13 @@ def _download_model(model_id: str, local_path: str) -> None:
 
 
 def _free_vram_for_tts() -> None:
-    """加载 TTS 模型前先释放 ASR 模型显存（10G 卡装不下两套模型，残留就会 OOM）。"""
+    """加载 TTS 模型前先释放 ASR 与流式识别引擎的显存（10G 卡装不下多套模型，残留就会 OOM）。"""
+    try:
+        from api.asr.streaming import release_streaming_engine
+
+        release_streaming_engine()
+    except Exception:
+        pass
     try:
         from api.asr import release_asr_model
     except Exception:

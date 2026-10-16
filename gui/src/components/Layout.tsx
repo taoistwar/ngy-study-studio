@@ -6,6 +6,7 @@ import {
   HomeOutlined,
   AudioOutlined,
   SoundOutlined,
+  ThunderboltOutlined,
   HistoryOutlined,
   FolderOutlined,
   QuestionCircleOutlined,
@@ -27,6 +28,7 @@ const KEY_TO_PATH: Record<string, string> = {
   '/': '/',
   '/offline': '/offline',
   '/realtime': '/realtime',
+  '/streaming': '/streaming',
   '/history': '/history',
   'asr-files': '/files',
   '/voices': '/voices',
@@ -59,6 +61,7 @@ const menuItems: MenuProps['items'] = [
     children: [
       { key: '/offline', icon: <AudioOutlined />, label: '离线识别' },
       { key: '/realtime', icon: <SoundOutlined />, label: '录音识别' },
+      { key: '/streaming', icon: <ThunderboltOutlined />, label: '实时识别' },
       { key: '/history', icon: <HistoryOutlined />, label: '识别记录' },
       { key: 'asr-files', icon: <FolderOutlined />, label: '文件管理' },
     ],

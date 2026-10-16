@@ -233,11 +233,18 @@ class ASRModel:
             raise RuntimeError(f"Failed to download model {model_id}: {e}")
 
     def _free_vram_for_asr(self) -> None:
-        """加载 ASR 模型前先释放 TTS 模型显存。
+        """加载 ASR 模型前先释放其他侧模型显存。
 
-        10G 卡上 TTS(1.7B) 与 ASR+强制对齐(1.7B+0.6B) 不能同时驻留，
-        TTS 残留就会让强制对齐模型加载失败（CUDA error: out of memory）。
+        10G 卡上 TTS(1.7B)、流式识别引擎(vLLM，约 4GB) 与 ASR+强制对齐(1.7B+0.6B)
+        不能同时驻留，任一残留都会让强制对齐模型加载失败（CUDA error: out of memory）。
         """
+        # 流式识别引擎（vLLM）常驻显存，先释放（未加载时是空操作）
+        try:
+            from api.asr.streaming import release_streaming_engine
+
+            release_streaming_engine()
+        except Exception:
+            pass
         try:
             from api.tts.model import release_tts_models
         except Exception:

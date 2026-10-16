@@ -8,6 +8,7 @@ dependencies = [
     "torch>=2.0.0",
     "torchaudio>=2.0.0",
     "qwen-asr",
+    "vllm==0.14.0",
     "modelscope",
     "soundfile",
     "numpy",
@@ -25,11 +26,6 @@ dependencies = [
     "pyannote.audio>=3.3.0",
 ]
 
-[tool.uv.sources]
-torch = { index = "pytorch" }
-torchvision = { index = "pytorch" }
-torchaudio = { index = "pytorch" }
-
 [tool.uv]
 override-dependencies = [
     "transformers==4.57.6",
@@ -38,6 +34,7 @@ override-dependencies = [
 [[tool.uv.index]]
 name = "pypi"
 url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+default = true
 
 [[tool.uv.index]]
 name = "pytorch"

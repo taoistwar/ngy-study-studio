@@ -96,6 +96,7 @@ export default function FileDetail() {
   const [recognizeModel, setRecognizeModel] = useState("Qwen3-ASR-1.7B");
   const [recognizeGenerateLyrics, setRecognizeGenerateLyrics] = useState(true);
   const [recognizeGenerateSubtitle, setRecognizeGenerateSubtitle] = useState(true);
+  const [recognizeGenerateText, setRecognizeGenerateText] = useState(true);
   const [recognizeMaxSplitDuration, setRecognizeMaxSplitDuration] = useState(300);
   const [subtitleLyricsLines, setSubtitleLyricsLines] = useState<{ time: number; text: string }[] | null>(null);
   const [moveFileModalVisible, setMoveFileModalVisible] = useState(false);
@@ -217,6 +218,7 @@ export default function FileDetail() {
       const options = {
         generateLyrics: recognizeGenerateLyrics,
         generateSubtitle: recognizeGenerateSubtitle,
+        generateText: recognizeGenerateText,
       };
 
       const result = await asrApi.recognizeFile(
@@ -1250,6 +1252,13 @@ export default function FileDetail() {
               >
                 <Radio.Button value={true}>生成字幕文件 (.srt)</Radio.Button>
                 <Radio.Button value={false}>不生成字幕</Radio.Button>
+              </Radio.Group>
+              <Radio.Group
+                value={recognizeGenerateText}
+                onChange={(e) => setRecognizeGenerateText(e.target.value)}
+              >
+                <Radio.Button value={true}>生成纯文本文件 (.txt)</Radio.Button>
+                <Radio.Button value={false}>不生成文本</Radio.Button>
               </Radio.Group>
             </div>
           </div>

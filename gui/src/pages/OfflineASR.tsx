@@ -74,6 +74,7 @@ export default function OfflineASR() {
   const [model, setModel] = useState("Qwen3-ASR-1.7B");
   const [generateLyrics, setGenerateLyrics] = useState(true);
   const [generateSubtitle, setGenerateSubtitle] = useState(true);
+  const [generateText, setGenerateText] = useState(true);
   const [status, setStatus] = useState<Status>("idle");
   const [result, setResult] = useState<LongAudioASRResult | null>(null);
   const [error, setError] = useState<string>("");
@@ -202,6 +203,7 @@ export default function OfflineASR() {
     video: "purple",
     lyrics: "orange",
     subtitles: "cyan",
+    text: "geekblue",
   };
   const fileCategoryMap: Record<string, { color: string; label: string }> = {
     original: { color: "blue", label: "原始" },
@@ -356,6 +358,7 @@ export default function OfflineASR() {
       const options = {
         generateLyrics: generateLyrics,
         generateSubtitle: generateSubtitle,
+        generateText: generateText,
       };
 
       if (audioSource === "upload") {
@@ -602,6 +605,13 @@ export default function OfflineASR() {
               <Radio.Button value={true}>生成字幕文件 (.srt)</Radio.Button>
               <Radio.Button value={false}>不生成字幕</Radio.Button>
             </Radio.Group>
+            <Radio.Group
+              value={generateText}
+              onChange={(e) => setGenerateText(e.target.value)}
+            >
+              <Radio.Button value={true}>生成纯文本文件 (.txt)</Radio.Button>
+              <Radio.Button value={false}>不生成文本</Radio.Button>
+            </Radio.Group>
           </div>
         </div>
 
@@ -760,6 +770,16 @@ export default function OfflineASR() {
                       下载字幕文件
                     </Button>
                   )}
+                  {(result.text_file_id ?? result.metadata?.text_file_id) && (
+                    <Button
+                      onClick={() => {
+                        const id = result.text_file_id ?? (result.metadata?.text_file_id as string);
+                        window.open(fileApi.getStreamUrl(id) + "?download=true", "_blank");
+                      }}
+                    >
+                      下载文本文件
+                    </Button>
+                  )}
                 </div>
                 <div className="mb-4">
                   <Text strong className="block mb-2">
@@ -776,8 +796,8 @@ export default function OfflineASR() {
                   </Collapse>
                 )}
 
-                {/* 歌词文件、字幕文件展示 */}
-                {(result.lyrics_file_id || result.subtitle_file_id || result.metadata?.lyrics_file_id || result.metadata?.subtitle_file_id) && (
+                {/* 歌词文件、字幕文件、文本文件展示 */}
+                {(result.lyrics_file_id || result.subtitle_file_id || result.text_file_id || result.metadata?.lyrics_file_id || result.metadata?.subtitle_file_id || result.metadata?.text_file_id) && (
                   <div className="mb-4 p-4 bg-gray-50 rounded">
                     <Text strong className="block mb-2">
                       生成的文件
@@ -828,6 +848,32 @@ export default function OfflineASR() {
                             size="small"
                             onClick={() => {
                               const id = result.subtitle_file_id ?? (result.metadata?.subtitle_file_id as string);
+                              window.location.href = `/files/${id}`;
+                            }}
+                          >
+                            查看
+                          </Button>
+                        </div>
+                      )}
+                      {(result.text_file_id ?? result.metadata?.text_file_id) && (
+                        <div className="flex items-center gap-2">
+                          <FileOutlined />
+                          <Text>文本文件: {result.text_file ?? (result.metadata?.text_file as string) ?? ".txt"}</Text>
+                          <Button
+                            type="link"
+                            size="small"
+                            onClick={() => {
+                              const id = result.text_file_id ?? (result.metadata?.text_file_id as string);
+                              window.open(fileApi.getStreamUrl(id) + "?download=true", "_blank");
+                            }}
+                          >
+                            下载
+                          </Button>
+                          <Button
+                            type="link"
+                            size="small"
+                            onClick={() => {
+                              const id = result.text_file_id ?? (result.metadata?.text_file_id as string);
                               window.location.href = `/files/${id}`;
                             }}
                           >

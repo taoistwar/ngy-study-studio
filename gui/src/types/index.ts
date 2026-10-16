@@ -88,11 +88,13 @@ export interface LongAudioASRResult extends ASRHistory {
   /** 带时间戳识别失败后按文本长度估算时间轴的段数 */
   timestamps_fallback?: number
   segments?: SegmentResult[]
-  // 歌词和字幕文件
+  // 歌词、字幕与纯文本文件
   lyrics_file?: string
   subtitle_file?: string
+  text_file?: string
   lyrics_file_id?: string
   subtitle_file_id?: string
+  text_file_id?: string
   // 视频文件相关
   is_video?: boolean
   video_filename?: string

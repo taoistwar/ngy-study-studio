@@ -161,6 +161,7 @@ export default function FileManager() {
   const [recognizeGenerateLyrics, setRecognizeGenerateLyrics] = useState(true);
   const [recognizeGenerateSubtitle, setRecognizeGenerateSubtitle] =
     useState(true);
+  const [recognizeGenerateText, setRecognizeGenerateText] = useState(true);
   const [recognizeMaxSplitDuration, setRecognizeMaxSplitDuration] =
     useState(300);
 
@@ -571,6 +572,7 @@ export default function FileManager() {
       const options = {
         generateLyrics: recognizeGenerateLyrics,
         generateSubtitle: recognizeGenerateSubtitle,
+        generateText: recognizeGenerateText,
       };
 
       const result = await asrApi.recognizeFile(
@@ -685,6 +687,7 @@ export default function FileManager() {
           video: "purple",
           lyrics: "orange",
           subtitles: "cyan",
+          text: "geekblue",
         };
         return <Tag color={colorMap[v] ?? "default"}>{v}</Tag>;
       },
@@ -1545,6 +1548,7 @@ export default function FileManager() {
                     { value: "video", label: "视频" },
                     { value: "lyrics", label: "歌词" },
                     { value: "subtitles", label: "字幕" },
+                    { value: "text", label: "文本" },
                   ]}
                 />
                 <Select
@@ -1813,6 +1817,13 @@ export default function FileManager() {
               >
                 <Radio.Button value={true}>生成字幕文件 (.srt)</Radio.Button>
                 <Radio.Button value={false}>不生成字幕</Radio.Button>
+              </Radio.Group>
+              <Radio.Group
+                value={recognizeGenerateText}
+                onChange={(e) => setRecognizeGenerateText(e.target.value)}
+              >
+                <Radio.Button value={true}>生成纯文本文件 (.txt)</Radio.Button>
+                <Radio.Button value={false}>不生成文本</Radio.Button>
               </Radio.Group>
             </div>
           </div>
