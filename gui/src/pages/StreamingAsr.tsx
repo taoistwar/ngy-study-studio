@@ -314,7 +314,7 @@ export default function StreamingAsr() {
 
   return (
     <div className="max-w-4xl mx-auto">
-      <Title level={3}>实时识别</Title>
+      <Title level={3}>流式识别</Title>
       <Paragraph className="text-gray-500">
         麦克风流式识别：说话时文字实时出现，停止后结果自动保存到识别记录
       </Paragraph>
@@ -333,7 +333,7 @@ export default function StreamingAsr() {
                 开始
               </Button>
               <Paragraph className="mt-6 text-gray-500">
-                点击按钮开始实时识别（首次使用需允许麦克风权限）
+                点击按钮开始流式识别（首次使用需允许麦克风权限）
               </Paragraph>
             </>
           )}
