@@ -2647,11 +2647,47 @@ class DatabaseManager:
         conn.close()
         return CourseSetRecord(id=uid, name=name, introduction=introduction or "", created_at=created)
 
-    def list_course_sets(self) -> List[CourseSetRecord]:
-        """List all course sets, ordered by created_at desc."""
+    def list_course_sets(
+        self,
+        search: Optional[str] = None,
+        limit: Optional[int] = None,
+        offset: Optional[int] = None,
+        sort_by: str = "created_at",
+        sort_order: str = "desc",
+    ) -> List[CourseSetRecord]:
+        """List course sets with optional keyword search and pagination.
+
+        Args:
+            search: Keyword matched against name and introduction (LIKE %search%)
+            limit: Max rows to return; None returns everything (picker use)
+            offset: Row offset, only used together with limit
+            sort_by: Sort field (created_at, name)
+            sort_order: Sort order (asc or desc)
+        """
         conn = self._get_conn()
         cursor = conn.cursor()
-        cursor.execute("SELECT id, name, introduction, created_at FROM course_sets ORDER BY created_at DESC")
+
+        where = ""
+        params: list = []
+        if search and search.strip():
+            keyword = f"%{search.strip()}%"
+            where = "WHERE name LIKE ? OR introduction LIKE ?"
+            params.extend([keyword, keyword])
+
+        # Validate sort field to prevent SQL injection
+        valid_sort_fields = {"created_at": "created_at", "name": "name"}
+        sort_column = valid_sort_fields.get(sort_by, "created_at")
+        sort_direction = "ASC" if str(sort_order).lower() == "asc" else "DESC"
+
+        # id 参与排序是为了让同名字/同秒创建的记录顺序稳定，分页时不会重复或漏项
+        sql = (
+            f"SELECT id, name, introduction, created_at FROM course_sets {where} "
+            f"ORDER BY {sort_column} {sort_direction}, id {sort_direction}"
+        )
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            params.extend([limit, offset or 0])
+        cursor.execute(sql, params)
         rows = cursor.fetchall()
         conn.close()
         return [
@@ -2663,6 +2699,22 @@ class DatabaseManager:
             )
             for r in rows
         ]
+
+    def count_course_sets(self, search: Optional[str] = None) -> int:
+        """Count course sets, with the same keyword filter as list_course_sets."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        if search and search.strip():
+            keyword = f"%{search.strip()}%"
+            cursor.execute(
+                "SELECT COUNT(*) FROM course_sets WHERE name LIKE ? OR introduction LIKE ?",
+                (keyword, keyword),
+            )
+        else:
+            cursor.execute("SELECT COUNT(*) FROM course_sets")
+        count = cursor.fetchone()[0]
+        conn.close()
+        return count
 
     def get_course_set(self, course_set_id: str) -> Optional[CourseSetRecord]:
         """Get course set by id."""
@@ -2935,37 +2987,86 @@ class DatabaseManager:
             created_at=created,
         )
 
+    @staticmethod
+    def _course_where(
+        course_set_id: Optional[str] = None,
+        directory_id: Optional[str] = None,
+        search: Optional[str] = None,
+    ) -> Tuple[str, list]:
+        """Build the WHERE clause shared by course list/count queries."""
+        conditions: List[str] = []
+        params: list = []
+        if course_set_id:
+            conditions.append("course_set_id = ?")
+            params.append(course_set_id)
+        if directory_id:
+            conditions.append("directory_id = ?")
+            params.append(directory_id)
+        if search and search.strip():
+            keyword = f"%{search.strip()}%"
+            conditions.append("(name LIKE ? OR introduction LIKE ?)")
+            params.extend([keyword, keyword])
+        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        return where, params
+
     def list_courses(
         self,
         course_set_id: Optional[str] = None,
         directory_id: Optional[str] = None,
+        search: Optional[str] = None,
+        limit: Optional[int] = None,
+        offset: Optional[int] = None,
+        sort_by: str = "created_at",
+        sort_order: str = "desc",
     ) -> List[CourseRecord]:
-        """List courses, optionally filtered by course_set_id and/or directory_id."""
+        """List courses, optionally filtered by course_set_id / directory_id.
+
+        Args:
+            search: Keyword matched against name and introduction (LIKE %search%)
+            limit: Max rows to return; None returns everything (picker use)
+            offset: Row offset, only used together with limit
+            sort_by: Sort field (created_at, name)
+            sort_order: Sort order (asc or desc)
+        """
         conn = self._get_conn()
         cursor = conn.cursor()
         cols = "id, course_set_id, directory_id, name, introduction, media_file_id, subtitle_file_id, lyrics_file_id, created_at"
         extra = ", media_file_ids, subtitle_file_ids, lyrics_file_ids"
-        if course_set_id and directory_id:
-            cursor.execute(
-                f"""SELECT {cols}{extra} FROM courses WHERE course_set_id = ? AND directory_id = ?
-                   ORDER BY created_at DESC""",
-                (course_set_id, directory_id),
-            )
-        elif course_set_id:
-            cursor.execute(
-                f"""SELECT {cols}{extra} FROM courses WHERE course_set_id = ? ORDER BY created_at DESC""",
-                (course_set_id,),
-            )
-        elif directory_id:
-            cursor.execute(
-                f"""SELECT {cols}{extra} FROM courses WHERE directory_id = ? ORDER BY created_at DESC""",
-                (directory_id,),
-            )
-        else:
-            cursor.execute(f"""SELECT {cols}{extra} FROM courses ORDER BY created_at DESC""")
+
+        where, params = self._course_where(course_set_id, directory_id, search)
+
+        # Validate sort field to prevent SQL injection
+        valid_sort_fields = {"created_at": "created_at", "name": "name"}
+        sort_column = valid_sort_fields.get(sort_by, "created_at")
+        sort_direction = "ASC" if str(sort_order).lower() == "asc" else "DESC"
+
+        # id 参与排序是为了让同秒创建/同名的记录顺序稳定，分页时不会重复或漏项
+        sql = (
+            f"SELECT {cols}{extra} FROM courses {where} "
+            f"ORDER BY {sort_column} {sort_direction}, id {sort_direction}"
+        )
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            params = [*params, limit, offset or 0]
+        cursor.execute(sql, params)
         rows = cursor.fetchall()
         conn.close()
         return [_row_to_course_record(r) for r in rows]
+
+    def count_courses(
+        self,
+        course_set_id: Optional[str] = None,
+        directory_id: Optional[str] = None,
+        search: Optional[str] = None,
+    ) -> int:
+        """Count courses with the same filters as list_courses."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        where, params = self._course_where(course_set_id, directory_id, search)
+        cursor.execute(f"SELECT COUNT(*) FROM courses {where}", params)
+        count = cursor.fetchone()[0]
+        conn.close()
+        return count
 
     def get_course(self, course_id: str) -> Optional[CourseRecord]:
         """Get course by id."""

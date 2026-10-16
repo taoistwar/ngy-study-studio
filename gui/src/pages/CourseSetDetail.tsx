@@ -7,11 +7,11 @@ import {
   Empty,
   Form,
   Input,
-  List,
   Modal,
   Popconfirm,
   Select,
-  Spin,
+  Space,
+  Table,
   Tree,
   Typography,
   message,
@@ -25,6 +25,7 @@ import {
   PlayCircleOutlined,
   PlusOutlined,
 } from "@ant-design/icons";
+import type { ColumnsType, TableProps } from "antd/es/table";
 import {
   courseApi,
   courseDirectoryApi,
@@ -36,6 +37,11 @@ import {
 import CourseFormModal from "@/components/course/CourseFormModal";
 
 const { Title, Text } = Typography;
+
+const PAGE_SIZE_OPTIONS = [20, 50, 100];
+
+type SortField = "created_at" | "name";
+type SortOrder = "asc" | "desc";
 
 type DirTreeNode = { key: string; title: string; children?: DirTreeNode[] };
 
@@ -69,6 +75,15 @@ export default function CourseSetDetail() {
   const [courses, setCourses] = useState<Course[]>([]);
   const [selectedDirId, setSelectedDirId] = useState<string | null>(null);
   const [coursesLoading, setCoursesLoading] = useState(false);
+  const [courseKeyword, setCourseKeyword] = useState("");
+  const [courseKeywordInput, setCourseKeywordInput] = useState("");
+  const [courseSortField, setCourseSortField] = useState<SortField | null>(null);
+  const [courseSortOrder, setCourseSortOrder] = useState<SortOrder | null>(null);
+  const [coursePagination, setCoursePagination] = useState({
+    current: 1,
+    pageSize: 20,
+    total: 0,
+  });
 
   const [dirModalOpen, setDirModalOpen] = useState(false);
   const [dirForm] = Form.useForm();
@@ -99,18 +114,62 @@ export default function CourseSetDetail() {
     }
   }, [courseSetId]);
 
-  const loadCourses = useCallback(async () => {
+  // 单个课程集下课程可能上万，列表走服务端搜索 + 分页，不做全量加载
+  const fetchCourses = async (
+    page: number = 1,
+    overrides?: {
+      keyword?: string;
+      sortBy?: SortField | null;
+      sortOrder?: SortOrder | null;
+      pageSize?: number;
+    }
+  ) => {
     if (!courseSetId) return;
     setCoursesLoading(true);
+    const kw = overrides?.keyword !== undefined ? overrides.keyword : courseKeyword;
+    const sBy = overrides?.sortBy !== undefined ? overrides.sortBy : courseSortField;
+    const sOrder = overrides?.sortOrder !== undefined ? overrides.sortOrder : courseSortOrder;
+    const size = overrides?.pageSize ?? coursePagination.pageSize;
     try {
-      const res = await courseApi.listBySet(courseSetId, selectedDirId ?? undefined);
+      const res = await courseApi.listBySet(courseSetId, selectedDirId ?? undefined, {
+        page,
+        page_size: size,
+        search: kw.trim() || undefined,
+        sort_by: sBy ?? undefined,
+        sort_order: sOrder ?? undefined,
+      });
       setCourses(res.items ?? []);
+      setCoursePagination({ current: page, pageSize: size, total: res.total ?? 0 });
     } catch (e) {
       message.error(e instanceof Error ? e.message : "加载课程列表失败");
     } finally {
       setCoursesLoading(false);
     }
-  }, [courseSetId, selectedDirId]);
+  };
+
+  const handleCourseSearch = (value: string) => {
+    const kw = value.trim();
+    setCourseKeyword(kw);
+    void fetchCourses(1, { keyword: kw });
+  };
+
+  const handleCourseTableChange: TableProps<Course>["onChange"] = (pg, _filters, sorter) => {
+    const s = Array.isArray(sorter) ? sorter[0] : sorter;
+    const nextSortBy: SortField | null = s?.order ? (String(s.field) as SortField) : null;
+    const nextSortOrder: SortOrder | null =
+      s?.order === "ascend" ? "asc" : s?.order === "descend" ? "desc" : null;
+    const sortChanged = nextSortBy !== courseSortField || nextSortOrder !== courseSortOrder;
+    const size = pg.pageSize ?? coursePagination.pageSize;
+    const sizeChanged = size !== coursePagination.pageSize;
+    setCourseSortField(nextSortBy);
+    setCourseSortOrder(nextSortOrder);
+    const nextPage = sortChanged || sizeChanged ? 1 : pg.current ?? 1;
+    void fetchCourses(nextPage, {
+      sortBy: nextSortBy,
+      sortOrder: nextSortOrder,
+      pageSize: size,
+    });
+  };
 
   useEffect(() => {
     setSelectedDirId(null);
@@ -123,8 +182,8 @@ export default function CourseSetDetail() {
   }, [loadDirTree]);
 
   useEffect(() => {
-    void loadCourses();
-  }, [loadCourses]);
+    void fetchCourses(1);
+  }, [courseSetId, selectedDirId]);
 
   const handleCreateDir = () => {
     dirForm.setFieldsValue({ name: "", parent_id: selectedDirId });
@@ -166,13 +225,80 @@ export default function CourseSetDetail() {
     try {
       await courseApi.delete(id);
       message.success("已删除课程");
-      void loadCourses();
+      // 删掉当前页最后一条时回退一页，避免停在空白页
+      const nextPage =
+        courses.length === 1 && coursePagination.current > 1
+          ? coursePagination.current - 1
+          : coursePagination.current;
+      void fetchCourses(nextPage);
     } catch (e) {
       message.error(e instanceof Error ? e.message : "删除失败");
     }
   };
 
   const dirOptions = toDirOptions(dirTree);
+
+  const courseSortOrderOf = (field: SortField) =>
+    courseSortField === field ? (courseSortOrder === "asc" ? "ascend" : "descend") : null;
+
+  const courseColumns: ColumnsType<Course> = [
+    {
+      title: "课程名称",
+      dataIndex: "name",
+      sorter: true,
+      sortOrder: courseSortOrderOf("name"),
+      ellipsis: true,
+      render: (name: string) => <Text strong>{name}</Text>,
+    },
+    {
+      title: "介绍",
+      dataIndex: "introduction",
+      ellipsis: true,
+      render: (v: string) => v || <Text type="secondary">暂无介绍</Text>,
+    },
+    {
+      title: "创建时间",
+      dataIndex: "created_at",
+      width: 180,
+      sorter: true,
+      sortOrder: courseSortOrderOf("created_at"),
+      render: (v: string) => (v ? new Date(v).toLocaleString() : "-"),
+    },
+    {
+      title: "操作",
+      key: "actions",
+      width: 250,
+      render: (_, record) => (
+        <Space size={0}>
+          <Button
+            type="link"
+            size="small"
+            icon={<PlayCircleOutlined />}
+            onClick={() => navigate(`/study/${record.id}`)}
+          >
+            进入学习
+          </Button>
+          <Button
+            type="link"
+            size="small"
+            icon={<BulbOutlined />}
+            onClick={() => navigate(`/interpretation?courseId=${record.id}`)}
+          >
+            解读
+          </Button>
+          <Button
+            type="link"
+            size="small"
+            icon={<EditOutlined />}
+            onClick={() => handleEditCourse(record)}
+          />
+          <Popconfirm title="确定删除该课程？" onConfirm={() => handleDeleteCourse(record.id)}>
+            <Button type="link" size="small" danger icon={<DeleteOutlined />} />
+          </Popconfirm>
+        </Space>
+      ),
+    },
+  ];
 
   if (notFound) {
     return (
@@ -242,60 +368,65 @@ export default function CourseSetDetail() {
             </Button>
           }
         >
-          <div className="mb-2">
+          <div className="mb-2 flex items-center justify-between gap-3 flex-wrap">
             <Text type="secondary" className="text-xs">
-              {selectedDirId ? "当前目录下" : "该课程集全部"} 共 {courses.length} 门课程
+              {selectedDirId ? "当前目录下" : "该课程集全部"} 共 {coursePagination.total} 门课程
+              {courseKeyword ? `，匹配「${courseKeyword}」` : ""}
             </Text>
-          </div>
-          {coursesLoading ? (
-            <Spin />
-          ) : courses.length === 0 ? (
-            <Empty description={selectedDirId ? "该目录下暂无课程" : "该课程集暂无课程"} />
-          ) : (
-            <List
+            <Input.Search
+              placeholder="搜索课程名称或介绍"
+              allowClear
               size="small"
-              dataSource={courses}
-              renderItem={(c) => (
-                <List.Item
-                  actions={[
-                    <Button type="link" size="small" icon={<PlayCircleOutlined />} onClick={() => navigate(`/study/${c.id}`)}>
-                      进入学习
-                    </Button>,
-                    <Button
-                      type="link"
-                      size="small"
-                      icon={<BulbOutlined />}
-                      onClick={() => navigate(`/interpretation?courseId=${c.id}`)}
-                    >
-                      解读
-                    </Button>,
-                    <Button type="link" size="small" icon={<EditOutlined />} onClick={() => handleEditCourse(c)} />,
-                    <Popconfirm title="确定删除该课程？" onConfirm={() => handleDeleteCourse(c.id)}>
-                      <Button type="link" size="small" danger icon={<DeleteOutlined />} />
-                    </Popconfirm>,
-                  ]}
-                >
-                  <List.Item.Meta
-                    title={c.name}
-                    description={
-                      <>
-                        {c.directory_path?.length ? (
-                          <Text type="secondary" className="text-xs">
-                            {c.directory_path.map((p) => p.name).join(" / ")}
-                          </Text>
-                        ) : null}
-                        {c.introduction ? (
-                          <div className="text-sm text-gray-600">
-                            {c.introduction.slice(0, 80) + (c.introduction.length > 80 ? "…" : "")}
-                          </div>
-                        ) : null}
-                      </>
-                    }
-                  />
-                </List.Item>
-              )}
+              style={{ width: 240 }}
+              value={courseKeywordInput}
+              onChange={(e) => setCourseKeywordInput(e.target.value)}
+              onSearch={handleCourseSearch}
             />
-          )}
+          </div>
+          <Table<Course>
+            columns={courseColumns}
+            dataSource={courses}
+            rowKey="id"
+            loading={coursesLoading}
+            size="small"
+            scroll={{ x: "max-content" }}
+            pagination={{
+              current: coursePagination.current,
+              pageSize: coursePagination.pageSize,
+              total: coursePagination.total,
+              showSizeChanger: true,
+              pageSizeOptions: PAGE_SIZE_OPTIONS,
+              showQuickJumper: true,
+              showTotal: (total) => `共 ${total} 门课程`,
+            }}
+            onChange={handleCourseTableChange}
+            locale={{
+              emptyText: (
+                <Empty
+                  image={Empty.PRESENTED_IMAGE_SIMPLE}
+                  description={
+                    courseKeyword
+                      ? `没有匹配「${courseKeyword}」的课程`
+                      : selectedDirId
+                        ? "该目录下暂无课程"
+                        : "该课程集暂无课程"
+                  }
+                >
+                  {courseKeyword ? (
+                    <Button
+                      size="small"
+                      onClick={() => {
+                        setCourseKeywordInput("");
+                        handleCourseSearch("");
+                      }}
+                    >
+                      清空搜索
+                    </Button>
+                  ) : null}
+                </Empty>
+              ),
+            }}
+          />
         </Card>
       </div>
 
@@ -328,9 +459,11 @@ export default function CourseSetDetail() {
           setEditingCourse(null);
         }}
         onSaved={() => {
+          const wasEditing = editingCourse !== null;
           setCourseModalOpen(false);
           setEditingCourse(null);
-          void loadCourses();
+          // 新建的课程按时间倒序落在第一页，编辑则停留在当前页
+          void fetchCourses(wasEditing ? coursePagination.current : 1);
         }}
       />
     </div>

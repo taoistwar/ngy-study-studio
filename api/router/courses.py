@@ -27,15 +27,41 @@ class UpdateCourseSetRequest(BaseModel):
 
 
 @router.get("/sets")
-async def list_course_sets():
-    """List all course sets."""
+async def list_course_sets(
+    page: Optional[int] = None,
+    page_size: Optional[int] = None,
+    search: Optional[str] = None,
+    sort_by: str = "created_at",
+    sort_order: str = "desc",
+):
+    """List course sets, with keyword search and pagination.
+
+    Course sets can reach tens of thousands, so the management page pages
+    server-side. Omitting ``page`` keeps returning everything, which the
+    course-set pickers rely on.
+    """
     db = get_db()
-    sets = db.list_course_sets()
+    total = db.count_course_sets(search=search)
+
+    limit: Optional[int] = None
+    offset: Optional[int] = None
+    if page is not None:
+        limit = min(max(page_size or 20, 1), 200)
+        offset = (max(page, 1) - 1) * limit
+
+    sets = db.list_course_sets(
+        search=search, limit=limit, offset=offset, sort_by=sort_by, sort_order=sort_order
+    )
+    total_pages = (total + limit - 1) // limit if limit and total > 0 else 1
     return {
         "items": [
             {"id": s.id, "name": s.name, "introduction": s.introduction, "created_at": s.created_at}
             for s in sets
-        ]
+        ],
+        "total": total,
+        "page": max(page or 1, 1),
+        "page_size": limit or total,
+        "total_pages": total_pages,
     }
 
 
@@ -206,13 +232,50 @@ def _course_to_item(c):
 
 
 @router.get("/sets/{course_set_id}/courses")
-async def list_courses_by_set(course_set_id: str, directory_id: Optional[str] = None):
-    """List courses in a course set, optionally filtered by directory."""
+async def list_courses_by_set(
+    course_set_id: str,
+    directory_id: Optional[str] = None,
+    page: Optional[int] = None,
+    page_size: Optional[int] = None,
+    search: Optional[str] = None,
+    sort_by: str = "created_at",
+    sort_order: str = "desc",
+):
+    """List courses in a course set, optionally filtered by directory.
+
+    A single course set can hold tens of thousands of courses, so the detail
+    page pages server-side. Omitting ``page`` keeps returning everything, which
+    the course pickers rely on.
+    """
     db = get_db()
     if not db.get_course_set(course_set_id):
         raise HTTPException(status_code=404, detail="课程集不存在")
-    courses = db.list_courses(course_set_id=course_set_id, directory_id=directory_id)
-    return {"items": [_course_to_item(c) for c in courses]}
+
+    total = db.count_courses(course_set_id=course_set_id, directory_id=directory_id, search=search)
+
+    limit: Optional[int] = None
+    offset: Optional[int] = None
+    if page is not None:
+        limit = min(max(page_size or 20, 1), 200)
+        offset = (max(page, 1) - 1) * limit
+
+    courses = db.list_courses(
+        course_set_id=course_set_id,
+        directory_id=directory_id,
+        search=search,
+        limit=limit,
+        offset=offset,
+        sort_by=sort_by,
+        sort_order=sort_order,
+    )
+    total_pages = (total + limit - 1) // limit if limit and total > 0 else 1
+    return {
+        "items": [_course_to_item(c) for c in courses],
+        "total": total,
+        "page": max(page or 1, 1),
+        "page_size": limit or total,
+        "total_pages": total_pages,
+    }
 
 
 @router.post("/courses")

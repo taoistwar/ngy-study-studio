@@ -28,6 +28,10 @@ const { Title, Paragraph, Text } = Typography;
 
 const INTERPRETATION_STORAGE_KEY = "interpretation_selection";
 
+// 课程集/课程可能上万，下拉框走远程搜索，一次只取一页
+const PICKER_PAGE_SIZE = 50;
+const PICKER_SEARCH_DEBOUNCE_MS = 300;
+
 type StoredSelection = {
   setId: string | null;
   courseId: string | null;
@@ -65,8 +69,12 @@ export default function Interpretation() {
   const courseIdFromUrl = searchParams.get("courseId");
   const [initialStored] = useState(getStoredSelection);
   const [courseSets, setCourseSets] = useState<CourseSet[]>([]);
+  const [courseSetsLoading, setCourseSetsLoading] = useState(false);
   const [selectedSetId, setSelectedSetId] = useState<string | null>(initialStored.setId);
+  // 选中的课程集可能不在当前搜索结果里，单独留一份用于回显名称
+  const [selectedSetOption, setSelectedSetOption] = useState<{ id: string; name: string } | null>(null);
   const [courses, setCourses] = useState<Course[]>([]);
+  const [coursesLoading, setCoursesLoading] = useState(false);
   const [selectedCourse, setSelectedCourse] = useState<Course | null>(null);
   const [sentences, setSentences] = useState<InterpretationSentence[]>([]);
   const [items, setItems] = useState<InterpretationItem[]>([]);
@@ -80,27 +88,56 @@ export default function Interpretation() {
   const [sequentialProgress, setSequentialProgress] = useState<number | null>(null);
   const sequentialCancelRef = useRef(false);
   const pendingCourseIdRef = useRef<string | null>(initialStored.courseId);
+  const courseSetSearchTimerRef = useRef<number | undefined>(undefined);
+  const courseSearchTimerRef = useRef<number | undefined>(undefined);
 
-  const loadCourseSets = async () => {
+  // 课程集下拉：远程搜索，首屏只取一页，输入时按关键词查
+  const fetchCourseSets = async (search?: string) => {
+    setCourseSetsLoading(true);
     try {
-      const res = await courseSetApi.list();
+      const res = await courseSetApi.list({
+        page: 1,
+        page_size: PICKER_PAGE_SIZE,
+        search: search?.trim() || undefined,
+      });
       setCourseSets(res.items ?? []);
     } catch {
       setError("加载课程集失败");
+    } finally {
+      setCourseSetsLoading(false);
     }
   };
 
-  const loadCourses = async () => {
-    if (!selectedSetId) {
-      setCourses([]);
-      return;
-    }
+  // 课程下拉：限定在当前课程集内远程搜索
+  const fetchCourses = async (setId: string, search?: string) => {
+    setCoursesLoading(true);
     try {
-      const res = await courseApi.listBySet(selectedSetId);
+      const res = await courseApi.listBySet(setId, undefined, {
+        page: 1,
+        page_size: PICKER_PAGE_SIZE,
+        search: search?.trim() || undefined,
+      });
       setCourses(res.items ?? []);
     } catch {
       setError("加载课程列表失败");
+    } finally {
+      setCoursesLoading(false);
     }
+  };
+
+  const handleCourseSetSearch = (value: string) => {
+    window.clearTimeout(courseSetSearchTimerRef.current);
+    courseSetSearchTimerRef.current = window.setTimeout(() => {
+      void fetchCourseSets(value);
+    }, PICKER_SEARCH_DEBOUNCE_MS);
+  };
+
+  const handleCourseSearch = (value: string) => {
+    if (!selectedSetId) return;
+    window.clearTimeout(courseSearchTimerRef.current);
+    courseSearchTimerRef.current = window.setTimeout(() => {
+      void fetchCourses(selectedSetId, value);
+    }, PICKER_SEARCH_DEBOUNCE_MS);
   };
 
   const loadProviders = async () => {
@@ -125,37 +162,43 @@ export default function Interpretation() {
   };
 
   useEffect(() => {
-    loadCourseSets();
+    void fetchCourseSets();
     loadProviders();
+    // 只恢复了课程集（没恢复课程）时，补一次查询用于回显名称
+    if (initialStored.setId && !initialStored.courseId && !courseIdFromUrl) {
+      courseSetApi
+        .get(initialStored.setId)
+        .then((set) => setSelectedSetOption({ id: set.id, name: set.name }))
+        .catch(() => null);
+    }
   }, []);
 
+  // URL 参数 / localStorage 里的课程按 id 直接拉取，不依赖下拉列表内容
   useEffect(() => {
-    if (!courseIdFromUrl) return;
+    const targetId = courseIdFromUrl ?? pendingCourseIdRef.current;
+    if (!targetId) return;
     pendingCourseIdRef.current = null;
     (async () => {
       try {
-        const course = await courseApi.get(courseIdFromUrl);
-        setSelectedSetId(course.course_set_id);
+        const course = await courseApi.get(targetId);
         setSelectedCourse(course);
+        setSelectedSetId(course.course_set_id);
+        const set = await courseSetApi.get(course.course_set_id).catch(() => null);
+        setSelectedSetOption(set ? { id: set.id, name: set.name } : null);
       } catch (e) {
-        setError(e instanceof Error ? e.message : "加载课程失败");
+        // 只有从 URL 明确指定课程时才提示，localStorage 里的旧课程可能已被删除
+        if (courseIdFromUrl) setError(e instanceof Error ? e.message : "加载课程失败");
       }
     })();
   }, [courseIdFromUrl]);
 
   useEffect(() => {
-    loadCourses();
-  }, [selectedSetId]);
-
-  // 从 localStorage 恢复上次选择的课程（无 URL 参数时）
-  useEffect(() => {
-    if (courseIdFromUrl || !pendingCourseIdRef.current || courses.length === 0) return;
-    const course = courses.find((c) => c.id === pendingCourseIdRef.current);
-    if (course) {
-      setSelectedCourse(course);
-      pendingCourseIdRef.current = null;
+    if (!selectedSetId) {
+      setCourses([]);
+      return;
     }
-  }, [courseIdFromUrl, courses]);
+    void fetchCourses(selectedSetId);
+  }, [selectedSetId]);
 
   useEffect(() => {
     if (!selectedCourse) {
@@ -193,6 +236,17 @@ export default function Interpretation() {
 
   const currentProvider = providers.find((p) => p.id === selectedProviderId);
   const modelOptions = (currentProvider?.models ?? []).map((m) => ({ value: m.id, label: m.name || m.id }));
+
+  // 下拉选项 = 当前搜索结果 + 已选项（已选项可能不在搜索结果里，需要保留以回显名称）
+  const courseSetOptions = courseSets.map((s) => ({ value: s.id, label: s.name }));
+  if (selectedSetOption && !courseSets.some((s) => s.id === selectedSetOption.id)) {
+    courseSetOptions.unshift({ value: selectedSetOption.id, label: selectedSetOption.name });
+  }
+
+  const courseOptions = courses.map((c) => ({ value: c.id, label: c.name }));
+  if (selectedCourse && !courses.some((c) => c.id === selectedCourse.id)) {
+    courseOptions.unshift({ value: selectedCourse.id, label: selectedCourse.name });
+  }
 
   const handleInterpretOne = async (index: number) => {
     if (!selectedCourse || !selectedProviderId || !selectedModelId) {
@@ -308,49 +362,49 @@ export default function Interpretation() {
           <div className="flex flex-col gap-2">
             <Text className="text-gray-600">课程集</Text>
             <Select
-              placeholder="选择课程集"
+              placeholder="搜索或选择课程集"
               allowClear
+              showSearch
+              filterOption={false}
+              loading={courseSetsLoading}
               value={selectedSetId ?? undefined}
               onChange={(id) => {
+                const opt = courseSetOptions.find((o) => o.value === id);
                 setSelectedSetId(id ?? null);
+                setSelectedSetOption(id ? { id, name: opt?.label ?? id } : null);
                 setSelectedCourse(null);
               }}
-              options={courseSets.map((s) => ({ value: s.id, label: s.name }))}
+              onSearch={handleCourseSetSearch}
+              options={courseSetOptions}
+              notFoundContent={courseSetsLoading ? <Spin size="small" /> : undefined}
               style={{ width: 200 }}
             />
           </div>
           {selectedSetId && (
-            <>
-              <div className="flex flex-col gap-2" style={{ width: 280 }}>
-                <Text className="text-gray-600">课程</Text>
-                <div className="border rounded p-2 bg-gray-50/50 max-h-64 overflow-auto">
-                  {courses.length === 0 && !loading && (
-                    <Empty description="该课程集下暂无课程" image={Empty.PRESENTED_IMAGE_SIMPLE} />
-                  )}
-                  {courses.length > 0 && (
-                    <div className="space-y-1">
-                      {courses.map((c) => (
-                        <div
-                          key={c.id}
-                          className={`flex justify-between items-center py-1 px-2 rounded cursor-pointer ${selectedCourse?.id === c.id ? "bg-blue-100" : "hover:bg-gray-100"}`}
-                          onClick={() => setSelectedCourse(c)}
-                        >
-                          <Text ellipsis>{c.name}</Text>
-                          <Button type="link" size="small" onClick={(e) => { e.stopPropagation(); setSelectedCourse(c); }}>
-                            选择
-                          </Button>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </div>
-              {selectedCourse && (
-                <div className="flex items-center gap-2 text-green-600">
-                  <Text strong>已选：{selectedCourse.name}</Text>
-                </div>
-              )}
-            </>
+            <div className="flex flex-col gap-2" style={{ width: 280 }}>
+              <Text className="text-gray-600">课程</Text>
+              <Select
+                placeholder="输入课程名称搜索"
+                allowClear
+                showSearch
+                filterOption={false}
+                loading={coursesLoading}
+                value={selectedCourse?.id ?? undefined}
+                onChange={(id) => {
+                  if (!id) {
+                    setSelectedCourse(null);
+                    return;
+                  }
+                  setSelectedCourse(
+                    courses.find((c) => c.id === id) ?? (selectedCourse?.id === id ? selectedCourse : null)
+                  );
+                }}
+                onSearch={handleCourseSearch}
+                options={courseOptions}
+                notFoundContent={coursesLoading ? <Spin size="small" /> : undefined}
+                style={{ width: "100%" }}
+              />
+            </div>
           )}
         </div>
       </Card>

@@ -847,9 +847,26 @@ export interface Course {
   directory_path?: { id: string; name: string }[];
 }
 
+export interface CourseSetListParams {
+  page?: number;
+  page_size?: number;
+  search?: string;
+  sort_by?: "created_at" | "name";
+  sort_order?: "asc" | "desc";
+}
+
 export const courseSetApi = {
-  list: async (): Promise<{ items: CourseSet[] }> => {
-    const response = await api.get("/courses/sets");
+  // 课程集可能上万：管理页走服务端搜索 + 分页；不传 page 时后端返回全部（供下拉选择用）
+  list: async (params?: CourseSetListParams): Promise<PaginatedResponse<CourseSet>> => {
+    const query: { [key: string]: string | number } = {};
+    if (params) {
+      if (params.page !== undefined) query.page = params.page;
+      if (params.page_size !== undefined) query.page_size = params.page_size;
+      if (params.search) query.search = params.search;
+      if (params.sort_by) query.sort_by = params.sort_by;
+      if (params.sort_order) query.sort_order = params.sort_order;
+    }
+    const response = await api.get("/courses/sets", { params: query });
     return response.data;
   },
   create: async (params: { name: string; introduction?: string }): Promise<CourseSet> => {
@@ -893,10 +910,29 @@ export const courseDirectoryApi = {
   },
 };
 
+export interface CourseListParams {
+  page?: number;
+  page_size?: number;
+  search?: string;
+  sort_by?: "created_at" | "name";
+  sort_order?: "asc" | "desc";
+}
+
 export const courseApi = {
-  listBySet: async (courseSetId: string, directoryId?: string | null): Promise<{ items: Course[] }> => {
-    const params = directoryId ? { directory_id: directoryId } : {};
-    const response = await api.get(`/courses/sets/${courseSetId}/courses`, { params });
+  // 单个课程集下课程可能上万：详情页走服务端搜索 + 分页；不传 page 时后端返回全部（供下拉选择用）
+  listBySet: async (
+    courseSetId: string,
+    directoryId?: string | null,
+    params?: CourseListParams
+  ): Promise<PaginatedResponse<Course>> => {
+    const query: { [key: string]: string | number } = {};
+    if (directoryId) query.directory_id = directoryId;
+    if (params?.page !== undefined) query.page = params.page;
+    if (params?.page_size !== undefined) query.page_size = params.page_size;
+    if (params?.search) query.search = params.search;
+    if (params?.sort_by) query.sort_by = params.sort_by;
+    if (params?.sort_order) query.sort_order = params.sort_order;
+    const response = await api.get(`/courses/sets/${courseSetId}/courses`, { params: query });
     return response.data;
   },
   create: async (params: {
