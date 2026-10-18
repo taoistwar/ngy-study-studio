@@ -1,5 +1,5 @@
 """
-Interpretation API: course-based; per-sentence interpretation and Q&A in one table.
+Interpretation API: lesson-based; per-sentence interpretation and Q&A in one table.
 """
 
 import json
@@ -33,10 +33,10 @@ class AddQARequest(BaseModel):
     sentence_index: Optional[int] = None
 
 
-def _get_sentences_for_course(db, course) -> List[dict]:
-    """Load subtitle/lyrics from course and parse to list of {index, time, text}."""
-    sub_id = course.subtitle_file_id
-    lrc_id = course.lyrics_file_id
+def _get_sentences_for_lesson(db, lesson) -> List[dict]:
+    """Load subtitle/lyrics from lesson and parse to list of {index, time, text}."""
+    sub_id = lesson.subtitle_file_id
+    lrc_id = lesson.lyrics_file_id
     content: Optional[str] = None
     is_srt = False
     if sub_id:
@@ -68,31 +68,31 @@ def _get_sentences_for_course(db, course) -> List[dict]:
     return [{"index": i, "time": p["time"], "text": p["text"]} for i, p in enumerate(parsed)]
 
 
-@router.get("/courses/{course_id}/sentences")
-async def get_sentences(course_id: str):
-    """Get parsed sentences (from course subtitle/lyrics) for the course."""
+@router.get("/lessons/{lesson_id}/sentences")
+async def get_sentences(lesson_id: str):
+    """Get parsed sentences (from lesson subtitle/lyrics) for the lesson."""
     db = get_db()
-    course = db.get_course(course_id)
-    if not course:
-        raise HTTPException(status_code=404, detail="课程不存在")
-    sentences = _get_sentences_for_course(db, course)
+    lesson = db.get_course_lesson(lesson_id)
+    if not lesson:
+        raise HTTPException(status_code=404, detail="课节不存在")
+    sentences = _get_sentences_for_lesson(db, lesson)
     return {"sentences": sentences}
 
 
-@router.post("/courses/{course_id}/interpret")
-async def interpret_sentence(course_id: str, req: InterpretSentenceRequest):
+@router.post("/lessons/{lesson_id}/interpret")
+async def interpret_sentence(lesson_id: str, req: InterpretSentenceRequest):
     """
-    Interpret one sentence: build prompt from course set name/intro, directory, course intro, current sentence and ±5 context; call LLM; save as interpretation item.
+    Interpret one sentence: build prompt from course name/intro, chapter, lesson intro, current sentence and ±5 context; call LLM; save as interpretation item.
     """
     db = get_db()
-    course = db.get_course(course_id)
+    lesson = db.get_course_lesson(lesson_id)
+    if not lesson:
+        raise HTTPException(status_code=404, detail="课节不存在")
+    course = db.get_course(lesson.course_id)
     if not course:
         raise HTTPException(status_code=404, detail="课程不存在")
-    course_set = db.get_course_set(course.course_set_id)
-    if not course_set:
-        raise HTTPException(status_code=404, detail="课程集不存在")
-    dir_path = db.get_course_directory_path(course.directory_id)
-    dir_names = " / ".join(p.name for p in dir_path) if dir_path else ""
+    chapter_path = db.get_course_chapter_path(lesson.chapter_id)
+    chapter_names = " / ".join(p.name for p in chapter_path) if chapter_path else ""
 
     provider = db.get_llm_provider(req.provider_id)
     if not provider:
@@ -106,7 +106,7 @@ async def interpret_sentence(course_id: str, req: InterpretSentenceRequest):
     if not model_obj:
         raise HTTPException(status_code=400, detail="未找到指定模型")
 
-    sentences = _get_sentences_for_course(db, course)
+    sentences = _get_sentences_for_lesson(db, lesson)
     if req.sentence_index < 0 or req.sentence_index >= len(sentences):
         raise HTTPException(status_code=400, detail="句子索引无效")
     sent = sentences[req.sentence_index]
@@ -115,12 +115,12 @@ async def interpret_sentence(course_id: str, req: InterpretSentenceRequest):
     prev_text = "\n".join(s["text"] for s in prev_5)
     next_text = "\n".join(s["text"] for s in next_5)
 
-    user_content = f"""课程集：{course_set.name}
-{course_set.introduction or ''}
+    user_content = f"""课程：{course.name}
+{course.introduction or ''}
 
-所属目录：{dir_names or '（无）'}
+所属章节：{chapter_names or '（无）'}
 
-课程介绍：{course.introduction or '（无）'}
+课节介绍：{lesson.introduction or '（无）'}
 
 请对下面这句话进行解读（结合课程背景和上下文）。
 
@@ -147,9 +147,9 @@ async def interpret_sentence(course_id: str, req: InterpretSentenceRequest):
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"大模型调用失败: {str(e)}")
 
-    db.delete_interpretation_items_by_sentence(course_id, req.sentence_index)
+    db.delete_interpretation_items_by_sentence(lesson_id, req.sentence_index)
     item = db.add_interpretation_item(
-        course_id=course_id,
+        lesson_id=lesson_id,
         category="interpretation",
         question=user_content,
         answer=result,
@@ -159,7 +159,7 @@ async def interpret_sentence(course_id: str, req: InterpretSentenceRequest):
     )
     return {
         "id": item.id,
-        "course_id": item.course_id,
+        "lesson_id": item.lesson_id,
         "category": item.category,
         "sentence_index": item.sentence_index,
         "sentence_text": item.sentence_text,
@@ -170,19 +170,19 @@ async def interpret_sentence(course_id: str, req: InterpretSentenceRequest):
     }
 
 
-@router.get("/courses/{course_id}/items")
-async def list_interpretation_items(course_id: str):
-    """List all interpretation items for a course (interpretation + qa)."""
+@router.get("/lessons/{lesson_id}/items")
+async def list_interpretation_items(lesson_id: str):
+    """List all interpretation items for a lesson (interpretation + qa)."""
     db = get_db()
-    course = db.get_course(course_id)
-    if not course:
-        raise HTTPException(status_code=404, detail="课程不存在")
-    items = db.list_interpretation_items(course_id)
+    lesson = db.get_course_lesson(lesson_id)
+    if not lesson:
+        raise HTTPException(status_code=404, detail="课节不存在")
+    items = db.list_interpretation_items(lesson_id)
     return {
         "items": [
             {
                 "id": i.id,
-                "course_id": i.course_id,
+                "lesson_id": i.lesson_id,
                 "category": i.category,
                 "sentence_index": i.sentence_index,
                 "sentence_text": i.sentence_text,
@@ -196,16 +196,16 @@ async def list_interpretation_items(course_id: str):
     }
 
 
-@router.patch("/courses/{course_id}/items/{item_id}")
-async def update_interpretation_item(course_id: str, item_id: str, req: UpdateInterpretationItemRequest):
+@router.patch("/lessons/{lesson_id}/items/{item_id}")
+async def update_interpretation_item(lesson_id: str, item_id: str, req: UpdateInterpretationItemRequest):
     """Update interpretation item (question and/or answer)."""
     db = get_db()
-    if not db.get_course(course_id):
-        raise HTTPException(status_code=404, detail="课程不存在")
+    if not db.get_course_lesson(lesson_id):
+        raise HTTPException(status_code=404, detail="课节不存在")
     if req.question is None and req.answer is None:
         raise HTTPException(status_code=400, detail="请提供 question 或 answer")
     item = db.update_interpretation_item(
-        course_id=course_id,
+        lesson_id=lesson_id,
         item_id=item_id,
         question=req.question,
         answer=req.answer,
@@ -214,7 +214,7 @@ async def update_interpretation_item(course_id: str, item_id: str, req: UpdateIn
         raise HTTPException(status_code=404, detail="解读项不存在")
     return {
         "id": item.id,
-        "course_id": item.course_id,
+        "lesson_id": item.lesson_id,
         "category": item.category,
         "sentence_index": item.sentence_index,
         "sentence_text": item.sentence_text,
@@ -225,30 +225,30 @@ async def update_interpretation_item(course_id: str, item_id: str, req: UpdateIn
     }
 
 
-@router.delete("/courses/{course_id}/items/{item_id}")
-async def delete_interpretation_item(course_id: str, item_id: str):
+@router.delete("/lessons/{lesson_id}/items/{item_id}")
+async def delete_interpretation_item(lesson_id: str, item_id: str):
     """Delete interpretation item by id."""
     db = get_db()
-    if not db.get_course(course_id):
-        raise HTTPException(status_code=404, detail="课程不存在")
-    ok = db.delete_interpretation_item(course_id, item_id)
+    if not db.get_course_lesson(lesson_id):
+        raise HTTPException(status_code=404, detail="课节不存在")
+    ok = db.delete_interpretation_item(lesson_id, item_id)
     if not ok:
         raise HTTPException(status_code=404, detail="解读项不存在")
     return {"ok": True}
 
 
-@router.post("/courses/{course_id}/qa")
-async def add_qa(course_id: str, req: AddQARequest):
+@router.post("/lessons/{lesson_id}/qa")
+async def add_qa(lesson_id: str, req: AddQARequest):
     """Add a Q&A: send user question to LLM, save as item with category=qa."""
     db = get_db()
-    course = db.get_course(course_id)
+    lesson = db.get_course_lesson(lesson_id)
+    if not lesson:
+        raise HTTPException(status_code=404, detail="课节不存在")
+    course = db.get_course(lesson.course_id)
     if not course:
         raise HTTPException(status_code=404, detail="课程不存在")
-    course_set = db.get_course_set(course.course_set_id)
-    if not course_set:
-        raise HTTPException(status_code=404, detail="课程集不存在")
-    dir_path = db.get_course_directory_path(course.directory_id)
-    dir_names = " / ".join(p.name for p in dir_path) if dir_path else ""
+    chapter_path = db.get_course_chapter_path(lesson.chapter_id)
+    chapter_names = " / ".join(p.name for p in chapter_path) if chapter_path else ""
 
     provider = db.get_llm_provider(req.provider_id)
     if not provider:
@@ -262,9 +262,9 @@ async def add_qa(course_id: str, req: AddQARequest):
     if not model_obj:
         raise HTTPException(status_code=400, detail="未找到指定模型")
 
-    context = f"\n课程集：{course_set.name}\n课程介绍：{course.introduction or ''}\n目录：{dir_names or '（无）'}"
+    context = f"\n课程：{course.name}\n课节介绍：{lesson.introduction or ''}\n章节：{chapter_names or '（无）'}"
     if req.sentence_index is not None:
-        sentences = _get_sentences_for_course(db, course)
+        sentences = _get_sentences_for_lesson(db, lesson)
         if 0 <= req.sentence_index < len(sentences):
             context += f"\n（当前讨论的句子：{sentences[req.sentence_index]['text']}）"
     user_content = f"""{context}
@@ -286,7 +286,7 @@ async def add_qa(course_id: str, req: AddQARequest):
         raise HTTPException(status_code=502, detail=f"大模型调用失败: {str(e)}")
 
     item = db.add_interpretation_item(
-        course_id=course_id,
+        lesson_id=lesson_id,
         category="qa",
         question=req.question,
         answer=answer,
@@ -294,7 +294,7 @@ async def add_qa(course_id: str, req: AddQARequest):
     )
     return {
         "id": item.id,
-        "course_id": item.course_id,
+        "lesson_id": item.lesson_id,
         "category": item.category,
         "sentence_index": item.sentence_index,
         "sentence_text": item.sentence_text,

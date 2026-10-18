@@ -131,10 +131,10 @@ class LlmProviderRecord:
 
 @dataclass
 class InterpretationItemRecord:
-    """One interpretation or Q&A item; tied to course (no longer to session)."""
+    """One interpretation or Q&A item; tied to lesson (no longer to session)."""
 
     id: str
-    course_id: str
+    lesson_id: str
     category: str  # 'interpretation' | 'qa'
     sentence_index: Optional[int] = None
     sentence_text: Optional[str] = None
@@ -145,27 +145,28 @@ class InterpretationItemRecord:
 
 
 @dataclass
-class CourseSetRecord:
-    """Course set: top-level container with name and introduction."""
+class CourseRecord:
+    """课程：一门具体的课（如「新概念英语第二册」），有且仅有一个默认语言。"""
 
     id: str
     name: str
     introduction: str
     created_at: str = ""
+    language: Optional[str] = None  # 课程默认语言
 
 
 @dataclass
-class CourseDirectoryRecord:
-    """Course directory: tree node belonging to a course set."""
+class CourseChapterRecord:
+    """章节：一门课下的目录树节点，课节挂在章节下。"""
 
     id: str
-    course_set_id: str
+    course_id: str
     parent_id: Optional[str]
     name: str
     created_at: str = ""
 
 
-def _parse_course_file_ids(raw: Optional[str]) -> List[str]:
+def _parse_file_id_list(raw: Optional[str]) -> List[str]:
     """Parse JSON array of file ids; return empty list if null/empty/invalid."""
     if not raw or not raw.strip():
         return []
@@ -177,12 +178,12 @@ def _parse_course_file_ids(raw: Optional[str]) -> List[str]:
 
 
 @dataclass
-class CourseRecord:
-    """Course: belongs to a course set and a directory; has media + subtitle or lyrics (each can be multiple)."""
+class LessonRecord:
+    """课节：一门课下的一节课；媒体 + 字幕或歌词（均可多选）。"""
 
     id: str
-    course_set_id: str
-    directory_id: str
+    course_id: str
+    chapter_id: str
     name: str
     introduction: str
     media_file_id: str  # legacy: first of media_file_ids
@@ -192,6 +193,7 @@ class CourseRecord:
     subtitle_file_ids: List[str] = field(default_factory=list)
     lyrics_file_ids: List[str] = field(default_factory=list)
     created_at: str = ""
+    language: Optional[str] = None  # 媒体（视频/音频）语言
 
 
 def _row_get(r, key: str, default=None):
@@ -199,21 +201,21 @@ def _row_get(r, key: str, default=None):
     return r[key] if key in r.keys() else default
 
 
-def _row_to_course_record(r) -> CourseRecord:
-    """Build CourseRecord from DB row; support both legacy single-id and new JSON array columns."""
-    media_ids = _parse_course_file_ids(_row_get(r, "media_file_ids"))
-    sub_ids = _parse_course_file_ids(_row_get(r, "subtitle_file_ids"))
-    lyr_ids = _parse_course_file_ids(_row_get(r, "lyrics_file_ids"))
+def _row_to_lesson_record(r) -> LessonRecord:
+    """Build LessonRecord from DB row; support both legacy single-id and new JSON array columns."""
+    media_ids = _parse_file_id_list(_row_get(r, "media_file_ids"))
+    sub_ids = _parse_file_id_list(_row_get(r, "subtitle_file_ids"))
+    lyr_ids = _parse_file_id_list(_row_get(r, "lyrics_file_ids"))
     if not media_ids and _row_get(r, "media_file_id"):
         media_ids = [r["media_file_id"]]
     if not sub_ids and _row_get(r, "subtitle_file_id"):
         sub_ids = [r["subtitle_file_id"]]
     if not lyr_ids and _row_get(r, "lyrics_file_id"):
         lyr_ids = [r["lyrics_file_id"]]
-    return CourseRecord(
+    return LessonRecord(
         id=r["id"],
-        course_set_id=r["course_set_id"],
-        directory_id=r["directory_id"],
+        course_id=r["course_id"],
+        chapter_id=r["chapter_id"],
         name=r["name"],
         introduction=r["introduction"] or "",
         media_file_id=media_ids[0] if media_ids else (_row_get(r, "media_file_id") or ""),
@@ -223,6 +225,7 @@ def _row_to_course_record(r) -> CourseRecord:
         subtitle_file_ids=sub_ids,
         lyrics_file_ids=lyr_ids,
         created_at=r["created_at"] or "",
+        language=_row_get(r, "language"),
     )
 
 
@@ -395,76 +398,9 @@ class DatabaseManager:
             )
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_interpretation_qa_session ON interpretation_qa(session_id)")
 
-        # Course system: course_sets, course_directories, courses
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS course_sets (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                introduction TEXT NOT NULL DEFAULT '',
-                created_at TEXT NOT NULL
-            )
-        """)
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS course_directories (
-                id TEXT PRIMARY KEY,
-                course_set_id TEXT NOT NULL,
-                parent_id TEXT,
-                name TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                FOREIGN KEY (course_set_id) REFERENCES course_sets(id) ON DELETE CASCADE,
-                FOREIGN KEY (parent_id) REFERENCES course_directories(id) ON DELETE CASCADE
-            )
-        """)
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS courses (
-                id TEXT PRIMARY KEY,
-                course_set_id TEXT NOT NULL,
-                directory_id TEXT NOT NULL,
-                name TEXT NOT NULL,
-                introduction TEXT NOT NULL DEFAULT '',
-                media_file_id TEXT NOT NULL,
-                subtitle_file_id TEXT,
-                lyrics_file_id TEXT,
-                created_at TEXT NOT NULL,
-                FOREIGN KEY (course_set_id) REFERENCES course_sets(id) ON DELETE CASCADE,
-                FOREIGN KEY (directory_id) REFERENCES course_directories(id) ON DELETE CASCADE,
-                FOREIGN KEY (media_file_id) REFERENCES files(id) ON DELETE CASCADE,
-                FOREIGN KEY (subtitle_file_id) REFERENCES files(id) ON DELETE SET NULL,
-                FOREIGN KEY (lyrics_file_id) REFERENCES files(id) ON DELETE SET NULL
-            )
-        """)
-        cursor.execute(
-            "CREATE INDEX IF NOT EXISTS idx_course_directories_course_set ON course_directories(course_set_id)"
-        )
-        cursor.execute("CREATE INDEX IF NOT EXISTS idx_course_directories_parent ON course_directories(parent_id)")
-        cursor.execute("CREATE INDEX IF NOT EXISTS idx_courses_course_set ON courses(course_set_id)")
-        cursor.execute("CREATE INDEX IF NOT EXISTS idx_courses_directory ON courses(directory_id)")
-
-        # Course multi-file: add media_file_ids, subtitle_file_ids, lyrics_file_ids (JSON arrays)
-        cursor.execute("PRAGMA table_info(courses)")
-        course_columns = {row[1] for row in cursor.fetchall()}
-        for col in ("media_file_ids", "subtitle_file_ids", "lyrics_file_ids"):
-            if col not in course_columns:
-                cursor.execute(f"ALTER TABLE courses ADD COLUMN {col} TEXT")
-                print(f"Added {col} column to courses table")
-        # Backfill rows where new columns are null (migrate from single-id columns)
-        cursor.execute(
-            "SELECT id, media_file_id, subtitle_file_id, lyrics_file_id FROM courses WHERE media_file_ids IS NULL OR media_file_ids = ''"
-        )
-        backfill_rows = cursor.fetchall()
-        for row in backfill_rows:
-            mid = row["media_file_id"] or ""
-            sid = row["subtitle_file_id"]
-            lid = row["lyrics_file_id"]
-            media_ids = json.dumps([mid] if mid else [])
-            sub_ids = json.dumps([sid] if sid else [])
-            lyr_ids = json.dumps([lid] if lid else [])
-            cursor.execute(
-                "UPDATE courses SET media_file_ids = ?, subtitle_file_ids = ?, lyrics_file_ids = ? WHERE id = ?",
-                (media_ids, sub_ids, lyr_ids, row["id"]),
-            )
-        if backfill_rows:
-            print("Backfilled course media_file_ids, subtitle_file_ids, lyrics_file_ids")
+        # 课程系统：courses（课程/一门课）、course_chapters（章节）、course_lessons（课节）
+        # 含旧表改名迁移（course_sets/course_directories/courses -> 新三表，保留数据）
+        self._migrate_course_schema(conn)
 
         # Migrate interpretation from session-based to course-based (merge items+qa, drop sessions)
         self._migrate_interpretation_to_course(conn)
@@ -532,8 +468,182 @@ class DatabaseManager:
         conn.commit()
         conn.close()
 
+    def _migrate_course_schema(self, conn: sqlite3.Connection):
+        """Ensure the course schema (courses/course_chapters/course_lessons) exists, then
+        migrate legacy tables if present, preserving data.
+
+        Legacy (旧语义): course_sets=课程集, course_directories=目录, courses=课程.
+        New (当前语义):   courses=课程(一门课), course_chapters=章节, course_lessons=课节.
+        旧库可能缺 language / media_file_ids 等列，逐列判断后拷贝。
+        """
+        cursor = conn.cursor()
+
+        def table_exists(name: str) -> bool:
+            cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name=?", (name,))
+            return cursor.fetchone() is not None
+
+        def table_columns(name: str) -> set:
+            cursor.execute(f"PRAGMA table_info({name})")
+            return {row[1] for row in cursor.fetchall()}
+
+        # 旧 courses 表带 course_set_id 列，新 courses 表不带——据此区分新旧，避免重复迁移
+        has_legacy = (
+            table_exists("course_sets")
+            or table_exists("course_directories")
+            or (table_exists("courses") and "course_set_id" in table_columns("courses"))
+        )
+
+        if has_legacy:
+            # 1) 旧表改名为临时名，腾出新表名（SQLite 会把别处指向旧表的 FK 一并改写，
+            #    所以新表必须在改名之后创建，否则外键会错指到 legacy_* 表）
+            if table_exists("courses"):
+                cursor.execute("ALTER TABLE courses RENAME TO legacy_lessons")
+            if table_exists("course_sets"):
+                cursor.execute("ALTER TABLE course_sets RENAME TO legacy_courses")
+            if table_exists("course_directories"):
+                cursor.execute("ALTER TABLE course_directories RENAME TO legacy_chapters")
+
+        # 2) 创建新表（新库首次走到这里；旧库此时名字已腾出）
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS courses (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                introduction TEXT NOT NULL DEFAULT '',
+                language TEXT,
+                created_at TEXT NOT NULL
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS course_chapters (
+                id TEXT PRIMARY KEY,
+                course_id TEXT NOT NULL,
+                parent_id TEXT,
+                name TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE,
+                FOREIGN KEY (parent_id) REFERENCES course_chapters(id) ON DELETE CASCADE
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS course_lessons (
+                id TEXT PRIMARY KEY,
+                course_id TEXT NOT NULL,
+                chapter_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                introduction TEXT NOT NULL DEFAULT '',
+                media_file_id TEXT NOT NULL,
+                subtitle_file_id TEXT,
+                lyrics_file_id TEXT,
+                language TEXT,
+                created_at TEXT NOT NULL,
+                media_file_ids TEXT,
+                subtitle_file_ids TEXT,
+                lyrics_file_ids TEXT,
+                FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE,
+                FOREIGN KEY (chapter_id) REFERENCES course_chapters(id) ON DELETE CASCADE,
+                FOREIGN KEY (media_file_id) REFERENCES files(id) ON DELETE CASCADE,
+                FOREIGN KEY (subtitle_file_id) REFERENCES files(id) ON DELETE SET NULL,
+                FOREIGN KEY (lyrics_file_id) REFERENCES files(id) ON DELETE SET NULL
+            )
+        """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_course_chapters_course ON course_chapters(course_id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_course_chapters_parent ON course_chapters(parent_id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_course_lessons_course ON course_lessons(course_id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_course_lessons_chapter ON course_lessons(chapter_id)")
+
+        if not has_legacy:
+            return
+
+        # 3) 拷贝数据（id 原样保留，外键关系不变）
+        legacy_course_cols = table_columns("legacy_courses")
+        for row in cursor.execute("SELECT * FROM legacy_courses").fetchall():
+            lang = row["language"] if "language" in legacy_course_cols else None
+            cursor.execute(
+                "INSERT INTO courses (id, name, introduction, language, created_at) VALUES (?, ?, ?, ?, ?)",
+                (row["id"], row["name"], row["introduction"] or "", lang, row["created_at"]),
+            )
+        for row in cursor.execute("SELECT * FROM legacy_chapters").fetchall():
+            cursor.execute(
+                "INSERT INTO course_chapters (id, course_id, parent_id, name, created_at) VALUES (?, ?, ?, ?, ?)",
+                (row["id"], row["course_set_id"], row["parent_id"], row["name"], row["created_at"]),
+            )
+        legacy_lesson_cols = table_columns("legacy_lessons")
+        for row in cursor.execute("SELECT * FROM legacy_lessons").fetchall():
+            lang = row["language"] if "language" in legacy_lesson_cols else None
+            media_ids = _parse_file_id_list(
+                row["media_file_ids"] if "media_file_ids" in legacy_lesson_cols else None
+            )
+            if not media_ids and row["media_file_id"]:
+                media_ids = [row["media_file_id"]]
+            sub_ids = _parse_file_id_list(
+                row["subtitle_file_ids"] if "subtitle_file_ids" in legacy_lesson_cols else None
+            )
+            if not sub_ids and row["subtitle_file_id"]:
+                sub_ids = [row["subtitle_file_id"]]
+            lyr_ids = _parse_file_id_list(
+                row["lyrics_file_ids"] if "lyrics_file_ids" in legacy_lesson_cols else None
+            )
+            if not lyr_ids and row["lyrics_file_id"]:
+                lyr_ids = [row["lyrics_file_id"]]
+            cursor.execute(
+                """INSERT INTO course_lessons (id, course_id, chapter_id, name, introduction,
+                   media_file_id, subtitle_file_id, lyrics_file_id, language, created_at,
+                   media_file_ids, subtitle_file_ids, lyrics_file_ids)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    row["id"],
+                    row["course_set_id"],
+                    row["directory_id"],
+                    row["name"],
+                    row["introduction"] or "",
+                    row["media_file_id"],
+                    row["subtitle_file_id"],
+                    row["lyrics_file_id"],
+                    lang,
+                    row["created_at"],
+                    json.dumps(media_ids),
+                    json.dumps(sub_ids),
+                    json.dumps(lyr_ids),
+                ),
+            )
+
+        # 4) interpretation_items: course_id -> lesson_id（id 原样拷贝，外键继续有效）
+        if table_exists("interpretation_items") and "course_id" in table_columns("interpretation_items"):
+            cursor.execute("""
+                CREATE TABLE interpretation_items_new (
+                    id TEXT PRIMARY KEY,
+                    lesson_id TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    sentence_index INTEGER,
+                    sentence_text TEXT,
+                    start_time REAL,
+                    question TEXT NOT NULL DEFAULT '',
+                    answer TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (lesson_id) REFERENCES course_lessons(id) ON DELETE CASCADE
+                )
+            """)
+            cursor.execute("""
+                INSERT INTO interpretation_items_new (id, lesson_id, category, sentence_index, sentence_text, start_time, question, answer, created_at)
+                SELECT id, course_id, category, sentence_index, sentence_text, start_time, question, answer, created_at
+                FROM interpretation_items WHERE course_id IS NOT NULL AND course_id != ''
+            """)
+            cursor.execute("DROP TABLE interpretation_items")
+            cursor.execute("ALTER TABLE interpretation_items_new RENAME TO interpretation_items")
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_interpretation_items_lesson ON interpretation_items(lesson_id)"
+            )
+            print("Renamed interpretation_items.course_id to lesson_id")
+
+        # 5) 清理旧表（先子后父：legacy_lessons/legacy_chapters 的外键指向 legacy_courses，
+        #    父表先删会让后续 DROP 触发外键动作时找不到目标表）
+        for legacy in ("legacy_lessons", "legacy_chapters", "legacy_courses"):
+            if table_exists(legacy):
+                cursor.execute(f"DROP TABLE {legacy}")
+        print("Renamed course tables: course_sets/course_directories/courses -> courses/course_chapters/course_lessons")
+
     def _migrate_interpretation_to_course(self, conn: sqlite3.Connection):
-        """Migrate interpretation from session-based to course-based: one interpretation_items with course_id, question, category, answer; drop sessions and qa table."""
+        """Migrate interpretation from session-based to lesson-based: one interpretation_items with lesson_id, question, category, answer; drop sessions and qa table."""
         cursor = conn.cursor()
         cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='interpretation_sessions'")
         if not cursor.fetchone():
@@ -543,7 +653,7 @@ class DatabaseManager:
                 cursor.execute("""
                     CREATE TABLE interpretation_items (
                         id TEXT PRIMARY KEY,
-                        course_id TEXT NOT NULL,
+                        lesson_id TEXT NOT NULL,
                         category TEXT NOT NULL,
                         sentence_index INTEGER,
                         sentence_text TEXT,
@@ -551,27 +661,26 @@ class DatabaseManager:
                         question TEXT NOT NULL DEFAULT '',
                         answer TEXT NOT NULL DEFAULT '',
                         created_at TEXT NOT NULL,
-                        FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
+                        FOREIGN KEY (lesson_id) REFERENCES course_lessons(id) ON DELETE CASCADE
                     )
                 """)
                 cursor.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_interpretation_items_course ON interpretation_items(course_id)"
+                    "CREATE INDEX IF NOT EXISTS idx_interpretation_items_lesson ON interpretation_items(lesson_id)"
                 )
             return
         cursor.execute("PRAGMA table_info(interpretation_items)")
         interp_cols = {row[1] for row in cursor.fetchall()}
-        if "course_id" in interp_cols:
+        if "lesson_id" in interp_cols:
             return  # already migrated
-        for col, typ in [
-            ("course_id", "TEXT"),
-            ("question", "TEXT DEFAULT ''"),
-            ("category", "TEXT DEFAULT 'interpretation'"),
-            ("answer", "TEXT DEFAULT ''"),
-        ]:
+        for col in ("lesson_id", "question", "category", "answer"):
             if col not in interp_cols:
                 cursor.execute(f"ALTER TABLE interpretation_items ADD COLUMN {col} TEXT DEFAULT ''")
+        # 旧库的列名不统一：有 prompt_sent/interpretation_text，也有只有 session_id 的空壳表，
+        # 缺列时按空串回填，避免全新库首次启动就因引用不存在的列而失败。
+        question_src = "COALESCE(prompt_sent, '')" if "prompt_sent" in interp_cols else "''"
+        answer_src = "COALESCE(interpretation_text, '')" if "interpretation_text" in interp_cols else "''"
         cursor.execute(
-            "UPDATE interpretation_items SET question = COALESCE(prompt_sent, ''), category = 'interpretation', answer = COALESCE(interpretation_text, '')"
+            f"UPDATE interpretation_items SET question = {question_src}, category = 'interpretation', answer = {answer_src}"
         )
         import uuid as _uuid
         from datetime import datetime
@@ -588,7 +697,7 @@ class DatabaseManager:
             cursor.execute("""
                 CREATE TABLE interpretation_items_new (
                     id TEXT PRIMARY KEY,
-                    course_id TEXT NOT NULL,
+                    lesson_id TEXT NOT NULL,
                     category TEXT NOT NULL,
                     sentence_index INTEGER,
                     sentence_text TEXT,
@@ -596,27 +705,27 @@ class DatabaseManager:
                     question TEXT NOT NULL DEFAULT '',
                     answer TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
-                    FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
+                    FOREIGN KEY (lesson_id) REFERENCES course_lessons(id) ON DELETE CASCADE
                 )
             """)
             cursor.execute("DROP TABLE interpretation_items")
             cursor.execute("ALTER TABLE interpretation_items_new RENAME TO interpretation_items")
             cursor.execute(
-                "CREATE INDEX IF NOT EXISTS idx_interpretation_items_course ON interpretation_items(course_id)"
+                "CREATE INDEX IF NOT EXISTS idx_interpretation_items_lesson ON interpretation_items(lesson_id)"
             )
             cursor.execute("DROP TABLE IF EXISTS interpretation_qa")
             cursor.execute("DROP TABLE IF EXISTS interpretation_sessions")
-            print("Migrated interpretation to course-based schema (no sessions)")
+            print("Migrated interpretation to lesson-based schema (no sessions)")
             return
         cs_id = str(_uuid.uuid4())
         cursor.execute(
-            "INSERT INTO course_sets (id, name, introduction, created_at) VALUES (?, ?, ?, ?)",
-            (cs_id, "导入课程集", "", now),
+            "INSERT INTO courses (id, name, introduction, language, created_at) VALUES (?, ?, ?, ?, ?)",
+            (cs_id, "导入课程", "", None, now),
         )
         dir_id = str(_uuid.uuid4())
         cursor.execute(
-            "INSERT INTO course_directories (id, course_set_id, parent_id, name, created_at) VALUES (?, ?, NULL, ?, ?)",
-            (dir_id, cs_id, "默认", now),
+            "INSERT INTO course_chapters (id, course_id, parent_id, name, created_at) VALUES (?, ?, NULL, ?, ?)",
+            (dir_id, cs_id, "默认章节", now),
         )
         for row in sessions_rows:
             sid, media_id, sub_id, lyr_id, bg = (
@@ -626,16 +735,32 @@ class DatabaseManager:
                 row["lyrics_file_id"],
                 row["background_text"] or "",
             )
-            cid = str(_uuid.uuid4())
+            cid = str(_uid.uuid4())
             cursor.execute(
-                """INSERT INTO courses (id, course_set_id, directory_id, name, introduction, media_file_id, subtitle_file_id, lyrics_file_id, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (cid, cs_id, dir_id, "导入课程", bg, media_id, sub_id, lyr_id, now),
+                """INSERT INTO course_lessons (id, course_id, chapter_id, name, introduction,
+                   media_file_id, subtitle_file_id, lyrics_file_id, language, created_at,
+                   media_file_ids, subtitle_file_ids, lyrics_file_ids)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    cid,
+                    cs_id,
+                    dir_id,
+                    "导入课节",
+                    bg,
+                    media_id,
+                    sub_id,
+                    lyr_id,
+                    None,
+                    now,
+                    json.dumps([media_id] if media_id else []),
+                    json.dumps([sub_id] if sub_id else []),
+                    json.dumps([lyr_id] if lyr_id else []),
+                ),
             )
             session_to_course[sid] = cid
         for sid, cid in session_to_course.items():
             cursor.execute(
-                "UPDATE interpretation_items SET course_id = ?, question = COALESCE(prompt_sent, ''), category = 'interpretation', answer = COALESCE(interpretation_text, '') WHERE session_id = ?",
+                "UPDATE interpretation_items SET lesson_id = ?, question = COALESCE(prompt_sent, ''), category = 'interpretation', answer = COALESCE(interpretation_text, '') WHERE session_id = ?",
                 (cid, sid),
             )
         cursor.execute("SELECT id, session_id, sentence_index, question, answer, created_at FROM interpretation_qa")
@@ -653,14 +778,14 @@ class DatabaseManager:
                 continue
             new_id = str(_uuid.uuid4())
             cursor.execute(
-                """INSERT INTO interpretation_items (id, session_id, sentence_index, sentence_text, start_time, interpretation_text, prompt_sent, created_at, course_id, question, category, answer)
+                """INSERT INTO interpretation_items (id, session_id, sentence_index, sentence_text, start_time, interpretation_text, prompt_sent, created_at, lesson_id, question, category, answer)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (new_id, sess_id, sent_idx, "", 0.0, "", "", created, cid, q or "", "qa", a or ""),
             )
         cursor.execute("""
             CREATE TABLE interpretation_items_new (
                 id TEXT PRIMARY KEY,
-                course_id TEXT NOT NULL,
+                lesson_id TEXT NOT NULL,
                 category TEXT NOT NULL,
                 sentence_index INTEGER,
                 sentence_text TEXT,
@@ -668,20 +793,20 @@ class DatabaseManager:
                 question TEXT NOT NULL DEFAULT '',
                 answer TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
-                FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
+                FOREIGN KEY (lesson_id) REFERENCES course_lessons(id) ON DELETE CASCADE
             )
         """)
         cursor.execute("""
-            INSERT INTO interpretation_items_new (id, course_id, category, sentence_index, sentence_text, start_time, question, answer, created_at)
-            SELECT id, course_id, category, sentence_index, sentence_text, start_time, question, answer, created_at
-            FROM interpretation_items WHERE course_id IS NOT NULL AND course_id != ''
+            INSERT INTO interpretation_items_new (id, lesson_id, category, sentence_index, sentence_text, start_time, question, answer, created_at)
+            SELECT id, lesson_id, category, sentence_index, sentence_text, start_time, question, answer, created_at
+            FROM interpretation_items WHERE lesson_id IS NOT NULL AND lesson_id != ''
         """)
         cursor.execute("DROP TABLE interpretation_items")
         cursor.execute("ALTER TABLE interpretation_items_new RENAME TO interpretation_items")
-        cursor.execute("CREATE INDEX IF NOT EXISTS idx_interpretation_items_course ON interpretation_items(course_id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_interpretation_items_lesson ON interpretation_items(lesson_id)")
         cursor.execute("DROP TABLE IF EXISTS interpretation_qa")
         cursor.execute("DROP TABLE IF EXISTS interpretation_sessions")
-        print("Migrated interpretation to course-based schema")
+        print("Migrated interpretation to lesson-based schema")
 
     def _migrate_from_old_schema(self, conn: sqlite3.Connection):
         """Migrate from old schema with records table."""
@@ -2499,7 +2624,7 @@ class DatabaseManager:
 
     def add_interpretation_item(
         self,
-        course_id: str,
+        lesson_id: str,
         category: str,
         question: str,
         answer: str,
@@ -2513,11 +2638,11 @@ class DatabaseManager:
         conn = self._get_conn()
         cursor = conn.cursor()
         cursor.execute(
-            """INSERT INTO interpretation_items (id, course_id, category, sentence_index, sentence_text, start_time, question, answer, created_at)
+            """INSERT INTO interpretation_items (id, lesson_id, category, sentence_index, sentence_text, start_time, question, answer, created_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 uid,
-                course_id,
+                lesson_id,
                 category,
                 sentence_index,
                 sentence_text or "",
@@ -2531,7 +2656,7 @@ class DatabaseManager:
         conn.close()
         return InterpretationItemRecord(
             id=uid,
-            course_id=course_id,
+            lesson_id=lesson_id,
             category=category,
             sentence_index=sentence_index,
             sentence_text=sentence_text or "",
@@ -2541,22 +2666,22 @@ class DatabaseManager:
             created_at=created,
         )
 
-    def list_interpretation_items(self, course_id: str) -> List[InterpretationItemRecord]:
-        """List interpretation items for a course (interpretation + qa), ordered by sentence_index, start_time, created_at."""
+    def list_interpretation_items(self, lesson_id: str) -> List[InterpretationItemRecord]:
+        """List interpretation items for a lesson (interpretation + qa), ordered by sentence_index, start_time, created_at."""
         conn = self._get_conn()
         cursor = conn.cursor()
         cursor.execute(
-            """SELECT id, course_id, category, sentence_index, sentence_text, start_time, question, answer, created_at
-               FROM interpretation_items WHERE course_id = ?
+            """SELECT id, lesson_id, category, sentence_index, sentence_text, start_time, question, answer, created_at
+               FROM interpretation_items WHERE lesson_id = ?
                ORDER BY COALESCE(sentence_index, 999999), COALESCE(start_time, 0), created_at""",
-            (course_id,),
+            (lesson_id,),
         )
         rows = cursor.fetchall()
         conn.close()
         return [
             InterpretationItemRecord(
                 id=r["id"],
-                course_id=r["course_id"],
+                lesson_id=r["lesson_id"],
                 category=r["category"],
                 sentence_index=r["sentence_index"],
                 sentence_text=r["sentence_text"] or "",
@@ -2570,7 +2695,7 @@ class DatabaseManager:
 
     def update_interpretation_item(
         self,
-        course_id: str,
+        lesson_id: str,
         item_id: str,
         question: Optional[str] = None,
         answer: Optional[str] = None,
@@ -2580,19 +2705,19 @@ class DatabaseManager:
         cursor = conn.cursor()
         if question is not None:
             cursor.execute(
-                "UPDATE interpretation_items SET question = ? WHERE id = ? AND course_id = ?",
-                (question, item_id, course_id),
+                "UPDATE interpretation_items SET question = ? WHERE id = ? AND lesson_id = ?",
+                (question, item_id, lesson_id),
             )
         if answer is not None:
             cursor.execute(
-                "UPDATE interpretation_items SET answer = ? WHERE id = ? AND course_id = ?",
-                (answer, item_id, course_id),
+                "UPDATE interpretation_items SET answer = ? WHERE id = ? AND lesson_id = ?",
+                (answer, item_id, lesson_id),
             )
         conn.commit()
         cursor.execute(
-            """SELECT id, course_id, category, sentence_index, sentence_text, start_time, question, answer, created_at
-               FROM interpretation_items WHERE id = ? AND course_id = ?""",
-            (item_id, course_id),
+            """SELECT id, lesson_id, category, sentence_index, sentence_text, start_time, question, answer, created_at
+               FROM interpretation_items WHERE id = ? AND lesson_id = ?""",
+            (item_id, lesson_id),
         )
         row = cursor.fetchone()
         conn.close()
@@ -2600,7 +2725,7 @@ class DatabaseManager:
             return None
         return InterpretationItemRecord(
             id=row["id"],
-            course_id=row["course_id"],
+            lesson_id=row["lesson_id"],
             category=row["category"],
             sentence_index=row["sentence_index"],
             sentence_text=row["sentence_text"] or "",
@@ -2610,52 +2735,56 @@ class DatabaseManager:
             created_at=row["created_at"] or "",
         )
 
-    def delete_interpretation_item(self, course_id: str, item_id: str) -> bool:
+    def delete_interpretation_item(self, lesson_id: str, item_id: str) -> bool:
         """Delete interpretation item by id. Returns True if deleted."""
         conn = self._get_conn()
         cursor = conn.cursor()
-        cursor.execute("DELETE FROM interpretation_items WHERE id = ? AND course_id = ?", (item_id, course_id))
+        cursor.execute(
+            "DELETE FROM interpretation_items WHERE id = ? AND lesson_id = ?", (item_id, lesson_id)
+        )
         deleted = cursor.rowcount > 0
         conn.commit()
         conn.close()
         return deleted
 
-    def delete_interpretation_items_by_sentence(self, course_id: str, sentence_index: int) -> None:
+    def delete_interpretation_items_by_sentence(self, lesson_id: str, sentence_index: int) -> None:
         """Delete all interpretation items for a given sentence (e.g. before regenerating)."""
         conn = self._get_conn()
         cursor = conn.cursor()
         cursor.execute(
-            "DELETE FROM interpretation_items WHERE course_id = ? AND sentence_index = ?",
-            (course_id, sentence_index),
+            "DELETE FROM interpretation_items WHERE lesson_id = ? AND sentence_index = ?",
+            (lesson_id, sentence_index),
         )
         conn.commit()
         conn.close()
 
-    # ---------- Course system ----------
+    # ---------- 课程系统：课程（一门课）/ 章节 / 课节 ----------
 
-    def add_course_set(self, name: str, introduction: str = "") -> CourseSetRecord:
-        """Create a course set."""
+    def add_course(self, name: str, introduction: str = "", language: Optional[str] = None) -> CourseRecord:
+        """Create a course (一门课)."""
         uid = str(uuid.uuid4())
         created = datetime.now(timezone.utc).isoformat()
         conn = self._get_conn()
         cursor = conn.cursor()
         cursor.execute(
-            "INSERT INTO course_sets (id, name, introduction, created_at) VALUES (?, ?, ?, ?)",
-            (uid, name, introduction or "", created),
+            "INSERT INTO courses (id, name, introduction, language, created_at) VALUES (?, ?, ?, ?, ?)",
+            (uid, name, introduction or "", language or None, created),
         )
         conn.commit()
         conn.close()
-        return CourseSetRecord(id=uid, name=name, introduction=introduction or "", created_at=created)
+        return CourseRecord(
+            id=uid, name=name, introduction=introduction or "", created_at=created, language=language or None
+        )
 
-    def list_course_sets(
+    def list_courses(
         self,
         search: Optional[str] = None,
         limit: Optional[int] = None,
         offset: Optional[int] = None,
         sort_by: str = "created_at",
         sort_order: str = "desc",
-    ) -> List[CourseSetRecord]:
-        """List course sets with optional keyword search and pagination.
+    ) -> List[CourseRecord]:
+        """List courses with optional keyword search and pagination.
 
         Args:
             search: Keyword matched against name and introduction (LIKE %search%)
@@ -2681,7 +2810,7 @@ class DatabaseManager:
 
         # id 参与排序是为了让同名字/同秒创建的记录顺序稳定，分页时不会重复或漏项
         sql = (
-            f"SELECT id, name, introduction, created_at FROM course_sets {where} "
+            f"SELECT id, name, introduction, language, created_at FROM courses {where} "
             f"ORDER BY {sort_column} {sort_direction}, id {sort_direction}"
         )
         if limit is not None:
@@ -2691,138 +2820,147 @@ class DatabaseManager:
         rows = cursor.fetchall()
         conn.close()
         return [
-            CourseSetRecord(
+            CourseRecord(
                 id=r["id"],
                 name=r["name"],
                 introduction=r["introduction"] or "",
+                language=r["language"],
                 created_at=r["created_at"] or "",
             )
             for r in rows
         ]
 
-    def count_course_sets(self, search: Optional[str] = None) -> int:
-        """Count course sets, with the same keyword filter as list_course_sets."""
+    def count_courses(self, search: Optional[str] = None) -> int:
+        """Count courses, with the same keyword filter as list_courses."""
         conn = self._get_conn()
         cursor = conn.cursor()
         if search and search.strip():
             keyword = f"%{search.strip()}%"
             cursor.execute(
-                "SELECT COUNT(*) FROM course_sets WHERE name LIKE ? OR introduction LIKE ?",
+                "SELECT COUNT(*) FROM courses WHERE name LIKE ? OR introduction LIKE ?",
                 (keyword, keyword),
             )
         else:
-            cursor.execute("SELECT COUNT(*) FROM course_sets")
+            cursor.execute("SELECT COUNT(*) FROM courses")
         count = cursor.fetchone()[0]
         conn.close()
         return count
 
-    def get_course_set(self, course_set_id: str) -> Optional[CourseSetRecord]:
-        """Get course set by id."""
+    def get_course(self, course_id: str) -> Optional[CourseRecord]:
+        """Get course by id."""
         conn = self._get_conn()
         cursor = conn.cursor()
         cursor.execute(
-            "SELECT id, name, introduction, created_at FROM course_sets WHERE id = ?",
-            (course_set_id,),
+            "SELECT id, name, introduction, language, created_at FROM courses WHERE id = ?",
+            (course_id,),
         )
         row = cursor.fetchone()
         conn.close()
         if not row:
             return None
-        return CourseSetRecord(
+        return CourseRecord(
             id=row["id"],
             name=row["name"],
             introduction=row["introduction"] or "",
+            language=row["language"],
             created_at=row["created_at"] or "",
         )
 
-    def update_course_set(
-        self, course_set_id: str, name: Optional[str] = None, introduction: Optional[str] = None
-    ) -> Optional[CourseSetRecord]:
-        """Update course set. Only non-None fields are updated."""
+    def update_course(
+        self,
+        course_id: str,
+        name: Optional[str] = None,
+        introduction: Optional[str] = None,
+        language: Optional[str] = None,
+    ) -> Optional[CourseRecord]:
+        """Update course. Only non-None fields are updated."""
         conn = self._get_conn()
         cursor = conn.cursor()
         if name is not None:
-            cursor.execute("UPDATE course_sets SET name = ? WHERE id = ?", (name, course_set_id))
+            cursor.execute("UPDATE courses SET name = ? WHERE id = ?", (name, course_id))
         if introduction is not None:
             cursor.execute(
-                "UPDATE course_sets SET introduction = ? WHERE id = ?",
-                (introduction, course_set_id),
+                "UPDATE courses SET introduction = ? WHERE id = ?",
+                (introduction, course_id),
             )
+        if language is not None:
+            cursor.execute("UPDATE courses SET language = ? WHERE id = ?", (language, course_id))
         conn.commit()
         cursor.execute(
-            "SELECT id, name, introduction, created_at FROM course_sets WHERE id = ?",
-            (course_set_id,),
+            "SELECT id, name, introduction, language, created_at FROM courses WHERE id = ?",
+            (course_id,),
         )
         row = cursor.fetchone()
         conn.close()
         if not row:
             return None
-        return CourseSetRecord(
+        return CourseRecord(
             id=row["id"],
             name=row["name"],
             introduction=row["introduction"] or "",
+            language=row["language"],
             created_at=row["created_at"] or "",
         )
 
-    def delete_course_set(self, course_set_id: str) -> bool:
-        """Delete course set. Returns True if deleted."""
+    def delete_course(self, course_id: str) -> bool:
+        """Delete course. Returns True if deleted."""
         conn = self._get_conn()
         cursor = conn.cursor()
-        cursor.execute("DELETE FROM course_sets WHERE id = ?", (course_set_id,))
+        cursor.execute("DELETE FROM courses WHERE id = ?", (course_id,))
         deleted = cursor.rowcount > 0
         conn.commit()
         conn.close()
         return deleted
 
-    def add_course_directory(
-        self, course_set_id: str, name: str, parent_id: Optional[str] = None
-    ) -> CourseDirectoryRecord:
-        """Create a course directory (root if parent_id is None)."""
+    def add_course_chapter(
+        self, course_id: str, name: str, parent_id: Optional[str] = None
+    ) -> CourseChapterRecord:
+        """Create a chapter under a course (root if parent_id is None)."""
         uid = str(uuid.uuid4())
         created = datetime.now(timezone.utc).isoformat()
         conn = self._get_conn()
         cursor = conn.cursor()
         cursor.execute(
-            """INSERT INTO course_directories (id, course_set_id, parent_id, name, created_at)
+            """INSERT INTO course_chapters (id, course_id, parent_id, name, created_at)
                VALUES (?, ?, ?, ?, ?)""",
-            (uid, course_set_id, parent_id, name, created),
+            (uid, course_id, parent_id, name, created),
         )
         conn.commit()
         conn.close()
-        return CourseDirectoryRecord(
+        return CourseChapterRecord(
             id=uid,
-            course_set_id=course_set_id,
+            course_id=course_id,
             parent_id=parent_id,
             name=name,
             created_at=created,
         )
 
-    def list_course_directories(
-        self, course_set_id: str, parent_id: Optional[str] = None
-    ) -> List[CourseDirectoryRecord]:
-        """List direct children of a directory (or roots if parent_id is None)."""
+    def list_course_chapters(
+        self, course_id: str, parent_id: Optional[str] = None
+    ) -> List[CourseChapterRecord]:
+        """List direct children of a chapter (or roots if parent_id is None)."""
         conn = self._get_conn()
         cursor = conn.cursor()
         if parent_id is None:
             cursor.execute(
-                """SELECT id, course_set_id, parent_id, name, created_at
-                   FROM course_directories WHERE course_set_id = ? AND parent_id IS NULL
+                """SELECT id, course_id, parent_id, name, created_at
+                   FROM course_chapters WHERE course_id = ? AND parent_id IS NULL
                    ORDER BY name""",
-                (course_set_id,),
+                (course_id,),
             )
         else:
             cursor.execute(
-                """SELECT id, course_set_id, parent_id, name, created_at
-                   FROM course_directories WHERE course_set_id = ? AND parent_id = ?
+                """SELECT id, course_id, parent_id, name, created_at
+                   FROM course_chapters WHERE course_id = ? AND parent_id = ?
                    ORDER BY name""",
-                (course_set_id, parent_id),
+                (course_id, parent_id),
             )
         rows = cursor.fetchall()
         conn.close()
         return [
-            CourseDirectoryRecord(
+            CourseChapterRecord(
                 id=r["id"],
-                course_set_id=r["course_set_id"],
+                course_id=r["course_id"],
                 parent_id=r["parent_id"],
                 name=r["name"],
                 created_at=r["created_at"] or "",
@@ -2830,14 +2968,14 @@ class DatabaseManager:
             for r in rows
         ]
 
-    def get_course_directory_tree(self, course_set_id: str) -> List[dict]:
-        """Get full directory tree for a course set as nested dicts with 'id', 'name', 'children'."""
+    def get_course_chapter_tree(self, course_id: str) -> List[dict]:
+        """Get full chapter tree for a course as nested dicts with 'id', 'name', 'children'."""
         conn = self._get_conn()
         cursor = conn.cursor()
         cursor.execute(
-            """SELECT id, course_set_id, parent_id, name, created_at
-               FROM course_directories WHERE course_set_id = ? ORDER BY name""",
-            (course_set_id,),
+            """SELECT id, course_id, parent_id, name, created_at
+               FROM course_chapters WHERE course_id = ? ORDER BY name""",
+            (course_id,),
         )
         rows = cursor.fetchall()
         conn.close()
@@ -2860,85 +2998,86 @@ class DatabaseManager:
 
         return build(None)
 
-    def get_course_directory(self, directory_id: str) -> Optional[CourseDirectoryRecord]:
-        """Get course directory by id."""
+    def get_course_chapter(self, chapter_id: str) -> Optional[CourseChapterRecord]:
+        """Get course chapter by id."""
         conn = self._get_conn()
         cursor = conn.cursor()
         cursor.execute(
-            "SELECT id, course_set_id, parent_id, name, created_at FROM course_directories WHERE id = ?",
-            (directory_id,),
+            "SELECT id, course_id, parent_id, name, created_at FROM course_chapters WHERE id = ?",
+            (chapter_id,),
         )
         row = cursor.fetchone()
         conn.close()
         if not row:
             return None
-        return CourseDirectoryRecord(
+        return CourseChapterRecord(
             id=row["id"],
-            course_set_id=row["course_set_id"],
+            course_id=row["course_id"],
             parent_id=row["parent_id"],
             name=row["name"],
             created_at=row["created_at"] or "",
         )
 
-    def update_course_directory(
-        self, directory_id: str, name: Optional[str] = None, parent_id: Optional[str] = None
-    ) -> Optional[CourseDirectoryRecord]:
-        """Update course directory."""
+    def update_course_chapter(
+        self, chapter_id: str, name: Optional[str] = None, parent_id: Optional[str] = None
+    ) -> Optional[CourseChapterRecord]:
+        """Update course chapter."""
         conn = self._get_conn()
         cursor = conn.cursor()
         if name is not None:
-            cursor.execute("UPDATE course_directories SET name = ? WHERE id = ?", (name, directory_id))
+            cursor.execute("UPDATE course_chapters SET name = ? WHERE id = ?", (name, chapter_id))
         if parent_id is not None:
             cursor.execute(
-                "UPDATE course_directories SET parent_id = ? WHERE id = ?",
-                (parent_id, directory_id),
+                "UPDATE course_chapters SET parent_id = ? WHERE id = ?",
+                (parent_id, chapter_id),
             )
         conn.commit()
         cursor.execute(
-            "SELECT id, course_set_id, parent_id, name, created_at FROM course_directories WHERE id = ?",
-            (directory_id,),
+            "SELECT id, course_id, parent_id, name, created_at FROM course_chapters WHERE id = ?",
+            (chapter_id,),
         )
         row = cursor.fetchone()
         conn.close()
         if not row:
             return None
-        return CourseDirectoryRecord(
+        return CourseChapterRecord(
             id=row["id"],
-            course_set_id=row["course_set_id"],
+            course_id=row["course_id"],
             parent_id=row["parent_id"],
             name=row["name"],
             created_at=row["created_at"] or "",
         )
 
-    def delete_course_directory(self, directory_id: str) -> bool:
-        """Delete course directory. Fails if it has courses (or we cascade - plan says check). Prefer: only allow delete if no courses in this dir."""
+    def delete_course_chapter(self, chapter_id: str) -> bool:
+        """Delete course chapter. Fails if it still has lessons or child chapters."""
         conn = self._get_conn()
         cursor = conn.cursor()
-        cursor.execute("SELECT 1 FROM courses WHERE directory_id = ? LIMIT 1", (directory_id,))
+        cursor.execute("SELECT 1 FROM course_lessons WHERE chapter_id = ? LIMIT 1", (chapter_id,))
         if cursor.fetchone():
             conn.close()
-            return False  # has courses
-        cursor.execute("SELECT 1 FROM course_directories WHERE parent_id = ? LIMIT 1", (directory_id,))
+            return False  # has lessons
+        cursor.execute("SELECT 1 FROM course_chapters WHERE parent_id = ? LIMIT 1", (chapter_id,))
         if cursor.fetchone():
             conn.close()
             return False  # has children
-        cursor.execute("DELETE FROM course_directories WHERE id = ?", (directory_id,))
+        cursor.execute("DELETE FROM course_chapters WHERE id = ?", (chapter_id,))
         deleted = cursor.rowcount > 0
         conn.commit()
         conn.close()
         return deleted
 
-    def add_course(
+    def add_course_lesson(
         self,
-        course_set_id: str,
-        directory_id: str,
+        course_id: str,
+        chapter_id: str,
         name: str,
         introduction: str,
         media_file_ids: List[str],
         subtitle_file_ids: Optional[List[str]] = None,
         lyrics_file_ids: Optional[List[str]] = None,
-    ) -> CourseRecord:
-        """Create a course. At least one media_file_id required; subtitle_file_ids (video) or lyrics_file_ids (audio) optional."""
+        language: Optional[str] = None,
+    ) -> LessonRecord:
+        """Create a lesson under a course. At least one media_file_id required; subtitle_file_ids (video) or lyrics_file_ids (audio) optional."""
         if not media_file_ids:
             raise ValueError("media_file_ids must contain at least one file id")
         sub_ids = subtitle_file_ids or []
@@ -2951,19 +3090,20 @@ class DatabaseManager:
         conn = self._get_conn()
         cursor = conn.cursor()
         cursor.execute(
-            """INSERT INTO courses (id, course_set_id, directory_id, name, introduction,
-               media_file_id, subtitle_file_id, lyrics_file_id, created_at,
+            """INSERT INTO course_lessons (id, course_id, chapter_id, name, introduction,
+               media_file_id, subtitle_file_id, lyrics_file_id, language, created_at,
                media_file_ids, subtitle_file_ids, lyrics_file_ids)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 uid,
-                course_set_id,
-                directory_id,
+                course_id,
+                chapter_id,
                 name,
                 introduction or "",
                 media_id_first,
                 sub_id_first,
                 lyr_id_first,
+                language or None,
                 created,
                 json.dumps(media_file_ids),
                 json.dumps(sub_ids),
@@ -2972,10 +3112,10 @@ class DatabaseManager:
         )
         conn.commit()
         conn.close()
-        return CourseRecord(
+        return LessonRecord(
             id=uid,
-            course_set_id=course_set_id,
-            directory_id=directory_id,
+            course_id=course_id,
+            chapter_id=chapter_id,
             name=name,
             introduction=introduction or "",
             media_file_id=media_id_first,
@@ -2985,23 +3125,24 @@ class DatabaseManager:
             subtitle_file_ids=sub_ids,
             lyrics_file_ids=lyr_ids,
             created_at=created,
+            language=language or None,
         )
 
     @staticmethod
-    def _course_where(
-        course_set_id: Optional[str] = None,
-        directory_id: Optional[str] = None,
+    def _lesson_where(
+        course_id: Optional[str] = None,
+        chapter_id: Optional[str] = None,
         search: Optional[str] = None,
     ) -> Tuple[str, list]:
-        """Build the WHERE clause shared by course list/count queries."""
+        """Build the WHERE clause shared by lesson list/count queries."""
         conditions: List[str] = []
         params: list = []
-        if course_set_id:
-            conditions.append("course_set_id = ?")
-            params.append(course_set_id)
-        if directory_id:
-            conditions.append("directory_id = ?")
-            params.append(directory_id)
+        if course_id:
+            conditions.append("course_id = ?")
+            params.append(course_id)
+        if chapter_id:
+            conditions.append("chapter_id = ?")
+            params.append(chapter_id)
         if search and search.strip():
             keyword = f"%{search.strip()}%"
             conditions.append("(name LIKE ? OR introduction LIKE ?)")
@@ -3009,17 +3150,17 @@ class DatabaseManager:
         where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
         return where, params
 
-    def list_courses(
+    def list_course_lessons(
         self,
-        course_set_id: Optional[str] = None,
-        directory_id: Optional[str] = None,
+        course_id: Optional[str] = None,
+        chapter_id: Optional[str] = None,
         search: Optional[str] = None,
         limit: Optional[int] = None,
         offset: Optional[int] = None,
         sort_by: str = "created_at",
         sort_order: str = "desc",
-    ) -> List[CourseRecord]:
-        """List courses, optionally filtered by course_set_id / directory_id.
+    ) -> List[LessonRecord]:
+        """List lessons, optionally filtered by course_id / chapter_id.
 
         Args:
             search: Keyword matched against name and introduction (LIKE %search%)
@@ -3030,10 +3171,10 @@ class DatabaseManager:
         """
         conn = self._get_conn()
         cursor = conn.cursor()
-        cols = "id, course_set_id, directory_id, name, introduction, media_file_id, subtitle_file_id, lyrics_file_id, created_at"
+        cols = "id, course_id, chapter_id, name, introduction, media_file_id, subtitle_file_id, lyrics_file_id, language, created_at"
         extra = ", media_file_ids, subtitle_file_ids, lyrics_file_ids"
 
-        where, params = self._course_where(course_set_id, directory_id, search)
+        where, params = self._lesson_where(course_id, chapter_id, search)
 
         # Validate sort field to prevent SQL injection
         valid_sort_fields = {"created_at": "created_at", "name": "name"}
@@ -3042,7 +3183,7 @@ class DatabaseManager:
 
         # id 参与排序是为了让同秒创建/同名的记录顺序稳定，分页时不会重复或漏项
         sql = (
-            f"SELECT {cols}{extra} FROM courses {where} "
+            f"SELECT {cols}{extra} FROM course_lessons {where} "
             f"ORDER BY {sort_column} {sort_direction}, id {sort_direction}"
         )
         if limit is not None:
@@ -3051,107 +3192,112 @@ class DatabaseManager:
         cursor.execute(sql, params)
         rows = cursor.fetchall()
         conn.close()
-        return [_row_to_course_record(r) for r in rows]
+        return [_row_to_lesson_record(r) for r in rows]
 
-    def count_courses(
+    def count_course_lessons(
         self,
-        course_set_id: Optional[str] = None,
-        directory_id: Optional[str] = None,
+        course_id: Optional[str] = None,
+        chapter_id: Optional[str] = None,
         search: Optional[str] = None,
     ) -> int:
-        """Count courses with the same filters as list_courses."""
+        """Count lessons with the same filters as list_course_lessons."""
         conn = self._get_conn()
         cursor = conn.cursor()
-        where, params = self._course_where(course_set_id, directory_id, search)
-        cursor.execute(f"SELECT COUNT(*) FROM courses {where}", params)
+        where, params = self._lesson_where(course_id, chapter_id, search)
+        cursor.execute(f"SELECT COUNT(*) FROM course_lessons {where}", params)
         count = cursor.fetchone()[0]
         conn.close()
         return count
 
-    def get_course(self, course_id: str) -> Optional[CourseRecord]:
-        """Get course by id."""
+    def get_course_lesson(self, lesson_id: str) -> Optional[LessonRecord]:
+        """Get lesson by id."""
         conn = self._get_conn()
         cursor = conn.cursor()
         cursor.execute(
-            """SELECT id, course_set_id, directory_id, name, introduction,
-               media_file_id, subtitle_file_id, lyrics_file_id, created_at,
+            """SELECT id, course_id, chapter_id, name, introduction,
+               media_file_id, subtitle_file_id, lyrics_file_id, language, created_at,
                media_file_ids, subtitle_file_ids, lyrics_file_ids
-               FROM courses WHERE id = ?""",
-            (course_id,),
+               FROM course_lessons WHERE id = ?""",
+            (lesson_id,),
         )
         row = cursor.fetchone()
         conn.close()
         if not row:
             return None
-        return _row_to_course_record(row)
+        return _row_to_lesson_record(row)
 
-    def update_course(
+    def update_course_lesson(
         self,
-        course_id: str,
+        lesson_id: str,
         name: Optional[str] = None,
         introduction: Optional[str] = None,
-        directory_id: Optional[str] = None,
+        chapter_id: Optional[str] = None,
         media_file_ids: Optional[List[str]] = None,
         subtitle_file_ids: Optional[List[str]] = None,
         lyrics_file_ids: Optional[List[str]] = None,
-    ) -> Optional[CourseRecord]:
-        """Update course. Only non-None fields are updated. Pass lists to set media/subtitle/lyrics file ids."""
+        language: Optional[str] = None,
+    ) -> Optional[LessonRecord]:
+        """Update lesson. Only non-None fields are updated. Pass lists to set media/subtitle/lyrics file ids."""
         conn = self._get_conn()
         cursor = conn.cursor()
         if name is not None:
-            cursor.execute("UPDATE courses SET name = ? WHERE id = ?", (name, course_id))
+            cursor.execute("UPDATE course_lessons SET name = ? WHERE id = ?", (name, lesson_id))
         if introduction is not None:
-            cursor.execute("UPDATE courses SET introduction = ? WHERE id = ?", (introduction, course_id))
-        if directory_id is not None:
-            cursor.execute("UPDATE courses SET directory_id = ? WHERE id = ?", (directory_id, course_id))
+            cursor.execute(
+                "UPDATE course_lessons SET introduction = ? WHERE id = ?", (introduction, lesson_id)
+            )
+        if chapter_id is not None:
+            cursor.execute("UPDATE course_lessons SET chapter_id = ? WHERE id = ?", (chapter_id, lesson_id))
         if media_file_ids is not None:
             first = media_file_ids[0] if media_file_ids else ""
             cursor.execute(
-                "UPDATE courses SET media_file_id = ?, media_file_ids = ? WHERE id = ?",
-                (first, json.dumps(media_file_ids), course_id),
+                "UPDATE course_lessons SET media_file_id = ?, media_file_ids = ? WHERE id = ?",
+                (first, json.dumps(media_file_ids), lesson_id),
             )
         if subtitle_file_ids is not None:
             first = subtitle_file_ids[0] if subtitle_file_ids else None
             cursor.execute(
-                "UPDATE courses SET subtitle_file_id = ?, subtitle_file_ids = ? WHERE id = ?",
-                (first, json.dumps(subtitle_file_ids), course_id),
+                "UPDATE course_lessons SET subtitle_file_id = ?, subtitle_file_ids = ? WHERE id = ?",
+                (first, json.dumps(subtitle_file_ids), lesson_id),
             )
         if lyrics_file_ids is not None:
             first = lyrics_file_ids[0] if lyrics_file_ids else None
             cursor.execute(
-                "UPDATE courses SET lyrics_file_id = ?, lyrics_file_ids = ? WHERE id = ?",
-                (first, json.dumps(lyrics_file_ids), course_id),
+                "UPDATE course_lessons SET lyrics_file_id = ?, lyrics_file_ids = ? WHERE id = ?",
+                (first, json.dumps(lyrics_file_ids), lesson_id),
             )
+        if language is not None:
+            cursor.execute("UPDATE course_lessons SET language = ? WHERE id = ?", (language, lesson_id))
         conn.commit()
         cursor.execute(
-            """SELECT id, course_set_id, directory_id, name, introduction,
-               media_file_id, subtitle_file_id, lyrics_file_id, created_at,
+            """SELECT id, course_id, chapter_id, name, introduction,
+               media_file_id, subtitle_file_id, lyrics_file_id, language, created_at,
                media_file_ids, subtitle_file_ids, lyrics_file_ids
-               FROM courses WHERE id = ?""",
-            (course_id,),
+               FROM course_lessons WHERE id = ?""",
+            (lesson_id,),
         )
         row = cursor.fetchone()
         conn.close()
         if not row:
             return None
-        return _row_to_course_record(row)
+        return _row_to_lesson_record(row)
 
-    def delete_course(self, course_id: str) -> bool:
-        """Delete course. Returns True if deleted."""
+    def delete_course_lesson(self, lesson_id: str) -> bool:
+        """Delete lesson. Returns True if deleted."""
         conn = self._get_conn()
         cursor = conn.cursor()
-        cursor.execute("DELETE FROM courses WHERE id = ?", (course_id,))
+        cursor.execute("DELETE FROM course_lessons WHERE id = ?", (lesson_id,))
         deleted = cursor.rowcount > 0
         conn.commit()
         conn.close()
         return deleted
 
-    def get_course_directory_path(self, directory_id: str) -> List[CourseDirectoryRecord]:
-        """Get breadcrumb path from root to directory (inclusive)."""
-        path: List[CourseDirectoryRecord] = []
-        current_id: Optional[str] = directory_id
+    def get_course_chapter_path(self, chapter_id: str) -> List[CourseChapterRecord]:
+        """Get breadcrumb path from root to chapter (inclusive)."""
+        path: List[CourseChapterRecord] = []
+        current_id: Optional[str] = chapter_id
         while current_id:
-            d = self.get_course_directory(current_id)
+            d = self.get_course_chapter(current_id)
             if not d:
                 break
             path.insert(0, d)

@@ -7,8 +7,10 @@ import {
   Input,
   Modal,
   Popconfirm,
+  Select,
   Space,
   Table,
+  Tag,
   Typography,
   message,
 } from "antd";
@@ -20,7 +22,7 @@ import {
   PlusOutlined,
 } from "@ant-design/icons";
 import type { ColumnsType, TableProps } from "antd/es/table";
-import { courseSetApi, type CourseSet } from "@/services/api";
+import { LANGUAGE_OPTIONS, courseApi, type Course } from "@/services/api";
 
 const { Title, Text } = Typography;
 const { TextArea } = Input;
@@ -30,14 +32,17 @@ const PAGE_SIZE_OPTIONS = [20, 50, 100];
 type SortField = "created_at" | "name";
 type SortOrder = "asc" | "desc";
 
+const languageLabel = (value?: string | null) =>
+  LANGUAGE_OPTIONS.find((o) => o.value === value)?.label ?? value ?? "";
+
 /**
- * 课程集管理：只负责课程集本身的增删改，点击行进入课程集详情
- * （详情页 /courses/:courseSetId 里管理目录与课程）。
- * 课程集可能上万，列表走服务端搜索 + 分页，不做全量加载。
+ * 课程管理：只负责课程本身的增删改，点击行进入课程详情
+ * （详情页 /courses/:courseId 里管理章节与课节）。
+ * 课程可能上万，列表走服务端搜索 + 分页，不做全量加载。
  */
 export default function CourseManagement() {
   const navigate = useNavigate();
-  const [courseSets, setCourseSets] = useState<CourseSet[]>([]);
+  const [courses, setCourses] = useState<Course[]>([]);
   const [loading, setLoading] = useState(true);
   const [keyword, setKeyword] = useState("");
   const [keywordInput, setKeywordInput] = useState("");
@@ -49,7 +54,7 @@ export default function CourseManagement() {
     total: 0,
   });
   const [modalOpen, setModalOpen] = useState(false);
-  const [editingSetId, setEditingSetId] = useState<string | null>(null);
+  const [editingCourseId, setEditingCourseId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [form] = Form.useForm();
 
@@ -68,17 +73,17 @@ export default function CourseManagement() {
     const sOrder = overrides?.sortOrder !== undefined ? overrides.sortOrder : sortOrder;
     const size = overrides?.pageSize ?? pagination.pageSize;
     try {
-      const res = await courseSetApi.list({
+      const res = await courseApi.list({
         page,
         page_size: size,
         search: kw.trim() || undefined,
         sort_by: sBy ?? undefined,
         sort_order: sOrder ?? undefined,
       });
-      setCourseSets(res.items ?? []);
+      setCourses(res.items ?? []);
       setPagination({ current: page, pageSize: size, total: res.total ?? 0 });
     } catch (e) {
-      message.error(e instanceof Error ? e.message : "加载课程集失败");
+      message.error(e instanceof Error ? e.message : "加载课程失败");
     } finally {
       setLoading(false);
     }
@@ -94,7 +99,7 @@ export default function CourseManagement() {
     void fetchData(1, { keyword: kw });
   };
 
-  const handleTableChange: TableProps<CourseSet>["onChange"] = (pg, _filters, sorter) => {
+  const handleTableChange: TableProps<Course>["onChange"] = (pg, _filters, sorter) => {
     const s = Array.isArray(sorter) ? sorter[0] : sorter;
     const nextSortBy: SortField | null = s?.order ? (String(s.field) as SortField) : null;
     const nextSortOrder: SortOrder | null =
@@ -113,14 +118,18 @@ export default function CourseManagement() {
   };
 
   const handleCreate = () => {
-    setEditingSetId(null);
-    form.setFieldsValue({ name: "", introduction: "" });
+    setEditingCourseId(null);
+    form.setFieldsValue({ name: "", introduction: "", language: undefined });
     setModalOpen(true);
   };
 
-  const handleEdit = (s: CourseSet) => {
-    setEditingSetId(s.id);
-    form.setFieldsValue({ name: s.name, introduction: s.introduction });
+  const handleEdit = (c: Course) => {
+    setEditingCourseId(c.id);
+    form.setFieldsValue({
+      name: c.name,
+      introduction: c.introduction,
+      language: c.language ?? undefined,
+    });
     setModalOpen(true);
   };
 
@@ -128,12 +137,20 @@ export default function CourseManagement() {
     try {
       const v = await form.validateFields();
       setSubmitting(true);
-      if (editingSetId) {
-        await courseSetApi.update(editingSetId, { name: v.name, introduction: v.introduction });
-        message.success("已更新课程集");
+      if (editingCourseId) {
+        await courseApi.update(editingCourseId, {
+          name: v.name,
+          introduction: v.introduction,
+          language: v.language || undefined,
+        });
+        message.success("已更新课程");
       } else {
-        await courseSetApi.create({ name: v.name, introduction: v.introduction });
-        message.success("已创建课程集");
+        await courseApi.create({
+          name: v.name,
+          introduction: v.introduction,
+          language: v.language || undefined,
+        });
+        message.success("已创建课程");
       }
       setModalOpen(false);
       void fetchData(pagination.current);
@@ -147,23 +164,23 @@ export default function CourseManagement() {
 
   const handleDelete = async (id: string) => {
     try {
-      await courseSetApi.delete(id);
-      message.success("已删除课程集");
+      await courseApi.delete(id);
+      message.success("已删除课程");
       // 删掉当前页最后一条时回退一页，避免停在空白页
       const nextPage =
-        courseSets.length === 1 && pagination.current > 1 ? pagination.current - 1 : pagination.current;
+        courses.length === 1 && pagination.current > 1 ? pagination.current - 1 : pagination.current;
       void fetchData(nextPage);
     } catch (e) {
       message.error(e instanceof Error ? e.message : "删除失败");
     }
   };
 
-  const enterSet = (id: string) => navigate(`/courses/${id}`);
+  const enterCourse = (id: string) => navigate(`/courses/${id}`);
 
   const sortOrderOf = (field: SortField) =>
     sortField === field ? (sortOrder === "asc" ? "ascend" : "descend") : null;
 
-  const columns: ColumnsType<CourseSet> = [
+  const columns: ColumnsType<Course> = [
     {
       title: "名称",
       dataIndex: "name",
@@ -184,6 +201,13 @@ export default function CourseManagement() {
       render: (v: string) => v || <Text type="secondary">暂无介绍</Text>,
     },
     {
+      title: "语言",
+      dataIndex: "language",
+      width: 110,
+      render: (v: string | null) =>
+        v ? <Tag color="blue">{languageLabel(v)}</Tag> : <Text type="secondary">未设置</Text>,
+    },
+    {
       title: "创建时间",
       dataIndex: "created_at",
       width: 190,
@@ -201,7 +225,7 @@ export default function CourseManagement() {
             type="link"
             size="small"
             icon={<ArrowRightOutlined />}
-            onClick={() => enterSet(record.id)}
+            onClick={() => enterCourse(record.id)}
           >
             进入
           </Button>
@@ -211,7 +235,7 @@ export default function CourseManagement() {
             icon={<EditOutlined />}
             onClick={() => handleEdit(record)}
           />
-          <Popconfirm title="确定删除该课程集？" onConfirm={() => handleDelete(record.id)}>
+          <Popconfirm title="确定删除该课程？" onConfirm={() => handleDelete(record.id)}>
             <Button type="link" size="small" danger icon={<DeleteOutlined />} />
           </Popconfirm>
         </Space>
@@ -224,17 +248,17 @@ export default function CourseManagement() {
       <div className="flex items-start justify-between gap-4 flex-wrap">
         <div>
           <Title level={5} style={{ marginBottom: 4 }}>
-            课程集管理
+            课程管理
           </Title>
           <Text type="secondary">
             {keyword
-              ? `「${keyword}」匹配到 ${pagination.total} 个课程集，点击行进入该课程集`
-              : `共 ${pagination.total} 个课程集，点击行进入该课程集，管理其中的目录与课程`}
+              ? `「${keyword}」匹配到 ${pagination.total} 门课程，点击行进入该课程`
+              : `共 ${pagination.total} 门课程，点击行进入该课程，管理其中的章节与课节`}
           </Text>
         </div>
         <Space>
           <Input.Search
-            placeholder="搜索课程集名称或介绍"
+            placeholder="搜索课程名称或介绍"
             allowClear
             enterButton="搜索"
             value={keywordInput}
@@ -243,14 +267,14 @@ export default function CourseManagement() {
             style={{ width: 300 }}
           />
           <Button type="primary" icon={<PlusOutlined />} onClick={handleCreate}>
-            新建课程集
+            新建课程
           </Button>
         </Space>
       </div>
 
-      <Table<CourseSet>
+      <Table<Course>
         columns={columns}
-        dataSource={courseSets}
+        dataSource={courses}
         rowKey="id"
         loading={loading}
         size="small"
@@ -262,18 +286,18 @@ export default function CourseManagement() {
           showSizeChanger: true,
           pageSizeOptions: PAGE_SIZE_OPTIONS,
           showQuickJumper: true,
-          showTotal: (total) => `共 ${total} 个课程集`,
+          showTotal: (total) => `共 ${total} 门课程`,
         }}
         onChange={handleTableChange}
         onRow={(record) => ({
-          onClick: () => enterSet(record.id),
+          onClick: () => enterCourse(record.id),
           className: "cursor-pointer hover:bg-gray-50",
         })}
         locale={{
           emptyText: (
             <Empty
               image={Empty.PRESENTED_IMAGE_SIMPLE}
-              description={keyword ? `没有匹配「${keyword}」的课程集` : "还没有课程集"}
+              description={keyword ? `没有匹配「${keyword}」的课程` : "还没有课程"}
             >
               {keyword ? (
                 <Button
@@ -286,7 +310,7 @@ export default function CourseManagement() {
                 </Button>
               ) : (
                 <Button type="primary" icon={<PlusOutlined />} onClick={handleCreate}>
-                  新建课程集
+                  新建课程
                 </Button>
               )}
             </Empty>
@@ -295,7 +319,7 @@ export default function CourseManagement() {
       />
 
       <Modal
-        title={editingSetId ? "编辑课程集" : "新建课程集"}
+        title={editingCourseId ? "编辑课程" : "新建课程"}
         open={modalOpen}
         onCancel={() => setModalOpen(false)}
         onOk={handleSubmit}
@@ -305,6 +329,14 @@ export default function CourseManagement() {
         <Form form={form} layout="vertical">
           <Form.Item name="name" label="名称" rules={[{ required: true }]}>
             <Input />
+          </Form.Item>
+          <Form.Item name="language" label="语言" tooltip="该课程下课节媒体的默认语言，新建课节时可单独调整">
+            <Select
+              options={LANGUAGE_OPTIONS}
+              placeholder="选择语言（可不选）"
+              allowClear
+              style={{ width: 200 }}
+            />
           </Form.Item>
           <Form.Item name="introduction" label="介绍">
             <TextArea rows={3} />

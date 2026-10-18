@@ -21,9 +21,9 @@ import {
   fileApi,
   llmApi,
   interpretationApi,
-  courseApi,
+  lessonApi,
   type LlmProvider,
-  type Course,
+  type Lesson,
   type InterpretationSentence,
   type InterpretationItem,
 } from "@/services/api";
@@ -44,15 +44,14 @@ function parseInterpretation(raw: string): { think: string; markdown: string } {
 }
 
 export default function Study() {
-  const { courseId } = useParams<{ courseId: string }>();
+  const { lessonId } = useParams<{ lessonId: string }>();
   const navigate = useNavigate();
   const mediaRef = useRef<HTMLVideoElement | HTMLAudioElement>(null);
   const currentSubtitleRowRef = useRef<HTMLDivElement | null>(null);
-  const lastLogSecondRef = useRef<number>(-1);
   /** 媒体元素挂载后置为 true，确保 timeupdate 在 ref 就绪后再绑定 */
   const [mediaMounted, setMediaMounted] = useState(false);
 
-  const [course, setCourse] = useState<Course | null>(null);
+  const [lesson, setLesson] = useState<Lesson | null>(null);
   const [mediaFile, setMediaFile] = useState<FileRecord | null>(null);
   const [sentences, setSentences] = useState<InterpretationSentence[]>([]);
   const [items, setItems] = useState<InterpretationItem[]>([]);
@@ -73,16 +72,16 @@ export default function Study() {
   const isVideo = mediaFile?.file_type === "video" || (mediaFile?.mime_type || "").startsWith("video/");
 
   useEffect(() => {
-    if (!courseId) return;
+    if (!lessonId) return;
     (async () => {
       setLoading(true);
       setError("");
       try {
         const [c, provRes] = await Promise.all([
-          courseApi.get(courseId),
+          lessonApi.get(lessonId),
           llmApi.listProviders(),
         ]);
-        setCourse(c);
+        setLesson(c);
         setProviders(provRes.providers ?? []);
         if ((provRes.providers?.length ?? 0) > 0) {
           setSelectedProviderId(provRes.providers![0].id);
@@ -92,42 +91,25 @@ export default function Study() {
         const media = await fileApi.get(c.media_file_id);
         setMediaFile(media);
         const [sentRes, itemsRes] = await Promise.all([
-          interpretationApi.getSentences(courseId),
-          interpretationApi.listItems(courseId),
+          interpretationApi.getSentences(lessonId),
+          interpretationApi.listItems(lessonId),
         ]);
-        const loadedSentences = sentRes.sentences ?? [];
-        setSentences(loadedSentences);
+        setSentences(sentRes.sentences ?? []);
         setItems(itemsRes.items ?? []);
-        // [DEBUG] 字幕加载
-        console.log("[Study DEBUG] sentences loaded", {
-          count: loadedSentences.length,
-          firstThree: loadedSentences.slice(0, 3).map((s) => ({ time: s.time, text: s.text?.slice(0, 30) })),
-        });
       } catch (e) {
         setError(e instanceof Error ? e.message : "加载失败");
       } finally {
         setLoading(false);
       }
     })();
-  }, [courseId]);
+  }, [lessonId]);
 
   // 随播放进度同步 currentTime，用于字幕/歌词（sentences）自动切换（等媒体元素挂载后再绑定）
   useEffect(() => {
     const el = mediaRef.current;
-    if (!el) {
-      console.log("[Study DEBUG] timeupdate effect: no media el yet, mediaMounted=", mediaMounted);
-      return;
-    }
-    console.log("[Study DEBUG] timeupdate effect: attaching listeners to media element");
+    if (!el) return;
     const syncTime = () => {
-      const t = el.currentTime;
-      setCurrentTime(t);
-      // [DEBUG] 节流：每秒最多打印一次，避免刷屏
-      const sec = Math.floor(t);
-      if (sec !== lastLogSecondRef.current) {
-        lastLogSecondRef.current = sec;
-        console.log("[Study DEBUG] media timeupdate/seeked", { mediaCurrentTime: t, mediaPaused: el.paused });
-      }
+      setCurrentTime(el.currentTime);
     };
     el.addEventListener("timeupdate", syncTime);
     el.addEventListener("seeked", syncTime);
@@ -136,7 +118,7 @@ export default function Study() {
       el.removeEventListener("timeupdate", syncTime);
       el.removeEventListener("seeked", syncTime);
     };
-  }, [mediaFile, course, mediaMounted]);
+  }, [mediaFile, lesson, mediaMounted]);
 
   const currentIndex = (() => {
     for (let i = sentences.length - 1; i >= 0; i--) {
@@ -146,18 +128,6 @@ export default function Study() {
   })();
   const currentSentence = sentences[currentIndex];
 
-  // [DEBUG] 每次 currentTime/currentIndex 变化时打印状态
-  useEffect(() => {
-    console.log("[Study DEBUG] state", {
-      currentTime,
-      currentIndex,
-      sentencesLength: sentences.length,
-      currentSentenceText: currentSentence?.text?.slice(0, 40),
-      firstSentenceTime: sentences[0]?.time,
-      lastSentenceTime: sentences[sentences.length - 1]?.time,
-    });
-  }, [currentTime, currentIndex, sentences.length, currentSentence?.text]);
-
   // 根据播放进度自动滚动到当前字幕
   useEffect(() => {
     currentSubtitleRowRef.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
@@ -165,11 +135,11 @@ export default function Study() {
   const currentItem = items.find((i) => i.category === "interpretation" && i.sentence_index === currentIndex);
 
   const handleAsk = async () => {
-    if (!courseId || !question.trim() || !selectedProviderId || !selectedModelId) return;
+    if (!lessonId || !question.trim() || !selectedProviderId || !selectedModelId) return;
     setQaLoading(true);
     setError("");
     try {
-      const newItem = await interpretationApi.addQA(courseId, {
+      const newItem = await interpretationApi.addQA(lessonId, {
         provider_id: selectedProviderId,
         model_id: selectedModelId,
         question: question.trim(),
@@ -191,12 +161,12 @@ export default function Study() {
   };
 
   const handleEditSave = async () => {
-    if (!courseId || !editingItem) return;
+    if (!lessonId || !editingItem) return;
     setEditSaving(true);
     setError("");
     try {
-      await interpretationApi.updateItem(courseId, editingItem.id, { answer: editAnswer });
-      const res = await interpretationApi.listItems(courseId);
+      await interpretationApi.updateItem(lessonId, editingItem.id, { answer: editAnswer });
+      const res = await interpretationApi.listItems(lessonId);
       setItems(res.items ?? []);
       setEditModalOpen(false);
       setEditingItem(null);
@@ -209,7 +179,7 @@ export default function Study() {
   };
 
   const handleDeleteItem = (item: InterpretationItem) => {
-    if (!courseId) return;
+    if (!lessonId) return;
     Modal.confirm({
       title: "删除解读",
       content: "确定要删除这条解读吗？",
@@ -218,8 +188,8 @@ export default function Study() {
       cancelText: "取消",
       onOk: async () => {
         try {
-          await interpretationApi.deleteItem(courseId, item.id);
-          const res = await interpretationApi.listItems(courseId);
+          await interpretationApi.deleteItem(lessonId, item.id);
+          const res = await interpretationApi.listItems(lessonId);
           setItems(res.items ?? []);
           antMessage.success("已删除");
         } catch (e) {
@@ -230,19 +200,19 @@ export default function Study() {
   };
 
   const handleRegenerate = async (item: InterpretationItem) => {
-    if (!courseId || !selectedProviderId || !selectedModelId || item.sentence_index == null) {
+    if (!lessonId || !selectedProviderId || !selectedModelId || item.sentence_index == null) {
       setError("请先选择大模型和模型");
       return;
     }
     setRegeneratingItemId(item.id);
     setError("");
     try {
-      await interpretationApi.interpretSentence(courseId, {
+      await interpretationApi.interpretSentence(lessonId, {
         provider_id: selectedProviderId,
         model_id: selectedModelId,
         sentence_index: item.sentence_index,
       });
-      const res = await interpretationApi.listItems(courseId);
+      const res = await interpretationApi.listItems(lessonId);
       setItems(res.items ?? []);
       antMessage.success("已重新生成");
     } catch (e) {
@@ -265,7 +235,7 @@ export default function Study() {
       return timeA - timeB;
     });
 
-  if (loading || !course) {
+  if (loading || !lesson) {
     return (
       <div className="flex justify-center items-center min-h-[400px]">
         <Spin size="large" />
@@ -300,7 +270,7 @@ export default function Study() {
                   (mediaRef as React.MutableRefObject<HTMLVideoElement | null>).current = el;
                   setMediaMounted(!!el);
                 }}
-                src={fileApi.getStreamUrl(course!.media_file_id)}
+                src={fileApi.getStreamUrl(lesson!.media_file_id)}
                 controls
                 className="w-full rounded"
               />
@@ -310,7 +280,7 @@ export default function Study() {
                   (mediaRef as React.MutableRefObject<HTMLAudioElement | null>).current = el;
                   setMediaMounted(!!el);
                 }}
-                src={fileApi.getStreamUrl(course!.media_file_id)}
+                src={fileApi.getStreamUrl(lesson!.media_file_id)}
                 controls
                 className="w-full"
               />

@@ -1,25 +1,27 @@
 import { useEffect, useState } from "react";
 import { Button, Form, Input, Modal, Select, Spin, message } from "antd";
 import { FileOutlined } from "@ant-design/icons";
-import { courseApi, fileApi, type Course } from "@/services/api";
+import { LANGUAGE_OPTIONS, fileApi, lessonApi, type Lesson } from "@/services/api";
 import FilePickerModal, { type PickedFileLabel } from "./FilePickerModal";
 
 const { TextArea } = Input;
 
-export interface CourseFormModalProps {
+export interface LessonFormModalProps {
   open: boolean;
-  courseSetId: string;
-  /** 课程集下的目录选项（含层级缩进） */
-  directoryOptions: { value: string; label: string }[];
-  /** 新建时的默认所属目录 */
-  defaultDirectoryId?: string | null;
-  /** 传入表示编辑该课程，null 表示新建 */
-  course: Course | null;
+  courseId: string;
+  /** 课程下的章节选项（含层级缩进） */
+  chapterOptions: { value: string; label: string }[];
+  /** 新建时的默认所属章节 */
+  defaultChapterId?: string | null;
+  /** 课程的语言，作为新建课节的默认语言 */
+  courseLanguage?: string | null;
+  /** 传入表示编辑该课节，null 表示新建 */
+  lesson: Lesson | null;
   onCancel: () => void;
   onSaved: () => void;
 }
 
-/** 按 id 反查文件名，用于编辑课程时回显已选文件 */
+/** 按 id 反查文件名，用于编辑课节时回显已选文件 */
 const resolveFileLabels = async (ids: string[]): Promise<PickedFileLabel[]> => {
   const unique = [...new Set(ids.filter(Boolean))];
   const rows = await Promise.all(
@@ -40,17 +42,18 @@ const isValidateError = (e: unknown) =>
   e instanceof Error && (e as unknown as { errorFields?: unknown[] }).errorFields !== undefined;
 
 /**
- * 课程新建/编辑弹窗：归属目录、名称、介绍，以及媒体 + 字幕(.srt)/歌词(.lrc) 文件的选择。
+ * 课节新建/编辑弹窗：所属章节、名称、媒体语言、介绍，以及媒体 + 字幕(.srt)/歌词(.lrc) 文件的选择。
  */
-export default function CourseFormModal({
+export default function LessonFormModal({
   open,
-  courseSetId,
-  directoryOptions,
-  defaultDirectoryId,
-  course,
+  courseId,
+  chapterOptions,
+  defaultChapterId,
+  courseLanguage,
+  lesson,
   onCancel,
   onSaved,
-}: CourseFormModalProps) {
+}: LessonFormModalProps) {
   const [form] = Form.useForm();
   const [mediaKind, setMediaKind] = useState<"video" | "audio">("video");
   const [submitting, setSubmitting] = useState(false);
@@ -66,15 +69,16 @@ export default function CourseFormModal({
 
   useEffect(() => {
     if (!open) return;
-    if (course) {
-      const mIds = course.media_file_ids?.length ? course.media_file_ids : course.media_file_id ? [course.media_file_id] : [];
-      const sIds = course.subtitle_file_ids?.length ? course.subtitle_file_ids : course.subtitle_file_id ? [course.subtitle_file_id] : [];
-      const lIds = course.lyrics_file_ids?.length ? course.lyrics_file_ids : course.lyrics_file_id ? [course.lyrics_file_id] : [];
+    if (lesson) {
+      const mIds = lesson.media_file_ids?.length ? lesson.media_file_ids : lesson.media_file_id ? [lesson.media_file_id] : [];
+      const sIds = lesson.subtitle_file_ids?.length ? lesson.subtitle_file_ids : lesson.subtitle_file_id ? [lesson.subtitle_file_id] : [];
+      const lIds = lesson.lyrics_file_ids?.length ? lesson.lyrics_file_ids : lesson.lyrics_file_id ? [lesson.lyrics_file_id] : [];
       setMediaKind(sIds.length > 0 ? "video" : "audio");
       form.setFieldsValue({
-        directory_id: course.directory_id,
-        name: course.name,
-        introduction: course.introduction,
+        chapter_id: lesson.chapter_id,
+        name: lesson.name,
+        introduction: lesson.introduction,
+        language: lesson.language ?? undefined,
         media_file_ids: mIds,
         subtitle_file_ids: sIds,
         lyrics_file_ids: lIds,
@@ -105,9 +109,10 @@ export default function CourseFormModal({
     }
     setMediaKind("video");
     form.setFieldsValue({
-      directory_id: defaultDirectoryId || (directoryOptions[0]?.value ?? ""),
+      chapter_id: defaultChapterId || (chapterOptions[0]?.value ?? ""),
       name: "",
       introduction: "",
+      language: courseLanguage ?? undefined,
       media_file_ids: [],
       subtitle_file_ids: [],
       lyrics_file_ids: [],
@@ -116,39 +121,40 @@ export default function CourseFormModal({
     setSubtitleLabels([]);
     setLyricsLabels([]);
     setLabelsLoading(false);
-    // directoryOptions 变化时不必重置表单，仅在打开/切换课程时初始化
+    // chapterOptions / courseLanguage 变化时不必重置表单，仅在打开/切换课节时初始化
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, course]);
+  }, [open, lesson]);
 
   const handleSubmit = async () => {
-    if (!courseSetId) return;
+    if (!courseId) return;
     try {
       const v = await form.validateFields();
       setSubmitting(true);
       const mIds = (v.media_file_ids ?? []) as string[];
       const sIds = (v.subtitle_file_ids ?? []) as string[];
       const lIds = (v.lyrics_file_ids ?? []) as string[];
-      if (course) {
-        await courseApi.update(course.id, {
+      if (lesson) {
+        await lessonApi.update(lesson.id, {
           name: v.name,
           introduction: v.introduction,
-          directory_id: v.directory_id,
+          chapter_id: v.chapter_id,
           media_file_ids: mIds,
           subtitle_file_ids: sIds,
           lyrics_file_ids: lIds,
+          language: v.language,
         });
-        message.success("已更新课程");
+        message.success("已更新课节");
       } else {
-        await courseApi.create({
-          course_set_id: courseSetId,
-          directory_id: v.directory_id,
+        await lessonApi.create(courseId, {
+          chapter_id: v.chapter_id,
           name: v.name,
           introduction: v.introduction || "",
           media_file_ids: mIds,
           subtitle_file_ids: mediaKind === "video" ? sIds : undefined,
           lyrics_file_ids: mediaKind === "audio" ? lIds : undefined,
+          language: v.language,
         });
-        message.success("已创建课程");
+        message.success("已创建课节");
       }
       onSaved();
     } catch (e) {
@@ -176,7 +182,7 @@ export default function CourseFormModal({
   return (
     <>
       <Modal
-        title={course ? "编辑课程" : "新建课程"}
+        title={lesson ? "编辑课节" : "新建课节"}
         open={open}
         onCancel={onCancel}
         onOk={handleSubmit}
@@ -185,15 +191,27 @@ export default function CourseFormModal({
         destroyOnHidden
       >
         <Form form={form} layout="vertical">
-          <Form.Item name="directory_id" label="所属目录" rules={[{ required: true, message: "请选择目录" }]}>
+          <Form.Item name="chapter_id" label="所属章节" rules={[{ required: true, message: "请选择章节" }]}>
             <Select
-              options={directoryOptions}
-              placeholder={directoryOptions.length === 0 ? "请先在目录面板新建目录" : "选择目录"}
-              disabled={directoryOptions.length === 0}
+              options={chapterOptions}
+              placeholder={chapterOptions.length === 0 ? "请先在章节面板新建章节" : "选择章节"}
+              disabled={chapterOptions.length === 0}
             />
           </Form.Item>
-          <Form.Item name="name" label="课程名称" rules={[{ required: true }]}>
+          <Form.Item name="name" label="课节名称" rules={[{ required: true }]}>
             <Input />
+          </Form.Item>
+          <Form.Item
+            name="language"
+            label="媒体语言"
+            tooltip="所选视频/音频的语言，用于学习时的识别与朗读"
+            rules={[{ required: true, message: "请选择视频/音频的语言" }]}
+          >
+            <Select
+              options={LANGUAGE_OPTIONS}
+              placeholder="选择视频/音频的语言"
+              style={{ width: 200 }}
+            />
           </Form.Item>
           <Form.Item name="introduction" label="介绍">
             <TextArea rows={2} />

@@ -913,33 +913,47 @@ export const aboutApi = {
 
 // ==================== 课程 API ====================
 
-export interface CourseSet {
-  id: string;
-  name: string;
-  introduction: string;
-  created_at: string;
-}
-
-export interface CourseDirectory {
-  id: string;
-  course_set_id: string;
-  parent_id: string | null;
-  name: string;
-  created_at: string;
-  children?: CourseDirectoryTreeItem[];
-}
-
-export interface CourseDirectoryTreeItem {
-  id: string;
-  name: string;
-  created_at: string;
-  children: CourseDirectoryTreeItem[];
-}
+/** 课程/课节支持的语言（与 TTS/ASR 的语言命名保持一致） */
+export const LANGUAGE_OPTIONS: { value: string; label: string }[] = [
+  { value: "Chinese", label: "中文" },
+  { value: "English", label: "英语" },
+  { value: "Japanese", label: "日语" },
+  { value: "Korean", label: "韩语" },
+  { value: "Cantonese", label: "粤语" },
+  { value: "German", label: "德语" },
+  { value: "French", label: "法语" },
+  { value: "Russian", label: "俄语" },
+];
 
 export interface Course {
   id: string;
-  course_set_id: string;
-  directory_id: string;
+  name: string;
+  introduction: string;
+  /** 课程默认语言，其下课节原始版本的语言 */
+  language?: string | null;
+  created_at: string;
+}
+
+export interface CourseChapter {
+  id: string;
+  course_id: string;
+  parent_id: string | null;
+  name: string;
+  created_at: string;
+  children?: CourseChapterTreeItem[];
+}
+
+export interface CourseChapterTreeItem {
+  id: string;
+  name: string;
+  created_at: string;
+  children: CourseChapterTreeItem[];
+}
+
+export interface Lesson {
+  id: string;
+  course_id: string;
+  chapter_id: string;
   name: string;
   introduction: string;
   /** @deprecated 使用 media_file_ids[0] */
@@ -951,72 +965,11 @@ export interface Course {
   media_file_ids: string[];
   subtitle_file_ids: string[];
   lyrics_file_ids: string[];
+  /** 媒体（视频/音频）语言 */
+  language?: string | null;
   created_at: string;
-  directory_path?: { id: string; name: string }[];
+  chapter_path?: { id: string; name: string }[];
 }
-
-export interface CourseSetListParams {
-  page?: number;
-  page_size?: number;
-  search?: string;
-  sort_by?: "created_at" | "name";
-  sort_order?: "asc" | "desc";
-}
-
-export const courseSetApi = {
-  // 课程集可能上万：管理页走服务端搜索 + 分页；不传 page 时后端返回全部（供下拉选择用）
-  list: async (params?: CourseSetListParams): Promise<PaginatedResponse<CourseSet>> => {
-    const query: { [key: string]: string | number } = {};
-    if (params) {
-      if (params.page !== undefined) query.page = params.page;
-      if (params.page_size !== undefined) query.page_size = params.page_size;
-      if (params.search) query.search = params.search;
-      if (params.sort_by) query.sort_by = params.sort_by;
-      if (params.sort_order) query.sort_order = params.sort_order;
-    }
-    const response = await api.get("/courses/sets", { params: query });
-    return response.data;
-  },
-  create: async (params: { name: string; introduction?: string }): Promise<CourseSet> => {
-    const response = await api.post("/courses/sets", params);
-    return response.data;
-  },
-  get: async (courseSetId: string): Promise<CourseSet> => {
-    const response = await api.get(`/courses/sets/${courseSetId}`);
-    return response.data;
-  },
-  update: async (courseSetId: string, params: { name?: string; introduction?: string }): Promise<CourseSet> => {
-    const response = await api.patch(`/courses/sets/${courseSetId}`, params);
-    return response.data;
-  },
-  delete: async (courseSetId: string): Promise<{ ok: boolean }> => {
-    const response = await api.delete(`/courses/sets/${courseSetId}`);
-    return response.data;
-  },
-};
-
-export const courseDirectoryApi = {
-  getTree: async (courseSetId: string): Promise<{ tree: CourseDirectoryTreeItem[] }> => {
-    const response = await api.get(`/courses/sets/${courseSetId}/directories/tree`);
-    return response.data;
-  },
-  create: async (params: { course_set_id: string; name: string; parent_id?: string | null }): Promise<CourseDirectory> => {
-    const response = await api.post("/courses/directories", params);
-    return response.data;
-  },
-  get: async (directoryId: string): Promise<CourseDirectory> => {
-    const response = await api.get(`/courses/directories/${directoryId}`);
-    return response.data;
-  },
-  update: async (directoryId: string, params: { name?: string; parent_id?: string | null }): Promise<CourseDirectory> => {
-    const response = await api.patch(`/courses/directories/${directoryId}`, params);
-    return response.data;
-  },
-  delete: async (directoryId: string): Promise<{ ok: boolean }> => {
-    const response = await api.delete(`/courses/directories/${directoryId}`);
-    return response.data;
-  },
-};
 
 export interface CourseListParams {
   page?: number;
@@ -1027,59 +980,135 @@ export interface CourseListParams {
 }
 
 export const courseApi = {
-  // 单个课程集下课程可能上万：详情页走服务端搜索 + 分页；不传 page 时后端返回全部（供下拉选择用）
-  listBySet: async (
-    courseSetId: string,
-    directoryId?: string | null,
-    params?: CourseListParams
-  ): Promise<PaginatedResponse<Course>> => {
+  // 课程可能上万：管理页走服务端搜索 + 分页；不传 page 时后端返回全部（供下拉选择用）
+  list: async (params?: CourseListParams): Promise<PaginatedResponse<Course>> => {
     const query: { [key: string]: string | number } = {};
-    if (directoryId) query.directory_id = directoryId;
+    if (params) {
+      if (params.page !== undefined) query.page = params.page;
+      if (params.page_size !== undefined) query.page_size = params.page_size;
+      if (params.search) query.search = params.search;
+      if (params.sort_by) query.sort_by = params.sort_by;
+      if (params.sort_order) query.sort_order = params.sort_order;
+    }
+    const response = await api.get("/courses", { params: query });
+    return response.data;
+  },
+  create: async (params: { name: string; introduction?: string; language?: string }): Promise<Course> => {
+    const response = await api.post("/courses", params);
+    return response.data;
+  },
+  get: async (courseId: string): Promise<Course> => {
+    const response = await api.get(`/courses/${courseId}`);
+    return response.data;
+  },
+  update: async (
+    courseId: string,
+    params: { name?: string; introduction?: string; language?: string }
+  ): Promise<Course> => {
+    const response = await api.patch(`/courses/${courseId}`, params);
+    return response.data;
+  },
+  delete: async (courseId: string): Promise<{ ok: boolean }> => {
+    const response = await api.delete(`/courses/${courseId}`);
+    return response.data;
+  },
+};
+
+export const courseChapterApi = {
+  getTree: async (courseId: string): Promise<{ tree: CourseChapterTreeItem[] }> => {
+    const response = await api.get(`/courses/${courseId}/chapters/tree`);
+    return response.data;
+  },
+  create: async (
+    courseId: string,
+    params: { name: string; parent_id?: string | null }
+  ): Promise<CourseChapter> => {
+    const response = await api.post(`/courses/${courseId}/chapters`, params);
+    return response.data;
+  },
+  get: async (chapterId: string): Promise<CourseChapter> => {
+    const response = await api.get(`/courses/chapters/${chapterId}`);
+    return response.data;
+  },
+  update: async (
+    chapterId: string,
+    params: { name?: string; parent_id?: string | null }
+  ): Promise<CourseChapter> => {
+    const response = await api.patch(`/courses/chapters/${chapterId}`, params);
+    return response.data;
+  },
+  delete: async (chapterId: string): Promise<{ ok: boolean }> => {
+    const response = await api.delete(`/courses/chapters/${chapterId}`);
+    return response.data;
+  },
+};
+
+export interface LessonListParams {
+  page?: number;
+  page_size?: number;
+  search?: string;
+  sort_by?: "created_at" | "name";
+  sort_order?: "asc" | "desc";
+}
+
+export const lessonApi = {
+  // 一门课程下课节可能上万：详情页走服务端搜索 + 分页；不传 page 时后端返回全部（供下拉选择用）
+  listByCourse: async (
+    courseId: string,
+    chapterId?: string | null,
+    params?: LessonListParams
+  ): Promise<PaginatedResponse<Lesson>> => {
+    const query: { [key: string]: string | number } = {};
+    if (chapterId) query.chapter_id = chapterId;
     if (params?.page !== undefined) query.page = params.page;
     if (params?.page_size !== undefined) query.page_size = params.page_size;
     if (params?.search) query.search = params.search;
     if (params?.sort_by) query.sort_by = params.sort_by;
     if (params?.sort_order) query.sort_order = params.sort_order;
-    const response = await api.get(`/courses/sets/${courseSetId}/courses`, { params: query });
+    const response = await api.get(`/courses/${courseId}/lessons`, { params: query });
     return response.data;
   },
-  create: async (params: {
-    course_set_id: string;
-    directory_id: string;
-    name: string;
-    introduction?: string;
-    media_file_ids: string[];
-    subtitle_file_ids?: string[];
-    lyrics_file_ids?: string[];
-  }): Promise<Course> => {
-    const response = await api.post("/courses/courses", params);
+  create: async (
+    courseId: string,
+    params: {
+      chapter_id: string;
+      name: string;
+      introduction?: string;
+      media_file_ids: string[];
+      subtitle_file_ids?: string[];
+      lyrics_file_ids?: string[];
+      language?: string;
+    }
+  ): Promise<Lesson> => {
+    const response = await api.post(`/courses/${courseId}/lessons`, params);
     return response.data;
   },
-  get: async (courseId: string): Promise<Course> => {
-    const response = await api.get(`/courses/courses/${courseId}`);
+  get: async (lessonId: string): Promise<Lesson> => {
+    const response = await api.get(`/courses/lessons/${lessonId}`);
     return response.data;
   },
   update: async (
-    courseId: string,
+    lessonId: string,
     params: {
       name?: string;
       introduction?: string;
-      directory_id?: string;
+      chapter_id?: string;
       media_file_ids?: string[];
       subtitle_file_ids?: string[];
       lyrics_file_ids?: string[];
+      language?: string;
     }
-  ): Promise<Course> => {
-    const response = await api.patch(`/courses/courses/${courseId}`, params);
+  ): Promise<Lesson> => {
+    const response = await api.patch(`/courses/lessons/${lessonId}`, params);
     return response.data;
   },
-  delete: async (courseId: string): Promise<{ ok: boolean }> => {
-    const response = await api.delete(`/courses/courses/${courseId}`);
+  delete: async (lessonId: string): Promise<{ ok: boolean }> => {
+    const response = await api.delete(`/courses/lessons/${lessonId}`);
     return response.data;
   },
 };
 
-// ==================== 解读 API（按课程） ====================
+// ==================== 解读 API（按课节） ====================
 
 export interface InterpretationSentence {
   index: number;
@@ -1089,7 +1118,7 @@ export interface InterpretationSentence {
 
 export interface InterpretationItem {
   id: string;
-  course_id: string;
+  lesson_id: string;
   category: "interpretation" | "qa";
   sentence_index: number | null;
   sentence_text: string | null;
@@ -1100,43 +1129,43 @@ export interface InterpretationItem {
 }
 
 export const interpretationApi = {
-  getSentences: async (courseId: string): Promise<{ sentences: InterpretationSentence[] }> => {
-    const response = await api.get(`/interpretation/courses/${courseId}/sentences`);
+  getSentences: async (lessonId: string): Promise<{ sentences: InterpretationSentence[] }> => {
+    const response = await api.get(`/interpretation/lessons/${lessonId}/sentences`);
     return response.data;
   },
 
   interpretSentence: async (
-    courseId: string,
+    lessonId: string,
     params: { provider_id: string; model_id: string; sentence_index: number }
   ): Promise<InterpretationItem> => {
-    const response = await api.post(`/interpretation/courses/${courseId}/interpret`, params);
+    const response = await api.post(`/interpretation/lessons/${lessonId}/interpret`, params);
     return response.data;
   },
 
-  listItems: async (courseId: string): Promise<{ items: InterpretationItem[] }> => {
-    const response = await api.get(`/interpretation/courses/${courseId}/items`);
+  listItems: async (lessonId: string): Promise<{ items: InterpretationItem[] }> => {
+    const response = await api.get(`/interpretation/lessons/${lessonId}/items`);
     return response.data;
   },
 
   updateItem: async (
-    courseId: string,
+    lessonId: string,
     itemId: string,
     params: { question?: string; answer?: string }
   ): Promise<InterpretationItem> => {
-    const response = await api.patch(`/interpretation/courses/${courseId}/items/${itemId}`, params);
+    const response = await api.patch(`/interpretation/lessons/${lessonId}/items/${itemId}`, params);
     return response.data;
   },
 
-  deleteItem: async (courseId: string, itemId: string): Promise<{ ok: boolean }> => {
-    const response = await api.delete(`/interpretation/courses/${courseId}/items/${itemId}`);
+  deleteItem: async (lessonId: string, itemId: string): Promise<{ ok: boolean }> => {
+    const response = await api.delete(`/interpretation/lessons/${lessonId}/items/${itemId}`);
     return response.data;
   },
 
   addQA: async (
-    courseId: string,
+    lessonId: string,
     params: { provider_id: string; model_id: string; question: string; sentence_index?: number | null }
   ): Promise<InterpretationItem> => {
-    const response = await api.post(`/interpretation/courses/${courseId}/qa`, params);
+    const response = await api.post(`/interpretation/lessons/${lessonId}/qa`, params);
     return response.data;
   },
 };

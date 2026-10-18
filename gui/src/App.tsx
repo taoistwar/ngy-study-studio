@@ -17,7 +17,7 @@ import LlmManagement from './pages/LlmManagement'
 import Interpretation from './pages/Interpretation'
 import Study from './pages/Study'
 import CourseManagement from './pages/CourseManagement'
-import CourseSetDetail from './pages/CourseSetDetail'
+import CourseDetail from './pages/CourseDetail'
 import TranslateLyrics from './pages/TranslateLyrics'
 import DubFromFile from './pages/DubFromFile'
 import About from './pages/About'
@@ -28,7 +28,7 @@ export default function App() {
       <Route path="/" element={<Layout />}>
         <Route index path="/" element={<Home />} />
         <Route path="/courses" element={<CourseManagement />} />
-        <Route path="/courses/:courseSetId" element={<CourseSetDetail />} />
+        <Route path="/courses/:courseId" element={<CourseDetail />} />
         <Route path="/files" element={<FileManager />} />
         <Route path="/files/translate/:fileId" element={<TranslateLyrics />} />
         <Route path="/files/dub/:fileId" element={<DubFromFile />} />
@@ -42,7 +42,7 @@ export default function App() {
         <Route path="/voice-preview" element={<VoicePreview />} />
         <Route path="/llm" element={<LlmManagement />} />
         <Route path="/interpretation" element={<Interpretation />} />
-        <Route path="/study/:courseId" element={<Study />} />
+        <Route path="/study/:lessonId" element={<Study />} />
         <Route path="/realtime" element={<Realtime />} />
         <Route path="/streaming" element={<StreamingAsr />} />
         <Route path="/history" element={<History />} />
