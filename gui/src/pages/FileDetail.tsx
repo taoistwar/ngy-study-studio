@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import {
   Card,
@@ -52,6 +52,10 @@ const { Text } = Typography;
 
 const MODEL_OPTIONS = [{ value: "Qwen3-ASR-1.7B", label: "Qwen3-ASR-1.7B (推荐)" }];
 
+const DEFAULT_LEFT_PANEL_PERCENT = 66.67;
+const MIN_LEFT_PANEL_PERCENT = 30;
+const MAX_LEFT_PANEL_PERCENT = 78;
+
 const AUDIO_FORMATS = {
   MP3: { description: "MP3 - 通用格式，体积小" },
   WAV: { description: "WAV - 无损，体积大" },
@@ -104,6 +108,11 @@ export default function FileDetail() {
   const [descriptionModalVisible, setDescriptionModalVisible] = useState(false);
   const [descriptionDraft, setDescriptionDraft] = useState("");
   const [descriptionSaving, setDescriptionSaving] = useState(false);
+  const [leftPanelPercent, setLeftPanelPercent] = useState(DEFAULT_LEFT_PANEL_PERCENT);
+  const [resizingPanels, setResizingPanels] = useState(false);
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
+  const leftPanelRef = useRef<HTMLDivElement | null>(null);
+  const resizeStartRef = useRef({ pointerX: 0, leftWidth: 0 });
 
   useEffect(() => {
     if (fileId) {
@@ -119,6 +128,51 @@ export default function FileDetail() {
       }
     };
   }, []);
+
+  const handleSplitterPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const leftPanel = leftPanelRef.current;
+    if (!leftPanel) return;
+    e.preventDefault();
+    resizeStartRef.current = {
+      pointerX: e.clientX,
+      leftWidth: leftPanel.getBoundingClientRect().width,
+    };
+    setResizingPanels(true);
+  };
+
+  useEffect(() => {
+    if (!resizingPanels) return;
+
+    const handlePointerMove = (e: PointerEvent) => {
+      const container = splitContainerRef.current;
+      if (!container) return;
+      const containerWidth = container.getBoundingClientRect().width;
+      if (!containerWidth) return;
+
+      const { pointerX, leftWidth } = resizeStartRef.current;
+      const nextWidth = leftWidth + (e.clientX - pointerX);
+      const nextPercent = (nextWidth / containerWidth) * 100;
+      setLeftPanelPercent(
+        Math.min(MAX_LEFT_PANEL_PERCENT, Math.max(MIN_LEFT_PANEL_PERCENT, nextPercent))
+      );
+    };
+
+    const stopResizing = () => setResizingPanels(false);
+
+    window.addEventListener("pointermove", handlePointerMove);
+    window.addEventListener("pointerup", stopResizing);
+    window.addEventListener("pointercancel", stopResizing);
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+
+    return () => {
+      window.removeEventListener("pointermove", handlePointerMove);
+      window.removeEventListener("pointerup", stopResizing);
+      window.removeEventListener("pointercancel", stopResizing);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+    };
+  }, [resizingPanels]);
 
   const loadFileDetail = async () => {
     if (!fileId) return;
@@ -638,13 +692,22 @@ export default function FileDetail() {
     },
     {
       title: "预览",
-      dataIndex: "text",
-      key: "text",
-      ellipsis: true,
-      render: (text: string) => {
-        if (!text) return "-";
-        return text.substring(0, 50) + (text.length > 50 ? "..." : "");
-      },
+      key: "preview",
+      width: 90,
+      render: (_, record) => (
+        <Button
+          type="link"
+          size="small"
+          icon={<EyeOutlined />}
+          className="px-0"
+          onClick={(e) => {
+            e.stopPropagation();
+            setSelectedHistory(record);
+          }}
+        >
+          预览
+        </Button>
+      ),
     },
   ];
 
@@ -723,8 +786,12 @@ export default function FileDetail() {
           </Space>
         </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        <div className="lg:col-span-2 space-y-4">
+      <div ref={splitContainerRef} className="flex flex-col lg:flex-row gap-4">
+        <div
+          ref={leftPanelRef}
+          className="w-full min-w-0 space-y-4 lg:flex-none lg:w-[var(--left-panel-width)]"
+          style={{ "--left-panel-width": `${leftPanelPercent}%` } as CSSProperties}
+        >
           <Card title="原始文件信息">
             <Descriptions column={2} size="small">
               <Descriptions.Item label="文件名">{file.original_filename}</Descriptions.Item>
@@ -949,7 +1016,24 @@ export default function FileDetail() {
         </div>
 
         {isPlayableMediaFile(file) && (
-        <Card title="识别记录" className="lg:col-span-1">
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            title="拖动调整左右宽度，双击恢复默认"
+            className="hidden lg:flex self-stretch w-2 shrink-0 items-center justify-center cursor-col-resize touch-none group"
+            onPointerDown={handleSplitterPointerDown}
+            onDoubleClick={() => setLeftPanelPercent(DEFAULT_LEFT_PANEL_PERCENT)}
+          >
+            <div
+              className={`h-full w-0.5 rounded transition-colors ${
+                resizingPanels ? "bg-blue-500" : "bg-gray-200 group-hover:bg-blue-400"
+              }`}
+            />
+          </div>
+        )}
+
+        {isPlayableMediaFile(file) && (
+        <Card title="识别记录" className="min-w-0 lg:flex-1">
           <div>
             <div className="flex items-center gap-2 mb-2">
               <HistoryOutlined />
@@ -964,6 +1048,7 @@ export default function FileDetail() {
                 rowKey="id"
                 size="small"
                 pagination={false}
+                scroll={{ x: 560 }}
                 onRow={(record) => ({
                   onClick: () => setSelectedHistory(record),
                   className: selectedHistory?.id === record.id ? "bg-blue-50" : "",
