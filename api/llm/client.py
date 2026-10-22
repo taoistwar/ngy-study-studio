@@ -26,10 +26,9 @@ def chat_completion(
     api_key = (api_key or "").strip()
     model = (model or "").strip()
     url = f"{base_url.rstrip('/')}/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     body: Dict[str, Any] = {
         "model": model,
         "messages": messages,
