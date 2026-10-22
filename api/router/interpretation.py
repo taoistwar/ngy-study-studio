@@ -66,7 +66,9 @@ def _get_sentences_for_lesson(db, lesson) -> List[dict]:
         parsed = parse_srt(content)
     else:
         parsed = parse_lrc(content)
-    return [{"index": i, "time": p["time"], "text": p["text"]} for i, p in enumerate(parsed)]
+    return [
+        {"index": i, "time": p["time"], "text": p["text"]} for i, p in enumerate(parsed)
+    ]
 
 
 @router.get("/lessons/{lesson_id}/sentences")
@@ -117,22 +119,22 @@ async def interpret_sentence(lesson_id: str, req: InterpretSentenceRequest):
     next_text = "\n".join(s["text"] for s in next_5)
 
     user_content = f"""课程：{course.name}
-{course.introduction or ''}
+{course.introduction or ""}
 
-所属章节：{chapter_names or '（无）'}
+所属章节：{chapter_names or "（无）"}
 
-课节介绍：{lesson.introduction or '（无）'}
+课节介绍：{lesson.introduction or "（无）"}
 
 请对下面这句话进行解读（结合课程背景和上下文）。
 
 前文（前几句）：
-{prev_text or '（无）'}
+{prev_text or "（无）"}
 
 待解读的句子：
-{sent['text']}
+{sent["text"]}
 
 后文（后几句）：
-{next_text or '（无）'}
+{next_text or "（无）"}
 
 请直接给出对「待解读的句子」的解读内容，不要重复整句。"""
 
@@ -198,7 +200,9 @@ async def list_interpretation_items(lesson_id: str):
 
 
 @router.patch("/lessons/{lesson_id}/items/{item_id}")
-async def update_interpretation_item(lesson_id: str, item_id: str, req: UpdateInterpretationItemRequest):
+async def update_interpretation_item(
+    lesson_id: str, item_id: str, req: UpdateInterpretationItemRequest
+):
     """Update interpretation item (question and/or answer)."""
     db = get_db()
     if not db.get_course_lesson(lesson_id):
