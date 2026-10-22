@@ -427,6 +427,31 @@ def _run_offline_task(
         state["error"] = _friendly_error(e)
 
 
+def recognize_video_subtitle_sync(file_id: str, model_name: str = "Qwen3-ASR-1.7B") -> dict:
+    """同步识别视频并生成 .srt，供课程等流程在自己的后台任务里复用。
+
+    不向用户暴露单视频的 ASR 任务，只借用内部识别链路；失败直接抛异常，
+    成功返回识别结果（含 subtitle_file_id）。
+    """
+    task_id = _create_asr_task("等待生成字幕…")
+    try:
+        _run_offline_task(
+            task_id,
+            file_id,
+            RecognizeRequest(model_name=model_name, generate_subtitle=True),
+            expect_video=True,
+        )
+        task = _asr_tasks.get(task_id) or {}
+        if task.get("status") != "completed":
+            raise RuntimeError(task.get("error") or "字幕生成失败")
+        result = task.get("result") or {}
+        if not result.get("subtitle_file_id"):
+            raise RuntimeError("未生成字幕文件（视频可能没有音频或没有识别到语音）")
+        return result
+    finally:
+        _asr_tasks.pop(task_id, None)
+
+
 @router.get("/tasks/{task_id}")
 async def asr_task_progress(task_id: str):
     """查询后台识别任务进度，完成后从 result 取识别结果与生成的歌词/字幕文件。"""

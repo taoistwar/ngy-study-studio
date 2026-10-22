@@ -969,6 +969,22 @@ export interface Lesson {
   language?: string | null;
   created_at: string;
   chapter_path?: { id: string; name: string }[];
+  /** 新建视频课节且未选字幕时，后端自动创建的字幕生成任务 */
+  subtitle_task_id?: string;
+}
+
+export interface LessonSubtitleTaskProgress {
+  task_id: string;
+  lesson_id: string;
+  status: "pending" | "processing" | "completed" | "failed";
+  progress: number;
+  message: string;
+  total: number;
+  done: number;
+  subtitle_file_ids: string[];
+  errors: string[];
+  elapsed: number;
+  error?: string | null;
 }
 
 export interface CourseListParams {
@@ -1105,6 +1121,20 @@ export const lessonApi = {
   delete: async (lessonId: string): Promise<{ ok: boolean }> => {
     const response = await api.delete(`/courses/lessons/${lessonId}`);
     return response.data;
+  },
+  // 新建视频课节未选字幕时，后端会自动建任务生成字幕；这里轮询到结束
+  waitSubtitleTask: async (
+    taskId: string,
+    onProgress?: (progress: LessonSubtitleTaskProgress) => void
+  ): Promise<LessonSubtitleTaskProgress> => {
+    for (;;) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      const response = await api.get(`/courses/subtitle-tasks/${taskId}`);
+      const progress: LessonSubtitleTaskProgress = response.data;
+      onProgress?.(progress);
+      if (progress.status === "completed") return progress;
+      if (progress.status === "failed") throw new Error(progress.error || progress.message || "字幕生成失败");
+    }
   },
 };
 

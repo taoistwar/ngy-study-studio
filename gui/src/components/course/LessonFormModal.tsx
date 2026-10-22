@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Button, Form, Input, Modal, Select, Spin, message } from "antd";
-import { FileOutlined } from "@ant-design/icons";
+import { FileOutlined, UploadOutlined } from "@ant-design/icons";
 import { LANGUAGE_OPTIONS, fileApi, lessonApi, type Lesson } from "@/services/api";
 import FilePickerModal, { type PickedFileLabel } from "./FilePickerModal";
 
@@ -18,7 +18,7 @@ export interface LessonFormModalProps {
   /** 传入表示编辑该课节，null 表示新建 */
   lesson: Lesson | null;
   onCancel: () => void;
-  onSaved: () => void;
+  onSaved: (created?: Lesson) => void;
 }
 
 /** 按 id 反查文件名，用于编辑课节时回显已选文件 */
@@ -57,6 +57,7 @@ export default function LessonFormModal({
   const [form] = Form.useForm();
   const [mediaKind, setMediaKind] = useState<"video" | "audio">("video");
   const [submitting, setSubmitting] = useState(false);
+  const [uploading, setUploading] = useState<null | "media" | "subtitle" | "lyrics">(null);
   const [labelsLoading, setLabelsLoading] = useState(false);
   const [mediaLabels, setMediaLabels] = useState<PickedFileLabel[]>([]);
   const [subtitleLabels, setSubtitleLabels] = useState<PickedFileLabel[]>([]);
@@ -125,6 +126,62 @@ export default function LessonFormModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, lesson]);
 
+  const mergeLabels = (current: PickedFileLabel[], added: PickedFileLabel[]) => {
+    const byId = new Map(current.map((x) => [x.id, x]));
+    added.forEach((x) => byId.set(x.id, x));
+    return [...byId.values()];
+  };
+
+  const handleUpload = async (
+    files: File[],
+    target: "media" | "subtitle" | "lyrics"
+  ) => {
+    if (files.length === 0) return;
+    setUploading(target);
+    try {
+      const res = await fileApi.uploadBatch(files);
+      const ok = res.results.filter(
+        (r): r is typeof r & { id: string } => Boolean(r.id)
+      );
+      const failed = res.results.filter((r) => !r.id);
+      if (ok.length > 0) {
+        const added = ok.map((r) => ({ id: r.id, label: r.original_filename }));
+        if (target === "media") {
+          form.setFieldsValue({ media_file_ids: [...new Set([...mediaIds, ...ok.map((r) => r.id)])] });
+          setMediaLabels((prev) => mergeLabels(prev, added));
+        } else if (target === "subtitle") {
+          form.setFieldsValue({ subtitle_file_ids: [...new Set([...subtitleIds, ...ok.map((r) => r.id)])] });
+          setSubtitleLabels((prev) => mergeLabels(prev, added));
+        } else {
+          form.setFieldsValue({ lyrics_file_ids: [...new Set([...lyricsIds, ...ok.map((r) => r.id)])] });
+          setLyricsLabels((prev) => mergeLabels(prev, added));
+        }
+        message.success(`已上传 ${ok.length} 个文件`);
+      }
+      if (failed.length > 0) {
+        message.warning(
+          `${failed.length} 个文件上传失败：${failed.map((r) => r.error || r.original_filename).join("；")}`
+        );
+      }
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : "上传失败");
+    } finally {
+      setUploading(null);
+    }
+  };
+
+  // 点击「上传」时临时创建文件选择框，选完立即走批量上传，不打断当前表单
+  const openUploadDialog = (accept: string, target: "media" | "subtitle" | "lyrics") => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = accept;
+    input.multiple = true;
+    input.onchange = () => {
+      void handleUpload(Array.from(input.files ?? []), target);
+    };
+    input.click();
+  };
+
   const handleSubmit = async () => {
     if (!courseId) return;
     try {
@@ -145,7 +202,7 @@ export default function LessonFormModal({
         });
         message.success("已更新课节");
       } else {
-        await lessonApi.create(courseId, {
+        const created = await lessonApi.create(courseId, {
           chapter_id: v.chapter_id,
           name: v.name,
           introduction: v.introduction || "",
@@ -155,6 +212,8 @@ export default function LessonFormModal({
           language: v.language,
         });
         message.success("已创建课节");
+        onSaved(created);
+        return;
       }
       onSaved();
     } catch (e) {
@@ -253,6 +312,13 @@ export default function LessonFormModal({
                 >
                   {mediaKind === "video" ? "选择视频文件（可多选）" : "选择音频文件（可多选）"}
                 </Button>
+                <Button
+                  icon={<UploadOutlined />}
+                  loading={uploading === "media"}
+                  onClick={() => openUploadDialog(mediaKind === "video" ? "video/*" : "audio/*", "media")}
+                >
+                  上传{mediaKind === "video" ? "视频" : "音频"}
+                </Button>
                 <span className="text-gray-500">已选 {mediaIds.length} 个</span>
                 {labelsLoading && <Spin size="small" />}
               </div>
@@ -266,9 +332,21 @@ export default function LessonFormModal({
                   <Button type="default" icon={<FileOutlined />} onClick={() => setPicker("subtitle")}>
                     选择字幕文件（可多选）
                   </Button>
+                  <Button
+                    icon={<UploadOutlined />}
+                    loading={uploading === "subtitle"}
+                    onClick={() => openUploadDialog(".srt", "subtitle")}
+                  >
+                    上传字幕
+                  </Button>
                   <span className="text-gray-500">已选 {subtitleIds.length} 个</span>
                 </div>
                 {fileLabelList("已选字幕", subtitleLabels)}
+                {subtitleIds.length === 0 && (
+                  <div className="text-xs text-gray-500">
+                    未选择字幕时，保存后会自动创建任务，为视频生成字幕 (.srt)。
+                  </div>
+                )}
               </div>
             </Form.Item>
           )}
@@ -278,6 +356,13 @@ export default function LessonFormModal({
                 <div className="flex items-center gap-2 flex-wrap">
                   <Button type="default" icon={<FileOutlined />} onClick={() => setPicker("lyrics")}>
                     选择歌词文件（可多选）
+                  </Button>
+                  <Button
+                    icon={<UploadOutlined />}
+                    loading={uploading === "lyrics"}
+                    onClick={() => openUploadDialog(".lrc", "lyrics")}
+                  >
+                    上传歌词
                   </Button>
                   <span className="text-gray-500">已选 {lyricsIds.length} 个</span>
                 </div>

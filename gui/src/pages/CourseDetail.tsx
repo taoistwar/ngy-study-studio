@@ -228,6 +228,29 @@ export default function CourseDetail() {
     setLessonModalOpen(true);
   };
 
+  // 新建视频课节未选字幕时，后端会自动生成字幕；这里显示进度并在完成后刷新列表
+  const watchSubtitleTask = async (taskId: string) => {
+    const key = `lesson-subtitle-${taskId}`;
+    message.loading({ content: "已创建课节，正在为视频生成字幕…", key, duration: 0 });
+    try {
+      const done = await lessonApi.waitSubtitleTask(taskId, (p) => {
+        message.loading({ content: `正在为视频生成字幕：${p.message}`, key, duration: 0 });
+      });
+      message.success({
+        content: done.message || "视频字幕已生成并关联到课节",
+        key,
+        duration: 4,
+      });
+      void fetchLessons(lessonPagination.current);
+    } catch (e) {
+      message.error({
+        content: e instanceof Error ? e.message : "字幕生成失败",
+        key,
+        duration: 5,
+      });
+    }
+  };
+
   const handleDeleteLesson = async (id: string) => {
     try {
       await lessonApi.delete(id);
@@ -478,12 +501,13 @@ export default function CourseDetail() {
           setLessonModalOpen(false);
           setEditingLesson(null);
         }}
-        onSaved={() => {
+        onSaved={(created) => {
           const wasEditing = editingLesson !== null;
           setLessonModalOpen(false);
           setEditingLesson(null);
           // 新建的课节按时间倒序落在第一页，编辑则停留在当前页
           void fetchLessons(wasEditing ? lessonPagination.current : 1);
+          if (created?.subtitle_task_id) void watchSubtitleTask(created.subtitle_task_id);
         }}
       />
     </div>
