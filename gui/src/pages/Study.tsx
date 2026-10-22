@@ -47,7 +47,8 @@ export default function Study() {
   const { lessonId } = useParams<{ lessonId: string }>();
   const navigate = useNavigate();
   const mediaRef = useRef<HTMLVideoElement | HTMLAudioElement>(null);
-  const currentSubtitleRowRef = useRef<HTMLDivElement | null>(null);
+  const subtitleListRef = useRef<HTMLDivElement | null>(null);
+  const subtitleRowRefs = useRef<(HTMLDivElement | null)[]>([]);
   /** 媒体元素挂载后置为 true，确保 timeupdate 在 ref 就绪后再绑定 */
   const [mediaMounted, setMediaMounted] = useState(false);
 
@@ -128,9 +129,14 @@ export default function Study() {
   })();
   const currentSentence = sentences[currentIndex];
 
-  // 根据播放进度自动滚动到当前字幕
+  // 根据播放进度自动滚动字幕列表：只滚动列表容器（避免带动页面导致视频被顶出视野），
+  // 并让当前句上方最多保留 3 行字幕
   useEffect(() => {
-    currentSubtitleRowRef.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    const container = subtitleListRef.current;
+    const anchor = subtitleRowRefs.current[Math.max(0, currentIndex - 3)];
+    if (!container || !anchor) return;
+    const delta = anchor.getBoundingClientRect().top - container.getBoundingClientRect().top;
+    container.scrollTo({ top: container.scrollTop + delta, behavior: "smooth" });
   }, [currentIndex]);
   const currentItem = items.find((i) => i.category === "interpretation" && i.sentence_index === currentIndex);
 
@@ -287,6 +293,7 @@ export default function Study() {
             )}
           </div>
           <div
+            ref={subtitleListRef}
             style={{ maxHeight: "calc(100vh - 180px)" }}
             className="flex-1 min-h-0 overflow-y-auto border rounded p-2 bg-gray-50"
           >
@@ -294,7 +301,7 @@ export default function Study() {
               <div
                 key={i}
                 ref={(el) => {
-                  if (i === currentIndex) currentSubtitleRowRef.current = el;
+                  subtitleRowRefs.current[i] = el;
                 }}
                 role="button"
                 tabIndex={0}
