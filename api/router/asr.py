@@ -85,6 +85,12 @@ def extract_audio_from_video(video_path: str, output_audio_path: str) -> Tuple[b
             "-i",
             video_path,
             "-vn",  # No video
+            # 按时间戳补齐空洞（aresample=async 会用静音填 PTS 间隙）。
+            # 有些录制/转码出来的视频音轨时间戳中间是断的（画面卡住、音频缺一段，例如中途停 11 秒），
+            # ffmpeg 默认会把空洞丢掉、让后面的声音整体前移；这样识别出的时间轴就和播放器里的
+            # 进度差了那几秒，点字幕会跳到错误的音频位置。补齐后音频时长 = 视频时间轴。
+            "-af",
+            "aresample=async=1:min_hard_comp=0.001:first_pts=0",
             "-acodec",
             "pcm_s16le",  # PCM 16-bit little-endian
             "-ar",

@@ -4348,20 +4348,26 @@ def split_audio_by_silence(
         snap_search_sec=snap_search_sec,
     )
 
+    # 计算实际写出的区间：碎片并到上一段，但绝不丢音频。
+    # 以前这里把“短于 min_segment_duration/2”的片段直接跳过，尾部不足 15 秒的收尾段
+    # （往往就是最后几句话）会被整段丢掉，字幕里就永远少那几句。
+    ranges: list[tuple[int, int]] = []
+    for i in range(len(split_points) - 1):
+        start, end = split_points[i], split_points[i + 1]
+        if end <= start:
+            continue
+        # 不到 1 秒的碎片并进上一段（音频仍在上一段里，不会丢）
+        if (end - start) / sr < 1.0 and ranges:
+            ranges[-1] = (ranges[-1][0], end)
+            continue
+        ranges.append((start, end))
+
     # Create output files
     output_files = []
     base_name = Path(file_path).stem
 
-    for i in range(len(split_points) - 1):
-        start = split_points[i]
-        end = split_points[i + 1]
-
+    for i, (start, end) in enumerate(ranges):
         segment = y[start:end]
-        segment_duration = len(segment) / sr
-
-        # Skip very short segments
-        if segment_duration < min_segment_duration / 2:
-            continue
 
         # First write as WAV (intermediate format)
         temp_wav = out_dir / f"{base_name}_part{i + 1}_temp.wav"
@@ -4412,6 +4418,14 @@ def split_audio_by_silence(
 MAX_AUDIO_SEGMENT_DURATION = 60.0
 
 
+def _split_children_stale(children: List[FileRecord], expected_duration: float | None) -> bool:
+    """拆分子文件合计时长与母文件差太多时，说明这批子文件是旧的/拆分时丢过音频。"""
+    if not expected_duration or float(expected_duration) <= 0:
+        return False
+    total = sum(float(c.duration or 0.0) for c in children)
+    return abs(total - float(expected_duration)) > max(2.0, float(expected_duration) * 0.02)
+
+
 def split_long_audio(
     db: DatabaseManager, file_id: str, file_record: FileRecord, max_duration: float | None, file_path_to_split: str
 ) -> List[FileRecord]:
@@ -4432,12 +4446,22 @@ def split_long_audio(
     if max_duration is None:
         max_duration = MAX_AUDIO_SEGMENT_DURATION
 
-    # 已有的拆分子文件直接复用；只认音频/视频，识别生成的 srt/lrc 等文本文件不算
+    # 已有的拆分子文件可复用；只认音频/视频，识别生成的 srt/lrc 等文本文件不算
     existing_children = [
         child for child in db.get_child_files(file_id) if child.file_type in ("audio", "video")
     ]
     if existing_children:
-        return existing_children
+        if not _split_children_stale(existing_children, file_record.duration):
+            return existing_children
+        # 子文件合计时长与母文件对不上（音频重新提取过、或旧版本拆分丢过音频）：
+        # 复用只会让时间轴继续错位、尾句继续缺失，清掉重拆
+        logger.info(
+            f"拆分子文件与音频时长不符（子文件合计 "
+            f"{sum(float(c.duration or 0.0) for c in existing_children):.1f}s vs "
+            f"{file_record.duration or 0.0:.1f}s），重新拆分: {file_id}"
+        )
+        for child in existing_children:
+            db.delete_file(child.id)
 
     # 时长在限制内 → 无需拆分，直接用原文件识别（避免平白多出一个和原文件等长的音频子文件）
     duration = file_record.duration
@@ -4458,6 +4482,9 @@ def split_long_audio(
         # 只拆出一段说明根本没拆开（时长信息不准或没找到切点），同样按不拆分处理
         if len(output_files) <= 1:
             for output_path in output_files:
+                # 拆不开时 output_files 可能就是这个音频文件本身，别把原件删了
+                if Path(output_path) == Path(file_path_to_split):
+                    continue
                 try:
                     Path(output_path).unlink(missing_ok=True)
                 except OSError as e:
@@ -4475,6 +4502,12 @@ def split_long_audio(
                 ref_id=file_id,
             )
             child_files.append(new_file)
+            # add_file 已把分片复制进文件库，拆分产物不必留在 files 目录里
+            if Path(output_path) != Path(file_path_to_split):
+                try:
+                    Path(output_path).unlink(missing_ok=True)
+                except OSError as e:
+                    logger.warning(f"Failed to clean up split segment {output_path}: {e}")
 
         return child_files
 
