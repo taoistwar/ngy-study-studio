@@ -24,7 +24,7 @@ warnings.filterwarnings("ignore", message=".*__audioread_load.*Deprecated")
 
 # Import REST API routers
 from api.db.file_manager import FILES_DIR, get_db  # noqa: E402
-from api.router import about_router, asr_router, courses_router, files_router, help_router, history_router, interpretation_router, llm_router, merge_router, tts_router  # noqa: E402
+from api.router import about_router, asr_router, courses_router, files_router, help_router, history_router, interpretation_router, llm_router, merge_router, offline_tasks_router, tts_router  # noqa: E402
 from api.utils import CHUNK_SIZE, get_mime_type  # noqa: E402
 
 
@@ -62,7 +62,13 @@ async def lifespan(app: FastAPI):
         logger.info("Streaming ASR engine warmup scheduled")
     except Exception as e:
         logger.warning(f"Failed to schedule streaming ASR warmup: {e}")
+    # 离线任务 worker：统一消费识别/合成/预览等长任务
+    from api.offline_task_manager import start_worker, stop_worker
+
+    start_worker()
+    logger.info("Offline task worker scheduled")
     yield
+    stop_worker()
     logger.info("Shutting down ASR Service...")
 
 
@@ -124,6 +130,7 @@ app.include_router(asr_router)
 app.include_router(history_router)
 app.include_router(help_router)
 app.include_router(merge_router)
+app.include_router(offline_tasks_router)
 app.include_router(tts_router)
 app.include_router(interpretation_router)
 app.include_router(llm_router)

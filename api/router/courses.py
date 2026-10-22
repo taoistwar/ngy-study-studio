@@ -2,16 +2,14 @@
 Course system API: courses (一门课), chapters (章节), lessons (课节).
 """
 
-import time
-import uuid
 from typing import List, Optional
 
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from api.db.file_manager import get_db
-from api.router.asr import recognize_video_subtitle_sync
+from api.offline_task_manager import enqueue_task
 
 router = APIRouter(prefix="/api/courses", tags=["courses"])
 
@@ -310,97 +308,15 @@ async def list_lessons_by_course(
 
 # ============== 课节字幕生成任务 ==============
 
-# 新建课节时若只选了视频、没有字幕，就自动为这些视频跑 ASR 生成 .srt。
-# 识别是分钟级的活，不能挂在创建请求上，因此登记为后台任务，前端用 task_id 轮询。
-_lesson_subtitle_tasks: dict[str, dict] = {}
-_MAX_LESSON_SUBTITLE_TASKS = 20
-
-
-def _prune_lesson_subtitle_tasks() -> None:
-    if len(_lesson_subtitle_tasks) <= _MAX_LESSON_SUBTITLE_TASKS:
-        return
-    for tid in list(_lesson_subtitle_tasks):
-        if len(_lesson_subtitle_tasks) <= _MAX_LESSON_SUBTITLE_TASKS:
-            break
-        if _lesson_subtitle_tasks[tid]["status"] in ("completed", "failed"):
-            _lesson_subtitle_tasks.pop(tid, None)
-
-
-def _create_lesson_subtitle_task(lesson_id: str, video_file_ids: List[str]) -> str:
-    task_id = uuid.uuid4().hex[:12]
-    _lesson_subtitle_tasks[task_id] = {
-        "task_id": task_id,
-        "lesson_id": lesson_id,
-        "status": "pending",
-        "progress": 0.0,
-        "message": "等待生成字幕…",
-        "total": len(video_file_ids),
-        "done": 0,
-        "video_file_ids": video_file_ids,
-        "subtitle_file_ids": [],
-        "errors": [],
-        "started": time.time(),
-    }
-    _prune_lesson_subtitle_tasks()
-    return task_id
-
-
-def _run_lesson_subtitle_task(task_id: str) -> None:
-    """逐个视频识别并生成字幕，完成后把生成的 .srt 关联到课节。"""
-    state = _lesson_subtitle_tasks[task_id]
-    db = get_db()
-    generated: List[str] = []
-    errors: List[str] = []
-    try:
-        state["status"] = "processing"
-        videos = state["video_file_ids"]
-        for idx, file_id in enumerate(videos):
-            state["done"] = idx
-            state["progress"] = round(idx / len(videos) * 100, 1)
-            file = db.get_file(file_id)
-            name = file.original_filename if file else file_id
-            state["message"] = f"正在为第 {idx + 1}/{len(videos)} 个视频生成字幕…（{name}）"
-            try:
-                result = recognize_video_subtitle_sync(file_id)
-                subtitle_id = result.get("subtitle_file_id")
-                if subtitle_id:
-                    generated.append(subtitle_id)
-            except Exception as e:
-                errors.append(f"{name}: {e}")
-
-        state["done"] = len(videos)
-        state["progress"] = 100.0
-        state["subtitle_file_ids"] = generated
-        state["errors"] = errors
-
-        if generated:
-            lesson = db.get_course_lesson(state["lesson_id"])
-            if lesson:
-                merged = list(dict.fromkeys([*(lesson.subtitle_file_ids or []), *generated]))
-                db.update_course_lesson(state["lesson_id"], subtitle_file_ids=merged)
-            if errors:
-                state["status"] = "completed"
-                state["message"] = f"已生成 {len(generated)} 个字幕，{len(errors)} 个视频失败"
-            else:
-                state["status"] = "completed"
-                state["message"] = f"已生成 {len(generated)} 个字幕并关联到课节"
-        else:
-            state["status"] = "failed"
-            state["error"] = "；".join(errors) or "未能生成字幕"
-            state["message"] = "字幕生成失败"
-    except Exception as e:
-        state["status"] = "failed"
-        state["error"] = str(e)
-        state["message"] = "字幕生成失败"
+# 新建视频课节但没选字幕时，自动登记一个离线任务，由后台 worker 逐个视频识别并生成 .srt。
 
 
 def _start_lesson_subtitle_task(
     db,
     lesson,
     subtitle_file_ids: Optional[List[str]],
-    background_tasks: BackgroundTasks,
 ) -> Optional[str]:
-    """视频课节没有字幕时启动字幕生成任务，返回 task_id；否则返回 None。"""
+    """视频课节没有字幕时登记字幕生成任务，返回 task_id；否则返回 None。"""
     if subtitle_file_ids:
         return None
     video_ids = [
@@ -410,36 +326,49 @@ def _start_lesson_subtitle_task(
     ]
     if not video_ids:
         return None
-    task_id = _create_lesson_subtitle_task(lesson.id, video_ids)
-    background_tasks.add_task(_run_lesson_subtitle_task, task_id)
-    return task_id
+    task = enqueue_task(
+        "lesson_subtitle",
+        f"课节字幕生成 · {lesson.name}",
+        payload={"lesson_id": lesson.id, "video_file_ids": video_ids},
+    )
+    return task["id"]
 
 
 @router.get("/subtitle-tasks/{task_id}")
 async def lesson_subtitle_task_progress(task_id: str):
-    """查询课节视频字幕生成任务进度。"""
-    task = _lesson_subtitle_tasks.get(task_id)
+    """查询课节视频字幕生成任务进度（数据来自统一离线任务队列）。"""
+    task = get_db().get_offline_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
+    extra = task.get("state") or {}
+    started = task.get("started_at") or task.get("created_at")
+    try:
+        from datetime import datetime, timezone
+
+        finished = task.get("finished_at") or datetime.now(timezone.utc).isoformat()
+        elapsed = (
+            datetime.fromisoformat(finished.replace("Z", "+00:00"))
+            - datetime.fromisoformat(started.replace("Z", "+00:00"))
+        ).total_seconds()
+    except (TypeError, ValueError):
+        elapsed = 0.0
     return {
-        "task_id": task["task_id"],
-        "lesson_id": task["lesson_id"],
+        "task_id": task["id"],
+        "lesson_id": (task.get("payload") or {}).get("lesson_id"),
         "status": task["status"],
         "progress": task["progress"],
         "message": task["message"],
         "total": task["total"],
         "done": task["done"],
-        "subtitle_file_ids": task["subtitle_file_ids"],
-        "errors": task["errors"],
-        "elapsed": round(time.time() - task["started"], 1),
+        "subtitle_file_ids": extra.get("subtitle_file_ids") or [],
+        "errors": extra.get("errors") or [],
+        "elapsed": round(max(elapsed, 0.0), 1),
         "error": task.get("error"),
     }
 
 
 @router.post("/{course_id}/lessons")
-async def create_lesson(
-    course_id: str, req: CreateLessonRequest, background_tasks: BackgroundTasks
-):
+async def create_lesson(course_id: str, req: CreateLessonRequest):
     """Create a lesson. media_file_ids required; subtitle_file_ids (video) or lyrics_file_ids (audio) optional.
 
     视频课节未提供字幕时，自动创建后台任务为视频生成 .srt 并关联到课节。
@@ -472,7 +401,7 @@ async def create_lesson(
         lyrics_file_ids=req.lyrics_file_ids,
         language=req.language,
     )
-    task_id = _start_lesson_subtitle_task(db, c, req.subtitle_file_ids, background_tasks)
+    task_id = _start_lesson_subtitle_task(db, c, req.subtitle_file_ids)
     item = _lesson_to_item(c)
     if task_id:
         item["subtitle_task_id"] = task_id

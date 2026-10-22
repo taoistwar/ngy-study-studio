@@ -18,6 +18,7 @@ import {
   UserOutlined,
   PlayCircleOutlined,
   CustomerServiceOutlined,
+  ScheduleOutlined,
 } from '@ant-design/icons'
 import { useNavigate, useLocation } from 'react-router-dom'
 
@@ -27,6 +28,7 @@ const { Header, Content } = AntLayout
 const KEY_TO_PATH: Record<string, string> = {
   '/': '/',
   '/offline': '/offline',
+  '/offline-tasks': '/offline-tasks',
   '/realtime': '/realtime',
   '/streaming': '/streaming',
   '/history': '/history',
@@ -54,6 +56,7 @@ Object.entries(KEY_TO_PATH).forEach(([key, path]) => {
 
 const menuItems: MenuProps['items'] = [
   { key: '/', icon: <HomeOutlined />, label: '首页' },
+  { key: '/offline-tasks', icon: <ScheduleOutlined />, label: '离线任务' },
   {
     key: 'asr',
     icon: <AudioOutlined />,

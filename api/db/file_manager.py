@@ -398,6 +398,44 @@ class DatabaseManager:
             )
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_interpretation_qa_session ON interpretation_qa(session_id)")
 
+        # 离线任务队列：识别、合成、预览等长任务统一排队，由后台 worker 按优先级执行
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS offline_tasks (
+                id TEXT PRIMARY KEY,
+                type TEXT NOT NULL,
+                title TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                priority INTEGER NOT NULL DEFAULT 0,
+                progress REAL NOT NULL DEFAULT 0,
+                message TEXT DEFAULT '',
+                total INTEGER NOT NULL DEFAULT 0,
+                done INTEGER NOT NULL DEFAULT 0,
+                payload TEXT DEFAULT '{}',
+                result TEXT,
+                error TEXT,
+                state TEXT DEFAULT '{}',
+                cancel_requested INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                started_at TEXT,
+                finished_at TEXT
+            )
+        """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_offline_tasks_status ON offline_tasks(status)")
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_offline_tasks_queue ON offline_tasks(status, priority, created_at)"
+        )
+        # 单行配置：工作时间段（可多段）、临时暂停截止时间
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS offline_task_settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                settings TEXT NOT NULL
+            )
+        """)
+        cursor.execute(
+            "INSERT OR IGNORE INTO offline_task_settings (id, settings) VALUES (1, '{}')"
+        )
+
         # 课程系统：courses（课程/一门课）、course_chapters（章节）、course_lessons（课节）
         # 含旧表改名迁移（course_sets/course_directories/courses -> 新三表，保留数据）
         self._migrate_course_schema(conn)
@@ -3304,6 +3342,346 @@ class DatabaseManager:
             current_id = d.parent_id
         return path
 
+
+    # ============== Offline Tasks ==============
+
+    @staticmethod
+    def _offline_task_row_to_dict(row) -> dict:
+        def _loads(raw, default):
+            if not raw:
+                return default
+            try:
+                return json.loads(raw)
+            except (TypeError, json.JSONDecodeError):
+                return default
+
+        return {
+            "id": row["id"],
+            "type": row["type"],
+            "title": row["title"],
+            "status": row["status"],
+            "priority": int(row["priority"] or 0),
+            "progress": float(row["progress"] or 0),
+            "message": row["message"] or "",
+            "total": int(row["total"] or 0),
+            "done": int(row["done"] or 0),
+            "payload": _loads(row["payload"], {}),
+            "result": _loads(row["result"], None) if row["result"] else None,
+            "error": row["error"],
+            "state": _loads(row["state"], {}),
+            "cancel_requested": bool(row["cancel_requested"]),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "started_at": row["started_at"],
+            "finished_at": row["finished_at"],
+        }
+
+    def add_offline_task(
+        self,
+        task_type: str,
+        title: str,
+        payload: Optional[dict] = None,
+        priority: int = 0,
+    ) -> dict:
+        """Create a pending offline task and return it."""
+        task_id = uuid.uuid4().hex[:12]
+        now = datetime.now(timezone.utc).isoformat()
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            """INSERT INTO offline_tasks
+               (id, type, title, status, priority, progress, message, total, done,
+                payload, state, created_at, updated_at)
+               VALUES (?, ?, ?, 'pending', ?, 0, '等待开始…', 0, 0, ?, '{}', ?, ?)""",
+            (
+                task_id,
+                task_type,
+                title,
+                int(priority or 0),
+                json.dumps(payload or {}, ensure_ascii=False),
+                now,
+                now,
+            ),
+        )
+        cursor.execute("SELECT * FROM offline_tasks WHERE id = ?", (task_id,))
+        row = cursor.fetchone()
+        conn.commit()
+        conn.close()
+        return self._offline_task_row_to_dict(row)
+
+    def get_offline_task(self, task_id: str) -> Optional[dict]:
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM offline_tasks WHERE id = ?", (task_id,))
+        row = cursor.fetchone()
+        conn.close()
+        return self._offline_task_row_to_dict(row) if row else None
+
+    @staticmethod
+    def _offline_task_where(
+        status: Optional[str] = None,
+        task_type: Optional[str] = None,
+        search: Optional[str] = None,
+    ) -> Tuple[str, list]:
+        conditions: List[str] = []
+        params: list = []
+        if status:
+            conditions.append("status = ?")
+            params.append(status)
+        if task_type:
+            conditions.append("type = ?")
+            params.append(task_type)
+        if search and search.strip():
+            keyword = f"%{search.strip()}%"
+            conditions.append("(title LIKE ? OR message LIKE ? OR id LIKE ?)")
+            params.extend([keyword, keyword, keyword])
+        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        return where, params
+
+    def list_offline_tasks(
+        self,
+        status: Optional[str] = None,
+        task_type: Optional[str] = None,
+        search: Optional[str] = None,
+        limit: Optional[int] = None,
+        offset: Optional[int] = None,
+    ) -> List[dict]:
+        where, params = self._offline_task_where(status, task_type, search)
+        sql = f"SELECT * FROM offline_tasks {where} ORDER BY created_at DESC, id DESC"
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            params = [*params, limit, offset or 0]
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(sql, params)
+        rows = cursor.fetchall()
+        conn.close()
+        return [self._offline_task_row_to_dict(r) for r in rows]
+
+    def count_offline_tasks(
+        self,
+        status: Optional[str] = None,
+        task_type: Optional[str] = None,
+        search: Optional[str] = None,
+    ) -> int:
+        where, params = self._offline_task_where(status, task_type, search)
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(f"SELECT COUNT(*) FROM offline_tasks {where}", params)
+        count = cursor.fetchone()[0]
+        conn.close()
+        return int(count or 0)
+
+    def claim_next_offline_task(self) -> Optional[dict]:
+        """Atomically move the highest-priority pending task to processing."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        try:
+            cursor.execute("BEGIN IMMEDIATE")
+            cursor.execute(
+                """SELECT * FROM offline_tasks
+                   WHERE status = 'pending'
+                   ORDER BY priority DESC, created_at ASC, id ASC
+                   LIMIT 1"""
+            )
+            row = cursor.fetchone()
+            if not row:
+                conn.commit()
+                return None
+            now = datetime.now(timezone.utc).isoformat()
+            cursor.execute(
+                """UPDATE offline_tasks
+                   SET status = 'processing', message = ?, started_at = ?, updated_at = ?
+                   WHERE id = ?""",
+                ("开始执行…", now, now, row["id"]),
+            )
+            cursor.execute("SELECT * FROM offline_tasks WHERE id = ?", (row["id"],))
+            claimed = cursor.fetchone()
+            conn.commit()
+            return self._offline_task_row_to_dict(claimed)
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def save_offline_task_state(self, task_id: str, state: dict) -> None:
+        """Persist progress/result and any task-specific extra fields."""
+        now = datetime.now(timezone.utc).isoformat()
+        base_keys = {
+            "id",
+            "type",
+            "title",
+            "status",
+            "priority",
+            "progress",
+            "message",
+            "total",
+            "done",
+            "payload",
+            "result",
+            "error",
+            "state",
+            "cancel_requested",
+            "created_at",
+            "updated_at",
+            "started_at",
+            "finished_at",
+        }
+        status = state.get("status") or "processing"
+        terminal = status in ("completed", "failed", "canceled")
+        extra = {k: v for k, v in state.items() if k not in base_keys}
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            """UPDATE offline_tasks SET
+                 status = ?, progress = ?, message = ?, total = ?, done = ?,
+                 result = ?, error = ?, state = ?, updated_at = ?,
+                 finished_at = CASE WHEN ? = 1 THEN ? ELSE finished_at END
+               WHERE id = ?""",
+            (
+                status,
+                float(state.get("progress") or 0),
+                state.get("message") or "",
+                int(state.get("total") or 0),
+                int(state.get("done") or 0),
+                json.dumps(state.get("result"), ensure_ascii=False)
+                if state.get("result") is not None
+                else None,
+                state.get("error"),
+                json.dumps(extra, ensure_ascii=False, default=str),
+                now,
+                1 if terminal else 0,
+                now,
+                task_id,
+            ),
+        )
+        conn.commit()
+        conn.close()
+
+    def update_offline_task_priority(self, task_id: str, priority: int) -> Optional[dict]:
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "UPDATE offline_tasks SET priority = ?, updated_at = ? WHERE id = ?",
+            (int(priority), datetime.now(timezone.utc).isoformat(), task_id),
+        )
+        conn.commit()
+        cursor.execute("SELECT * FROM offline_tasks WHERE id = ?", (task_id,))
+        row = cursor.fetchone()
+        conn.close()
+        return self._offline_task_row_to_dict(row) if row else None
+
+    def cancel_offline_task(self, task_id: str) -> Optional[dict]:
+        """Cancel a pending task, or request cancellation of a running one."""
+        task = self.get_offline_task(task_id)
+        if not task:
+            return None
+        now = datetime.now(timezone.utc).isoformat()
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        if task["status"] == "pending":
+            cursor.execute(
+                """UPDATE offline_tasks
+                   SET status = 'canceled', message = '已取消', updated_at = ?, finished_at = ?
+                   WHERE id = ?""",
+                (now, now, task_id),
+            )
+        elif task["status"] == "processing":
+            cursor.execute(
+                """UPDATE offline_tasks
+                   SET cancel_requested = 1, message = '取消请求已提交，等待当前步骤结束…', updated_at = ?
+                   WHERE id = ?""",
+                (now, task_id),
+            )
+        conn.commit()
+        conn.close()
+        return self.get_offline_task(task_id)
+
+    def retry_offline_task(self, task_id: str) -> Optional[dict]:
+        """Requeue a failed/canceled task (or a task whose worker died)."""
+        task = self.get_offline_task(task_id)
+        if not task:
+            return None
+        if task["status"] not in ("failed", "canceled"):
+            return task
+        now = datetime.now(timezone.utc).isoformat()
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            """UPDATE offline_tasks SET
+                 status = 'pending', progress = 0, message = '等待重试…',
+                 done = 0, result = NULL, error = NULL, state = '{}',
+                 cancel_requested = 0, started_at = NULL, finished_at = NULL, updated_at = ?
+               WHERE id = ?""",
+            (now, task_id),
+        )
+        conn.commit()
+        conn.close()
+        return self.get_offline_task(task_id)
+
+    def reset_running_offline_tasks(self) -> int:
+        """Requeue tasks left running by a previous process."""
+        now = datetime.now(timezone.utc).isoformat()
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            """UPDATE offline_tasks SET
+                 status = 'pending', progress = 0, message = '服务重启，已重新排队',
+                 done = 0, state = '{}', cancel_requested = 0,
+                 started_at = NULL, finished_at = NULL, updated_at = ?
+               WHERE status = 'processing'""",
+            (now,),
+        )
+        count = cursor.rowcount
+        conn.commit()
+        conn.close()
+        return int(count or 0)
+
+    def is_offline_task_cancel_requested(self, task_id: str) -> bool:
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute("SELECT cancel_requested FROM offline_tasks WHERE id = ?", (task_id,))
+        row = cursor.fetchone()
+        conn.close()
+        return bool(row and row[0])
+
+    def delete_offline_task(self, task_id: str) -> bool:
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "DELETE FROM offline_tasks WHERE id = ? AND status IN ('completed', 'failed', 'canceled')",
+            (task_id,),
+        )
+        deleted = cursor.rowcount > 0
+        conn.commit()
+        conn.close()
+        return deleted
+
+    def get_offline_task_settings(self) -> dict:
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute("SELECT settings FROM offline_task_settings WHERE id = 1")
+        row = cursor.fetchone()
+        conn.close()
+        if not row or not row[0]:
+            return {}
+        try:
+            data = json.loads(row[0])
+            return data if isinstance(data, dict) else {}
+        except (TypeError, json.JSONDecodeError):
+            return {}
+
+    def save_offline_task_settings(self, settings: dict) -> dict:
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "UPDATE offline_task_settings SET settings = ? WHERE id = 1",
+            (json.dumps(settings, ensure_ascii=False),),
+        )
+        conn.commit()
+        conn.close()
+        return settings
 
 # ============== Audio Utilities ==============
 

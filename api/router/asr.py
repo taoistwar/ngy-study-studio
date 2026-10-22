@@ -8,13 +8,11 @@ import re
 import shutil
 import subprocess
 import tempfile
-import time
-import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from fastapi import APIRouter, BackgroundTasks, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.websockets import WebSocket, WebSocketDisconnect
 from nb_log import get_logger
 from pydantic import BaseModel
@@ -30,6 +28,7 @@ from api.db.file_manager import (
     split_long_audio,
 )
 from api.gpu import GPU_LOCK
+from api.offline_task_manager import TaskCancelled, enqueue_task
 
 router = APIRouter(prefix="/api/asr", tags=["asr"])
 
@@ -233,6 +232,7 @@ class RecognizeRequest(BaseModel):
     generate_lyrics: bool = False
     generate_subtitle: bool = False
     generate_text: bool = False
+    priority: int = 0
 
 
 class ASRResult(BaseModel):
@@ -249,38 +249,7 @@ class ASRResult(BaseModel):
 
 # 识别是分钟级的活：模型加载（含强制对齐，实测约 1 分钟）+ 逐段推理，长音频还会更久。
 # 挂在单个 HTTP 请求上，前端 10 分钟就超时并误报「识别失败」，而后端其实还在跑。
-# 因此 POST 只登记任务并立即返回，前端用 GET /asr/tasks/{task_id} 轮询进度。
-_asr_tasks: dict[str, dict] = {}
-_MAX_ASR_TASKS = 20
-
-
-def _prune_asr_tasks() -> None:
-    """只保留最近若干条已结束的任务，避免任务表无限增长。"""
-    if len(_asr_tasks) <= _MAX_ASR_TASKS:
-        return
-    for tid in list(_asr_tasks):
-        if len(_asr_tasks) <= _MAX_ASR_TASKS:
-            break
-        if _asr_tasks[tid]["status"] in ("completed", "failed"):
-            _asr_tasks.pop(tid, None)
-
-
-def _create_asr_task(message: str) -> str:
-    """登记一个后台识别任务并返回 task_id。"""
-    task_id = uuid.uuid4().hex[:12]
-    _asr_tasks[task_id] = {
-        "task_id": task_id,
-        "status": "pending",
-        "progress": 0.0,
-        "message": message,
-        "total": 0,
-        "done": 0,
-        "result": None,
-        "error": None,
-        "started": time.time(),
-    }
-    _prune_asr_tasks()
-    return task_id
+# 因此 POST 只登记离线任务并立即返回，前端用 GET /asr/tasks/{task_id} 轮询进度。
 
 
 def _friendly_error(exc: Exception) -> str:
@@ -329,9 +298,8 @@ async def _start_offline_task(
     file_id: str,
     request: RecognizeRequest,
     expect_video: bool,
-    background_tasks: BackgroundTasks,
 ):
-    """校验文件后立即返回 task_id，真正的识别丢到后台线程执行。"""
+    """校验文件后把识别登记为离线任务，返回 task_id 供前端轮询。"""
     db = get_db()
     file = db.get_file(file_id)
     if not file:
@@ -342,21 +310,34 @@ async def _start_offline_task(
     if not expect_video and file.file_type not in ("audio", "video"):
         raise HTTPException(status_code=400, detail="只能识别音频或视频文件")
 
-    task_id = _create_asr_task("等待开始…")
-    background_tasks.add_task(_run_offline_task, task_id, file_id, request, expect_video)
-    return {"task_id": task_id, "status": "pending", "total": 0}
+    task = enqueue_task(
+        "asr_offline",
+        f"{'视频识别' if expect_video else '离线识别'} · {file.original_filename}",
+        payload={
+            "file_id": file_id,
+            "expect_video": expect_video,
+            "model_name": request.model_name,
+            "max_split_duration": request.max_split_duration,
+            "generate_lyrics": request.generate_lyrics,
+            "generate_subtitle": request.generate_subtitle,
+            "generate_text": request.generate_text,
+        },
+        priority=request.priority,
+    )
+    return {"task_id": task["id"], "status": "pending", "total": 0}
 
 
-def _run_offline_task(
-    task_id: str,
+def _run_offline_job(
+    state: dict,
     file_id: str,
     request: RecognizeRequest,
     expect_video: bool,
 ) -> None:
-    """后台完成整条离线识别链路（BackgroundTasks 对同步函数会用线程池执行）。"""
-    state = _asr_tasks[task_id]
+    """执行整条离线识别链路；由离线任务 worker 或课节字幕任务调用。"""
     db = get_db()
     try:
+        if hasattr(state, "check_cancelled"):
+            state.check_cancelled()
         state["status"] = "processing"
         file = db.get_file(file_id)
         if not file:
@@ -417,74 +398,104 @@ def _run_offline_task(
         state["progress"] = 100.0
         state["status"] = "completed"
         state["message"] = result.get("summary") or "识别完成"
+    except TaskCancelled:
+        raise
     except HTTPException as e:
-        logger.warning(f"ASR task {task_id} failed: {e.detail}")
+        logger.warning(f"ASR task for {file_id} failed: {e.detail}")
         state["status"] = "failed"
         state["error"] = e.detail
     except Exception as e:
-        logger.exception(f"ASR task {task_id} failed: {e}")
+        logger.exception(f"ASR task for {file_id} failed: {e}")
         state["status"] = "failed"
         state["error"] = _friendly_error(e)
 
 
-def recognize_video_subtitle_sync(file_id: str, model_name: str = "Qwen3-ASR-1.7B") -> dict:
-    """同步识别视频并生成 .srt，供课程等流程在自己的后台任务里复用。
-
-    不向用户暴露单视频的 ASR 任务，只借用内部识别链路；失败直接抛异常，
-    成功返回识别结果（含 subtitle_file_id）。
-    """
-    task_id = _create_asr_task("等待生成字幕…")
+def run_realtime_recognition(state: dict, file_id: str, model_name: str) -> None:
+    """录音识别：对已上传的录音文件跑一次 ASR 并写入识别记录。"""
+    db = get_db()
     try:
-        _run_offline_task(
-            task_id,
-            file_id,
-            RecognizeRequest(model_name=model_name, generate_subtitle=True),
-            expect_video=True,
+        state["status"] = "processing"
+        state["message"] = "正在加载识别模型…"
+        asr = ASRModel()
+        asr.load_model(model_name)
+        if hasattr(state, "check_cancelled"):
+            state.check_cancelled()
+        file = db.get_file(file_id)
+        if not file:
+            raise HTTPException(status_code=404, detail="文件不存在")
+        state["message"] = "正在识别录音…"
+        result = asr.transcribe_file(str(db.get_full_file_path(file.file_path)))
+
+        history_id = db.add_asr_history(
+            file_id=file_id,
+            text=result.text,
+            model_name=model_name,
+            language=result.language,
+            source_type="realtime",
         )
-        task = _asr_tasks.get(task_id) or {}
-        if task.get("status") != "completed":
-            raise RuntimeError(task.get("error") or "字幕生成失败")
-        result = task.get("result") or {}
-        if not result.get("subtitle_file_id"):
-            raise RuntimeError("未生成字幕文件（视频可能没有音频或没有识别到语音）")
-        return result
-    finally:
-        _asr_tasks.pop(task_id, None)
+
+        state["result"] = {
+            "id": history_id,
+            "file_id": file_id,
+            "text": result.text,
+            "model_name": model_name,
+            "language": result.language,
+            "source_type": "realtime",
+            "created_at": datetime.now().isoformat(),
+        }
+        state["progress"] = 100.0
+        state["status"] = "completed"
+        state["message"] = "识别完成"
+    except TaskCancelled:
+        raise
+    except Exception as e:
+        state["status"] = "failed"
+        state["error"] = _friendly_error(e)
+        raise
 
 
 @router.get("/tasks/{task_id}")
 async def asr_task_progress(task_id: str):
     """查询后台识别任务进度，完成后从 result 取识别结果与生成的歌词/字幕文件。"""
-    task = _asr_tasks.get(task_id)
+    task = get_db().get_offline_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
+    started = task.get("started_at") or task["created_at"]
+    finished = task.get("finished_at") or datetime.now(timezone.utc).isoformat()
+    try:
+        elapsed = (
+            datetime.fromisoformat(finished.replace("Z", "+00:00"))
+            - datetime.fromisoformat(started.replace("Z", "+00:00"))
+        ).total_seconds()
+    except (TypeError, ValueError):
+        elapsed = 0.0
     return {
-        "task_id": task["task_id"],
+        "task_id": task["id"],
         "status": task["status"],
         "progress": task["progress"],
         "message": task["message"],
         "total": task["total"],
         "done": task["done"],
-        "elapsed": round(time.time() - task["started"], 1),
-        "result": task["result"],
-        "error": task["error"],
+        "elapsed": round(max(elapsed, 0.0), 1),
+        "result": task.get("result"),
+        "error": task.get("error"),
     }
 
 
 @router.post("/offline/audio/{file_id}")
-async def recognize_audio(file_id: str, request: RecognizeRequest, background_tasks: BackgroundTasks):
+async def recognize_audio(file_id: str, request: RecognizeRequest):
     """识别已有音频文件：立即返回 task_id，进度用 GET /asr/tasks/{task_id} 轮询。"""
-    return await _start_offline_task(file_id, request, expect_video=False, background_tasks=background_tasks)
+    return await _start_offline_task(file_id, request, expect_video=False)
 
 
 @router.post("/offline/video/{file_id}")
-async def recognize_video(file_id: str, request: RecognizeRequest, background_tasks: BackgroundTasks):
+async def recognize_video(file_id: str, request: RecognizeRequest):
     """识别已有视频文件：立即返回 task_id，进度用 GET /asr/tasks/{task_id} 轮询。"""
-    return await _start_offline_task(file_id, request, expect_video=True, background_tasks=background_tasks)
+    return await _start_offline_task(file_id, request, expect_video=True)
 
 
 @router.post("/offline/{file_id}")
-async def recognize_file(file_id: str, request: RecognizeRequest, background_tasks: BackgroundTasks):
+async def recognize_file(file_id: str, request: RecognizeRequest):
     """Legacy endpoint preserved for compatibility.
 
     This route inspects the file type in the database and forwards the
@@ -498,9 +509,9 @@ async def recognize_file(file_id: str, request: RecognizeRequest, background_tas
         raise HTTPException(status_code=404, detail="文件不存在")
 
     if file.file_type == "video":
-        return await _start_offline_task(file_id, request, expect_video=True, background_tasks=background_tasks)
+        return await _start_offline_task(file_id, request, expect_video=True)
     if file.file_type == "audio":
-        return await _start_offline_task(file_id, request, expect_video=False, background_tasks=background_tasks)
+        return await _start_offline_task(file_id, request, expect_video=False)
     raise HTTPException(status_code=400, detail="只能识别音频或视频文件")
 
 
@@ -567,6 +578,8 @@ def _process_units(
                 state["message"] = "时间戳对齐不可用，改按文本长度估算时间轴…"
 
         for idx, unit in enumerate(units):
+            if state is not None and hasattr(state, "check_cancelled"):
+                state.check_cancelled()
             logger.info(f"Processing unit {idx + 1}/{len(units)}: {unit.id}")
             if state is not None:
                 state["done"] = idx
@@ -876,50 +889,37 @@ def _process_units(
 async def realtime_upload(
     file: UploadFile = File(...),
     model_name: str = Form("Qwen3-ASR-1.7B"),
+    priority: int = Form(0),
 ):
-    """Recognize speech from realtime recorded audio."""
+    """Upload a recording and enqueue it as an offline recognition task."""
     db = get_db()
-    asr = ASRModel()
-
-    # Save uploaded file temporarily
-    temp_dir = Path(tempfile.gettempdir())
-    temp_path = temp_dir / file.filename
-
-    with open(temp_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
-
+    suffix = Path(file.filename or "recording.wav").suffix or ".wav"
+    temp_path = ""
     try:
-        # Add file
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+            shutil.copyfileobj(file.file, tmp)
+            temp_path = tmp.name
         file_record = db.add_file(
-            source_path=str(temp_path),
+            source_path=temp_path,
+            original_filename=file.filename or f"recording{suffix}",
             file_type="audio",
         )
+    finally:
+        if temp_path:
+            Path(temp_path).unlink(missing_ok=True)
 
-        # Run ASR
-        asr.load_model(model_name)
-        result = asr.transcribe_file(str(temp_path))
-
-        # Save history
-        history_id = db.add_asr_history(
-            file_id=file_record.id,
-            text=result.text,
-            model_name=model_name,
-            language=result.language,
-            source_type="realtime",
-        )
-
-        return {
-            "id": history_id,
-            "file_id": file_record.id,
-            "text": result.text,
-            "model_name": model_name,
-            "language": result.language,
-            "source_type": "realtime",
-            "created_at": datetime.now().isoformat(),
-        }
-
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    task = enqueue_task(
+        "asr_realtime",
+        f"录音识别 · {file_record.original_filename}",
+        payload={"file_id": file_record.id, "model_name": model_name},
+        priority=priority,
+    )
+    return {
+        "task_id": task["id"],
+        "status": "pending",
+        "file_id": file_record.id,
+        "source_type": "realtime",
+    }
 
 
 @router.websocket("/realtime")

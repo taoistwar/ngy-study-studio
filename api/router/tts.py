@@ -6,11 +6,12 @@ import uuid
 from pathlib import Path
 from typing import Callable, List, Optional
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException
+from fastapi import APIRouter, HTTPException
 from nb_log import get_logger
 from pydantic import BaseModel
 
 from api.db.file_manager import get_db
+from api.offline_task_manager import TaskCancelled, enqueue_task
 from api.tts.dub import concat_wav_files, mix_timeline
 from api.tts.model import (
     SPEED_MAX,
@@ -38,6 +39,7 @@ class TTSGenerateRequest(BaseModel):
     parent_id: Optional[str] = None
     # 传入表示这是在分段合成流程里单独重做某一段：结果按「片段音频」单独落库，便于逐段试听
     segment_index: Optional[int] = None
+    priority: int = 0
 
 
 class TTSSplitRequest(BaseModel):
@@ -70,6 +72,7 @@ class TTSDubRequest(BaseModel):
     language: Optional[str] = "Chinese"
     speed: Optional[float] = 1.0  # 语速倍率，1.0 为原始速度
     folder_id: Optional[str] = None
+    priority: int = 0
 
 
 class PreviewTextCreate(BaseModel):
@@ -87,6 +90,7 @@ class PreviewGenerateRequest(BaseModel):
     voice_id: Optional[str] = None
     preview_text_id: Optional[str] = None
     speed: Optional[float] = 1.0  # 语速倍率，1.0 为原始速度
+    priority: int = 0
 
 
 def _resolve_speed(speed: Optional[float]) -> float:
@@ -100,46 +104,17 @@ def _resolve_speed(speed: Optional[float]) -> float:
     return value
 
 
-# 单句合成 / 配音的后台任务表：这两种合成同样可能耗时十几分钟以上（长文本或整篇字幕），
-# 若挂在单个 HTTP 请求上，会被前端 10 分钟超时误判为「合成失败」，而后端其实还在跑。
-_tts_tasks: dict[str, dict] = {}
-_MAX_TTS_TASKS = 20
-
-
-def _prune_tts_tasks() -> None:
-    """只保留最近若干条已结束的任务，避免任务表无限增长。"""
-    if len(_tts_tasks) <= _MAX_TTS_TASKS:
-        return
-    for tid in list(_tts_tasks):
-        if len(_tts_tasks) <= _MAX_TTS_TASKS:
-            break
-        if _tts_tasks[tid]["status"] in ("completed", "failed"):
-            _tts_tasks.pop(tid, None)
-
-
-def _create_tts_task(total: int, message: str) -> str:
-    """登记一个后台合成任务并返回 task_id。"""
-    task_id = uuid.uuid4().hex[:12]
-    _tts_tasks[task_id] = {
-        "task_id": task_id,
-        "status": "pending",
-        "progress": 0.0,
-        "message": message,
-        "total": total,
-        "done": 0,
-        "result": None,
-        "error": None,
-        "started": time.time(),
-    }
-    _prune_tts_tasks()
-    return task_id
-
-
+# 单句合成 / 配音同样可能耗时十几分钟以上（长文本或整篇字幕），
+# 因此统一交给离线任务队列，前端轮询进度，避免单个请求被 10 分钟超时误判为失败。
 def _wait_for_gpu(state: dict, interval: float = 2.0) -> None:
-    """GPU 被其他合成任务占用时，先向把「排队中」透出给前端，避免看起来像卡死。"""
+    """GPU 被其他合成任务占用时，先把「排队中」透出给前端，避免看起来像卡死。"""
+    waited = 0
     while inference_busy():
-        state["message"] = f"排队等待其他合成任务…（已等待 {int(time.time() - state['started'])} 秒）"
+        if hasattr(state, "check_cancelled"):
+            state.check_cancelled()
+        state["message"] = f"排队等待其他合成任务…（已等待 {waited} 秒）"
         time.sleep(interval)
+        waited += int(interval)
 
 
 def _save_tts_audio(
@@ -181,24 +156,7 @@ def _save_tts_audio(
         Path(temp_path).unlink(missing_ok=True)
 
 
-# 预览生成任务进度表（与 merge 的 _merge_tasks 同一模式）。
-# 批量合成一条就要数分钟（9 音色 ≈ 半小时），必须放到后台线程执行并提供进度查询，
-# 否则请求会把事件循环占满，期间所有接口都无响应。
-_preview_tasks: dict[str, dict] = {}
-_MAX_PREVIEW_TASKS = 20
-
-
-def _prune_preview_tasks() -> None:
-    """只保留最近若干条已结束的任务，避免进度表无限增长。"""
-    if len(_preview_tasks) <= _MAX_PREVIEW_TASKS:
-        return
-    for tid in list(_preview_tasks):
-        if len(_preview_tasks) <= _MAX_PREVIEW_TASKS:
-            break
-        if _preview_tasks[tid]["status"] in ("completed", "failed"):
-            _preview_tasks.pop(tid, None)
-
-
+# 批量预览合成一条就要数分钟（9 音色 ≈ 半小时），同样交给离线任务队列执行并提供进度查询。
 @router.get("/voices")
 async def list_voices():
     """List all TTS voices (builtin + cloned) for dropdown."""
@@ -307,7 +265,7 @@ async def delete_voice(voice_id: str):
 
 
 @router.post("/generate")
-async def tts_generate(req: TTSGenerateRequest, background_tasks: BackgroundTasks):
+async def tts_generate(req: TTSGenerateRequest):
     """
     启动单句合成任务：校验通过后立即返回 task_id，真正合成交给后台线程。
     长文本单条就可能跑十几分钟，挂在请求上会被前端 10 分钟超时误判为失败，
@@ -330,23 +288,26 @@ async def tts_generate(req: TTSGenerateRequest, background_tasks: BackgroundTask
 
     # 长文本会在模型层按 ~100 字自动分段合成，这里用同一规则先算出段数，进度才有意义
     total_chunks = len(split_text_for_tts(req.text)) or 1
-    task_id = _create_tts_task(total=total_chunks, message="等待开始…")
-    background_tasks.add_task(
-        _run_generate_task,
-        task_id,
-        req.text.strip(),
-        voice_id,
-        language,
-        speed,
-        req.folder_id or None,
-        req.parent_id or None,
-        req.segment_index,
+    label = " ".join(req.text.strip().split())[:24]
+    task = enqueue_task(
+        "tts_generate",
+        f"离线合成 · {label}",
+        payload={
+            "text": req.text.strip(),
+            "voice_id": voice_id,
+            "language": language,
+            "speed": speed,
+            "folder_id": req.folder_id or None,
+            "parent_id": req.parent_id or None,
+            "segment_index": req.segment_index,
+        },
+        priority=req.priority,
     )
-    return {"task_id": task_id, "status": "pending", "total": total_chunks}
+    return {"task_id": task["id"], "status": "pending", "total": total_chunks}
 
 
-def _run_generate_task(
-    task_id: str,
+def _run_generate_job(
+    state: dict,
     text: str,
     voice_id: str,
     language: str,
@@ -355,10 +316,11 @@ def _run_generate_task(
     parent_id: Optional[str],
     segment_index: Optional[int] = None,
 ) -> None:
-    """后台完成单句合成并落库（BackgroundTasks 对同步函数会用线程池执行）。"""
-    state = _tts_tasks[task_id]
+    """完成单句合成并落库；由离线任务 worker 调用。"""
     db = get_db()
     try:
+        if hasattr(state, "check_cancelled"):
+            state.check_cancelled()
         voice = db.get_tts_voice(voice_id)
         if not voice:
             raise HTTPException(status_code=404, detail=f"音色不存在: {voice_id}")
@@ -370,6 +332,8 @@ def _run_generate_task(
         state["message"] = f"正在合成语音…（共 {total_chunks} 段）" if total_chunks > 1 else "正在合成语音…"
 
         def _on_chunk(done: int, total: int) -> None:
+            if hasattr(state, "check_cancelled"):
+                state.check_cancelled()
             state["done"] = done
             state["total"] = total
             state["progress"] = round(done / total * 100, 1)
@@ -377,6 +341,8 @@ def _run_generate_task(
 
         wav_bytes, _ = _generate_one_segment(db, voice, text, language, speed, on_progress=_on_chunk)
 
+        if hasattr(state, "check_cancelled"):
+            state.check_cancelled()
         state["message"] = "正在保存文件…"
         if segment_index is None:
             filename = f"tts_{uuid.uuid4().hex[:12]}.wav"
@@ -400,12 +366,14 @@ def _run_generate_task(
         state["progress"] = 100.0
         state["status"] = "completed"
         state["message"] = "合成完成"
+    except TaskCancelled:
+        raise
     except HTTPException as e:
-        logger.warning(f"Generate task {task_id} failed: {e.detail}")
+        logger.warning(f"Generate task failed: {e.detail}")
         state["status"] = "failed"
         state["error"] = e.detail
     except Exception as e:
-        logger.exception(f"Generate task {task_id} failed: {e}")
+        logger.exception(f"Generate task failed: {e}")
         state["status"] = "failed"
         state["error"] = f"语音合成失败: {e}"
 
@@ -536,7 +504,7 @@ async def tts_compose(req: TTSComposeRequest):
 
 
 @router.post("/dub")
-async def tts_dub(req: TTSDubRequest, background_tasks: BackgroundTasks):
+async def tts_dub(req: TTSDubRequest):
     """
     启动配音任务：校验通过后立即返回 task_id，逐行合成在后台线程执行。
     整篇字幕往往远超前端 10 分钟超时，前端用 GET /tts/tasks/{task_id} 轮询进度。
@@ -580,23 +548,25 @@ async def tts_dub(req: TTSDubRequest, background_tasks: BackgroundTasks):
     speed = _resolve_speed(req.speed)
 
     base_name = Path(file_record.original_filename or path.name).stem
-    task_id = _create_tts_task(total=len(lines), message=f"等待开始…（共 {len(lines)} 行）")
-    background_tasks.add_task(
-        _run_dub_task,
-        task_id,
-        [(float(x["time"]), (x.get("text") or "").strip()) for x in lines],
-        req.voice_id,
-        language,
-        speed,
-        f"{base_name}_dub.wav",
-        file_id,
-        req.folder_id or None,
+    task = enqueue_task(
+        "tts_dub",
+        f"配音合成 · {file_record.original_filename}",
+        payload={
+            "lines": [(float(x["time"]), (x.get("text") or "").strip()) for x in lines],
+            "voice_id": req.voice_id,
+            "language": language,
+            "speed": speed,
+            "output_filename": f"{base_name}_dub.wav",
+            "source_file_id": file_id,
+            "folder_id": req.folder_id or None,
+        },
+        priority=req.priority,
     )
-    return {"task_id": task_id, "status": "pending", "total": len(lines)}
+    return {"task_id": task["id"], "status": "pending", "total": len(lines)}
 
 
-def _run_dub_task(
-    task_id: str,
+def _run_dub_job(
+    state: dict,
     lines: List,
     voice_id: str,
     language: str,
@@ -605,11 +575,12 @@ def _run_dub_task(
     source_file_id: str,
     folder_id: Optional[str],
 ) -> None:
-    """后台逐行合成并按起始时间混音；逐行更新进度供前端轮询。"""
-    state = _tts_tasks[task_id]
+    """逐行合成并按起始时间混音；逐行更新进度供前端轮询。"""
     db = get_db()
     total = len(lines)
     try:
+        if hasattr(state, "check_cancelled"):
+            state.check_cancelled()
         voice = db.get_tts_voice(voice_id)
         if not voice:
             raise HTTPException(status_code=404, detail=f"音色不存在: {voice_id}")
@@ -619,6 +590,8 @@ def _run_dub_task(
 
         segments = []
         for idx, (start_sec, text) in enumerate(lines, start=1):
+            if hasattr(state, "check_cancelled"):
+                state.check_cancelled()
             if not text:
                 state["done"] = idx
                 continue
@@ -648,32 +621,51 @@ def _run_dub_task(
         state["progress"] = 100.0
         state["status"] = "completed"
         state["message"] = f"配音完成（{len(segments)} 行）"
+    except TaskCancelled:
+        raise
     except HTTPException as e:
-        logger.warning(f"Dub task {task_id} failed: {e.detail}")
+        logger.warning(f"Dub task failed: {e.detail}")
         state["status"] = "failed"
         state["error"] = e.detail
     except Exception as e:
-        logger.exception(f"Dub task {task_id} failed: {e}")
+        logger.exception(f"Dub task failed: {e}")
         state["status"] = "failed"
         state["error"] = f"配音合成失败: {e}"
+
+
+def _task_elapsed(task: dict) -> float:
+    from datetime import datetime, timezone
+
+    started = task.get("started_at") or task.get("created_at")
+    finished = task.get("finished_at") or datetime.now(timezone.utc).isoformat()
+    try:
+        return max(
+            (
+                datetime.fromisoformat(finished.replace("Z", "+00:00"))
+                - datetime.fromisoformat(started.replace("Z", "+00:00"))
+            ).total_seconds(),
+            0.0,
+        )
+    except (TypeError, ValueError):
+        return 0.0
 
 
 @router.get("/tasks/{task_id}")
 async def tts_task_progress(task_id: str):
     """查询单句合成 / 配音任务进度；完成后 result 即生成的文件信息。"""
-    task = _tts_tasks.get(task_id)
+    task = get_db().get_offline_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
     return {
-        "task_id": task["task_id"],
+        "task_id": task["id"],
         "status": task["status"],
         "progress": task["progress"],
         "message": task["message"],
         "total": task["total"],
         "done": task["done"],
-        "elapsed": round(time.time() - task["started"], 1),
-        "result": task["result"],
-        "error": task["error"],
+        "elapsed": round(_task_elapsed(task), 1),
+        "result": task.get("result"),
+        "error": task.get("error"),
     }
 
 
@@ -733,7 +725,7 @@ async def delete_preview_text(preview_text_id: str):
 
 
 @router.post("/preview/generate")
-async def preview_generate(req: PreviewGenerateRequest, background_tasks: BackgroundTasks):
+async def preview_generate(req: PreviewGenerateRequest):
     """
     启动预览音频生成任务：all（所有音色×所有文本）、voice（单音色）、one（单条，覆盖已有）。
     单条合成耗时数分钟（9 音色约半小时），因此立即返回 task_id 并交给后台线程执行，
@@ -765,53 +757,50 @@ async def preview_generate(req: PreviewGenerateRequest, background_tasks: Backgr
 
     total = len(voices) * len(preview_texts)
     speed = _resolve_speed(req.speed)
-    task_id = uuid.uuid4().hex[:12]
-    _preview_tasks[task_id] = {
-        "task_id": task_id,
-        "status": "pending",
-        "progress": 0.0,
-        "message": f"等待开始…（共 {total} 条）",
-        "total": total,
-        "generated": 0,
-        "skipped": 0,
-        "errors": [],
-        "error": None,
-    }
-    _prune_preview_tasks()
-
-    # 同步函数会被 BackgroundTasks 放到线程池执行，不会占用事件循环
-    background_tasks.add_task(
-        _run_preview_generate,
-        task_id,
-        req.mode,
-        [v.id for v in voices],
-        [p.id for p in preview_texts],
-        speed,
+    task = enqueue_task(
+        "tts_preview",
+        f"音色预览生成（{total} 条）",
+        payload={
+            "mode": req.mode,
+            "voice_ids": [v.id for v in voices],
+            "preview_text_ids": [p.id for p in preview_texts],
+            "speed": speed,
+        },
+        priority=req.priority,
     )
-    return {"task_id": task_id, "status": "pending", "total": total}
+    return {"task_id": task["id"], "status": "pending", "total": total}
 
 
-def _run_preview_generate(
-    task_id: str,
+def _run_preview_job(
+    state: dict,
     mode: str,
     voice_ids: List[str],
     preview_text_ids: List[str],
     speed: float = 1.0,
 ) -> None:
-    """后台逐条合成预览音频并记录进度；单条失败只记录错误，不中断整个任务。"""
-    state = _preview_tasks[task_id]
+    """逐条合成预览音频并记录进度；单条失败只记录错误，不中断整个任务。"""
     state["status"] = "processing"
+    if "generated" not in state:
+        state["generated"] = 0
+    if "skipped" not in state:
+        state["skipped"] = 0
+    if "errors" not in state:
+        state["errors"] = []
     db = get_db()
     total = len(voice_ids) * len(preview_text_ids)
     done = 0
 
     try:
         for voice_id in voice_ids:
+            if hasattr(state, "check_cancelled"):
+                state.check_cancelled()
             voice = db.get_tts_voice(voice_id)
             if not voice:
                 done += len(preview_text_ids)
                 continue
             for preview_text_id in preview_text_ids:
+                if hasattr(state, "check_cancelled"):
+                    state.check_cancelled()
                 pt = db.get_preview_text(preview_text_id)
                 if not pt:
                     done += 1
@@ -854,8 +843,10 @@ def _run_preview_generate(
                     )
 
                 state["progress"] = round(done / total * 100, 1) if total else 100.0
+    except TaskCancelled:
+        raise
     except Exception as e:
-        logger.exception(f"Preview generate task {task_id} failed: {e}")
+        logger.exception(f"Preview generate task failed: {e}")
         state["status"] = "failed"
         state["error"] = str(e)
         return
@@ -868,10 +859,21 @@ def _run_preview_generate(
 @router.get("/preview/generate/progress/{task_id}")
 async def preview_generate_progress(task_id: str):
     """查询预览生成任务进度（前端轮询）。"""
-    task = _preview_tasks.get(task_id)
+    task = get_db().get_offline_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
-    return task
+    extra = task.get("state") or {}
+    return {
+        "task_id": task["id"],
+        "status": task["status"],
+        "progress": task["progress"],
+        "message": task["message"],
+        "total": task["total"],
+        "generated": int(extra.get("generated") or 0),
+        "skipped": int(extra.get("skipped") or 0),
+        "errors": extra.get("errors") or [],
+        "error": task.get("error"),
+    }
 
 
 @router.get("/preview/status")

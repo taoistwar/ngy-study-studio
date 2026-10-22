@@ -28,6 +28,8 @@ export default function Realtime() {
   const [recordingState, setRecordingState] = useState<RecordingState>('idle')
   const [modelName, setModelName] = useState('Qwen3-ASR-1.7B')
   const [result, setResult] = useState('')
+  const [taskProgress, setTaskProgress] = useState(0)
+  const [taskMessage, setTaskMessage] = useState('')
   const [activeTab, setActiveTab] = useState('play') // 默认显示播放进度Tab
   
   // Audio state
@@ -299,7 +301,13 @@ export default function Realtime() {
         { type: 'audio/wav' }
       )
       
-      const response = await asrApi.recognizeRealtime(audioFile, modelName)
+      setTaskProgress(0)
+      setTaskMessage('任务已加入离线队列…')
+      const response = await asrApi.recognizeRealtime(audioFile, modelName, (progress) => {
+        setTaskProgress(progress.progress)
+        setTaskMessage(progress.message || '正在识别…')
+        message.loading({ content: progress.message || '正在识别…', key: 'recognizing' })
+      })
 
       let displayText = response.text
       if (response.language) {
@@ -308,6 +316,7 @@ export default function Realtime() {
 
       setResult(displayText)
       setRecordingState('recognized')
+      setTaskProgress(100)
       message.success({ content: '识别完成！', key: 'recognizing' })
     } catch (error) {
       setRecordingState('recorded')
@@ -416,7 +425,9 @@ export default function Realtime() {
               </Button>
 
               <Paragraph className="mt-4 text-gray-500">
-                {isProcessing ? '正在识别，请稍候...' : '录音完成，点击按钮开始识别'}
+                {isProcessing
+                  ? `${taskMessage || '正在识别，请稍候...'}${taskProgress > 0 ? `（${Math.round(taskProgress)}%）` : ''}`
+                  : '录音完成，点击按钮开始识别'}
               </Paragraph>
             </>
           )}

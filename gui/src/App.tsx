@@ -7,6 +7,7 @@ import ChildFileDetail from './pages/ChildFileDetail'
 import HelpCenter from './pages/HelpCenter'
 import OfflineASR from './pages/OfflineASR'
 import OfflineTTS from './pages/OfflineTTS'
+import OfflineTasks from './pages/OfflineTasks'
 import Realtime from './pages/Realtime'
 import StreamingAsr from './pages/StreamingAsr'
 import History from './pages/History'
@@ -37,6 +38,7 @@ export default function App() {
         <Route path="/merge" element={<MediaMerge />} />
         <Route path="/help" element={<HelpCenter />} />
         <Route path="/offline" element={<OfflineASR />} />
+        <Route path="/offline-tasks" element={<OfflineTasks />} />
         <Route path="/offline-tts" element={<OfflineTTS />} />
         <Route path="/voices" element={<VoiceManagement />} />
         <Route path="/voice-preview" element={<VoicePreview />} />

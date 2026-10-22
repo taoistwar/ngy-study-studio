@@ -325,13 +325,13 @@ const ASR_TASK_POLL_INTERVAL_MS = 1000;
 
 export interface ASRTaskProgress {
   task_id: string;
-  status: "pending" | "processing" | "completed" | "failed";
+  status: "pending" | "processing" | "completed" | "failed" | "canceled";
   progress: number;
   message: string;
   total: number;
   done: number;
   elapsed: number;
-  result: LongAudioASRResult | null;
+  result: LongAudioASRResult | ASRHistory | null;
   error?: string | null;
 }
 
@@ -340,19 +340,21 @@ const getRecognizeTaskProgress = async (taskId: string): Promise<ASRTaskProgress
   return response.data;
 };
 
-const waitRecognizeTask = async (
+const waitRecognizeTask = async <T = LongAudioASRResult>(
   taskId: string,
   onProgress?: (progress: ASRTaskProgress) => void
-): Promise<LongAudioASRResult> => {
+): Promise<T> => {
   for (;;) {
     await new Promise((resolve) => setTimeout(resolve, ASR_TASK_POLL_INTERVAL_MS));
     const progress = await getRecognizeTaskProgress(taskId);
     onProgress?.(progress);
     if (progress.status === "completed") {
       if (!progress.result) throw new Error("识别任务已完成，但没有返回识别结果");
-      return progress.result;
+      return progress.result as T;
     }
-    if (progress.status === "failed") throw new Error(progress.error || "识别失败");
+    if (progress.status === "failed" || progress.status === "canceled") {
+      throw new Error(progress.error || progress.message || "识别失败");
+    }
   }
 };
 
@@ -417,7 +419,11 @@ export const asrApi = {
   },
 
   // 录音识别 - HTTP上传
-  recognizeRealtime: async (file: File, modelName: string = "Qwen3-ASR-1.7B"): Promise<ASRHistory> => {
+  recognizeRealtime: async (
+    file: File,
+    modelName: string = "Qwen3-ASR-1.7B",
+    onProgress?: (progress: ASRTaskProgress) => void
+  ): Promise<ASRHistory> => {
     try {
       const formData = new FormData();
       formData.append("file", file);
@@ -425,7 +431,9 @@ export const asrApi = {
       const response = await api.post(`/asr/realtime/upload`, formData, {
         headers: { "Content-Type": "multipart/form-data" },
       });
-      return response.data;
+      const taskId: string | undefined = response.data?.task_id;
+      if (!taskId) return response.data;
+      return await waitRecognizeTask<ASRHistory>(taskId, onProgress);
     } catch (error) {
       handleApiError(error);
     }
@@ -585,7 +593,7 @@ export interface TTSPreviewGenerateParams {
 
 export interface TTSPreviewGenerateProgress {
   task_id: string;
-  status: "pending" | "processing" | "completed" | "failed";
+  status: "pending" | "processing" | "completed" | "failed" | "canceled";
   progress: number;
   message: string;
   total: number;
@@ -614,7 +622,7 @@ const getPreviewGenerateProgress = async (
 
 export interface TTSTaskProgress {
   task_id: string;
-  status: "pending" | "processing" | "completed" | "failed";
+  status: "pending" | "processing" | "completed" | "failed" | "canceled";
   progress: number;
   message: string;
   total: number;
@@ -657,7 +665,9 @@ const waitTtsTask = async (
       if (!progress.result) throw new Error("任务已完成，但没有返回生成的文件");
       return progress.result;
     }
-    if (progress.status === "failed") throw new Error(progress.error || "合成失败");
+    if (progress.status === "failed" || progress.status === "canceled") {
+      throw new Error(progress.error || progress.message || "合成失败");
+    }
   }
 };
 
@@ -811,7 +821,9 @@ export const ttsApi = {
       const progress = await getPreviewGenerateProgress(task_id);
       onProgress?.(progress);
       if (progress.status === "completed") return progress;
-      if (progress.status === "failed") throw new Error(progress.error || "生成任务失败");
+      if (progress.status === "failed" || progress.status === "canceled") {
+        throw new Error(progress.error || progress.message || "生成任务失败");
+      }
     }
   },
 };
@@ -976,7 +988,7 @@ export interface Lesson {
 export interface LessonSubtitleTaskProgress {
   task_id: string;
   lesson_id: string;
-  status: "pending" | "processing" | "completed" | "failed";
+  status: "pending" | "processing" | "completed" | "failed" | "canceled";
   progress: number;
   message: string;
   total: number;
@@ -1133,7 +1145,9 @@ export const lessonApi = {
       const progress: LessonSubtitleTaskProgress = response.data;
       onProgress?.(progress);
       if (progress.status === "completed") return progress;
-      if (progress.status === "failed") throw new Error(progress.error || progress.message || "字幕生成失败");
+      if (progress.status === "failed" || progress.status === "canceled") {
+        throw new Error(progress.error || progress.message || "字幕生成失败");
+      }
     }
   },
 };
@@ -1479,6 +1493,114 @@ export const mergeApi = {
     } catch (error) {
       handleApiError(error);
     }
+  },
+};
+
+// ==================== 离线任务（统一队列） ====================
+
+export type OfflineTaskStatus = "pending" | "processing" | "completed" | "failed" | "canceled";
+
+export interface OfflineTask {
+  id: string;
+  type: string;
+  type_label?: string;
+  title: string;
+  status: OfflineTaskStatus;
+  priority: number;
+  progress: number;
+  message: string;
+  total: number;
+  done: number;
+  error?: string | null;
+  state?: { [key: string]: unknown };
+  cancel_requested?: boolean;
+  created_at: string;
+  updated_at: string;
+  started_at?: string | null;
+  finished_at?: string | null;
+}
+
+export interface OfflineTaskWorkPeriod {
+  start: string;
+  end: string;
+}
+
+export interface OfflineTaskSettings {
+  work_periods: OfflineTaskWorkPeriod[];
+  paused_until?: string | null;
+  pause_reason?: string | null;
+}
+
+export interface OfflineTaskPauseState {
+  paused: boolean;
+  reason?: "manual" | "schedule" | null;
+  until?: string | null;
+  seconds_left?: number | null;
+  message: string;
+}
+
+export interface OfflineTaskWorkerStatus {
+  state: "idle" | "running" | "paused";
+  running_task_id?: string | null;
+  pause: OfflineTaskPauseState;
+  running_task?: OfflineTask | null;
+}
+
+export interface OfflineTaskListResponse extends PaginatedResponse<OfflineTask> {
+  types: Array<{ value: string; label: string }>;
+}
+
+export interface OfflineTaskSettingsResponse {
+  settings: OfflineTaskSettings;
+  worker: OfflineTaskWorkerStatus;
+}
+
+export const offlineTaskApi = {
+  list: async (params?: {
+    status?: string;
+    type?: string;
+    search?: string;
+    page?: number;
+    page_size?: number;
+  }): Promise<OfflineTaskListResponse> => {
+    const response = await api.get("/offline-tasks", { params });
+    return response.data;
+  },
+  getSettings: async (): Promise<OfflineTaskSettingsResponse> => {
+    const response = await api.get("/offline-tasks/settings");
+    return response.data;
+  },
+  updateSettings: async (workPeriods: OfflineTaskWorkPeriod[]): Promise<OfflineTaskSettingsResponse> => {
+    const response = await api.put("/offline-tasks/settings", { work_periods: workPeriods });
+    return response.data;
+  },
+  pause: async (seconds: number, reason?: string): Promise<OfflineTaskSettingsResponse> => {
+    const response = await api.post("/offline-tasks/pause", { seconds, reason });
+    return response.data;
+  },
+  resume: async (): Promise<OfflineTaskSettingsResponse> => {
+    const response = await api.post("/offline-tasks/resume");
+    return response.data;
+  },
+  getWorker: async (): Promise<OfflineTaskWorkerStatus> => {
+    const response = await api.get("/offline-tasks/worker");
+    return response.data;
+  },
+  updatePriority: async (taskId: string, priority: number): Promise<OfflineTask> => {
+    const response = await api.patch(`/offline-tasks/${taskId}`, { priority });
+    return response.data;
+  },
+  cancel: async (taskId: string): Promise<OfflineTask> => {
+    const response = await api.post(`/offline-tasks/${taskId}/cancel`);
+    return response.data;
+  },
+  retry: async (taskId: string): Promise<OfflineTask> => {
+    const response = await api.post(`/offline-tasks/${taskId}/retry`);
+    return response.data;
+  },
+  delete: async (taskId: string): Promise<{ ok: boolean }> => {
+    const response = await api.delete(`/offline-tasks/${taskId}`);
+    return response.data;
   },
 };
 
