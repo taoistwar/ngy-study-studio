@@ -161,6 +161,31 @@ def _handle_lesson_subtitle(state: dict, payload: dict) -> None:
         state["message"] = "字幕生成失败"
 
 
+def _handle_interpret(state: dict, payload: dict) -> None:
+    from api.router.interpretation import _run_interpret_job
+
+    _run_interpret_job(
+        state,
+        payload["lesson_id"],
+        payload["provider_id"],
+        payload["model_id"],
+        int(payload["sentence_index"]),
+    )
+
+
+def _handle_interpret_qa(state: dict, payload: dict) -> None:
+    from api.router.interpretation import _run_interpret_qa_job
+
+    _run_interpret_qa_job(
+        state,
+        payload["lesson_id"],
+        payload["provider_id"],
+        payload["model_id"],
+        payload["question"],
+        payload.get("sentence_index"),
+    )
+
+
 HANDLERS: Dict[str, Callable[[dict, dict], None]] = {
     "asr_offline": _handle_asr_offline,
     "asr_realtime": _handle_asr_realtime,
@@ -168,4 +193,6 @@ HANDLERS: Dict[str, Callable[[dict, dict], None]] = {
     "tts_dub": _handle_tts_dub,
     "tts_preview": _handle_tts_preview,
     "lesson_subtitle": _handle_lesson_subtitle,
+    "interpret": _handle_interpret,
+    "interpret_qa": _handle_interpret_qa,
 }

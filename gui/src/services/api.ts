@@ -1172,6 +1172,21 @@ export interface InterpretationItem {
   created_at: string;
 }
 
+const waitInterpretationTask = async (taskId: string): Promise<InterpretationItem> => {
+  for (;;) {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    const response = await api.get(`/offline-tasks/${taskId}`);
+    const task = response.data;
+    if (task.status === "completed") {
+      if (!task.result) throw new Error("解读任务已完成但没有返回结果");
+      return task.result as InterpretationItem;
+    }
+    if (task.status === "failed" || task.status === "canceled") {
+      throw new Error(task.error || task.message || "解读任务失败");
+    }
+  }
+};
+
 export const interpretationApi = {
   getSentences: async (lessonId: string): Promise<{ sentences: InterpretationSentence[] }> => {
     const response = await api.get(`/interpretation/lessons/${lessonId}/sentences`);
@@ -1180,10 +1195,11 @@ export const interpretationApi = {
 
   interpretSentence: async (
     lessonId: string,
-    params: { provider_id: string; model_id: string; sentence_index: number }
+    params: { provider_id: string; model_id: string; sentence_index: number; priority?: number }
   ): Promise<InterpretationItem> => {
-    const response = await api.post(`/interpretation/lessons/${lessonId}/interpret`, params);
-    return response.data;
+    const response = await api.post(`/interpretation/lessons/${lessonId}/interpret/tasks`, params);
+    if (!response.data?.task_id) return response.data;
+    return waitInterpretationTask(response.data.task_id);
   },
 
   listItems: async (lessonId: string): Promise<{ items: InterpretationItem[] }> => {
@@ -1207,10 +1223,17 @@ export const interpretationApi = {
 
   addQA: async (
     lessonId: string,
-    params: { provider_id: string; model_id: string; question: string; sentence_index?: number | null }
+    params: {
+      provider_id: string;
+      model_id: string;
+      question: string;
+      sentence_index?: number | null;
+      priority?: number;
+    }
   ): Promise<InterpretationItem> => {
-    const response = await api.post(`/interpretation/lessons/${lessonId}/qa`, params);
-    return response.data;
+    const response = await api.post(`/interpretation/lessons/${lessonId}/qa/tasks`, params);
+    if (!response.data?.task_id) return response.data;
+    return waitInterpretationTask(response.data.task_id);
   },
 };
 
