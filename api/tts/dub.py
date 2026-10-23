@@ -4,14 +4,14 @@ Used for subtitle/lyrics dubbing (each line at its start time).
 """
 
 import io
+import logging
 from pathlib import Path
 from typing import List, Sequence, Tuple
 
 import numpy as np
 import soundfile as sf
-from nb_log import get_logger
 
-logger = get_logger(__name__, log_level_int=20)
+logger = logging.getLogger(__name__)
 
 
 def _decode_wav(wav_bytes: bytes) -> Tuple[np.ndarray, int]:

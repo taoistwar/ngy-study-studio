@@ -9,6 +9,7 @@ Features:
 
 import hashlib
 import json
+import logging
 import os
 import shutil
 import sqlite3
@@ -20,9 +21,10 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 import numpy as np
-from nb_log import get_logger
 
-logger = get_logger(__name__, log_level_int=10)  # DEBUG，用于输出 SQL
+from api.telemetry import sql_logging_enabled
+
+logger = logging.getLogger(__name__)
 
 # Storage directories (project root is two levels up from api/db/)
 DATA_DIR = Path(__file__).parent.parent.parent / "data"
@@ -245,8 +247,9 @@ class DatabaseManager:
         conn = sqlite3.connect(str(self.db_path))
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
-        # 以 DEBUG 级别打印每条执行的 SQL
-        conn.set_trace_callback(lambda sql: logger.debug("SQL: %s", (sql or "").strip()))
+        # SQL 明细默认关闭（LOG_SQL=1 时以 DEBUG 输出），避免每条查询都刷一行日志
+        if sql_logging_enabled():
+            conn.set_trace_callback(lambda sql: logger.debug("SQL: %s", (sql or "").strip()))
         return conn
 
     def _init_db(self):
@@ -457,7 +460,7 @@ class DatabaseManager:
         tts_columns = {row[1] for row in cursor.fetchall()}
         if "instruct" not in tts_columns:
             cursor.execute("ALTER TABLE tts_voices ADD COLUMN instruct TEXT")
-            print("Added instruct column to tts_voices table")
+            logger.info("Added instruct column to tts_voices table")
 
         # Migrate old schema if needed
         self._migrate_from_old_schema(conn)
@@ -467,12 +470,12 @@ class DatabaseManager:
         columns = {row[1] for row in cursor.fetchall()}
         if "content_hash" not in columns:
             cursor.execute("ALTER TABLE files ADD COLUMN content_hash TEXT")
-            print("Added content_hash column to files table")
+            logger.info("Added content_hash column to files table")
 
         # Add folder_id column if it doesn't exist
         if "folder_id" not in columns:
             cursor.execute("ALTER TABLE files ADD COLUMN folder_id TEXT")
-            print("Added folder_id column to files table")
+            logger.info("Added folder_id column to files table")
 
         video_columns = {
             "video_width": "INTEGER",
@@ -486,11 +489,11 @@ class DatabaseManager:
         for col_name, col_type in video_columns.items():
             if col_name not in columns:
                 cursor.execute(f"ALTER TABLE files ADD COLUMN {col_name} {col_type}")
-                print(f"Added {col_name} column to files table")
+                logger.info("Added %s column to files table", col_name)
 
         if "description" not in columns:
             cursor.execute("ALTER TABLE files ADD COLUMN description TEXT")
-            print("Added description column to files table")
+            logger.info("Added description column to files table")
 
         # Create indexes (after ensuring all columns exist)
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_files_ref_id ON files(ref_id)")
@@ -671,14 +674,17 @@ class DatabaseManager:
             cursor.execute(
                 "CREATE INDEX IF NOT EXISTS idx_interpretation_items_lesson ON interpretation_items(lesson_id)"
             )
-            print("Renamed interpretation_items.course_id to lesson_id")
+            logger.info("Renamed interpretation_items.course_id to lesson_id")
 
         # 5) 清理旧表（先子后父：legacy_lessons/legacy_chapters 的外键指向 legacy_courses，
         #    父表先删会让后续 DROP 触发外键动作时找不到目标表）
         for legacy in ("legacy_lessons", "legacy_chapters", "legacy_courses"):
             if table_exists(legacy):
                 cursor.execute(f"DROP TABLE {legacy}")
-        print("Renamed course tables: course_sets/course_directories/courses -> courses/course_chapters/course_lessons")
+        logger.info(
+            "Renamed course tables: course_sets/course_directories/courses -> "
+            "courses/course_chapters/course_lessons"
+        )
 
     def _migrate_interpretation_to_course(self, conn: sqlite3.Connection):
         """Migrate interpretation from session-based to lesson-based: one interpretation_items with lesson_id, question, category, answer; drop sessions and qa table."""
@@ -753,7 +759,7 @@ class DatabaseManager:
             )
             cursor.execute("DROP TABLE IF EXISTS interpretation_qa")
             cursor.execute("DROP TABLE IF EXISTS interpretation_sessions")
-            print("Migrated interpretation to lesson-based schema (no sessions)")
+            logger.info("Migrated interpretation to lesson-based schema (no sessions)")
             return
         cs_id = str(_uuid.uuid4())
         cursor.execute(
@@ -844,7 +850,7 @@ class DatabaseManager:
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_interpretation_items_lesson ON interpretation_items(lesson_id)")
         cursor.execute("DROP TABLE IF EXISTS interpretation_qa")
         cursor.execute("DROP TABLE IF EXISTS interpretation_sessions")
-        print("Migrated interpretation to lesson-based schema")
+        logger.info("Migrated interpretation to lesson-based schema")
 
     def _migrate_from_old_schema(self, conn: sqlite3.Connection):
         """Migrate from old schema with records table."""
@@ -853,16 +859,16 @@ class DatabaseManager:
         # Check if records table exists
         cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='records'")
         if cursor.fetchone():
-            print("Migrating from old schema (removing records table)...")
+            logger.info("Migrating from old schema (removing records table)...")
 
             # Drop records table (files will be kept, record_id column will be ignored)
             cursor.execute("DROP TABLE IF EXISTS records")
-            print("Dropped records table")
+            logger.info("Dropped records table")
 
         # Check if file_contents table exists (very old schema)
         cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='file_contents'")
         if cursor.fetchone():
-            print("Dropping old file_contents table...")
+            logger.info("Dropping old file_contents table...")
             cursor.execute("DROP TABLE IF EXISTS file_contents")
 
         # Remove record_id column from asr_history if it exists
@@ -891,7 +897,7 @@ class DatabaseManager:
             cursor.execute("DROP TABLE asr_history")
             cursor.execute("ALTER TABLE asr_history_new RENAME TO asr_history")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_asr_history_file_id ON asr_history(file_id)")
-            print("Removed record_id from asr_history table")
+            logger.info("Removed record_id from asr_history table")
 
     def _seed_tts_voices_if_empty(self, conn: sqlite3.Connection):
         """Seed 9 built-in TTS voices (CustomVoice) if tts_voices table is empty."""

@@ -7,6 +7,8 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 
+from api.telemetry import get_tracer
+
 
 def chat_completion(
     base_url: str,
@@ -35,15 +37,25 @@ def chat_completion(
         "max_tokens": max_tokens,
         "temperature": temperature,
     }
-    with httpx.Client(timeout=timeout) as client:
-        resp = client.post(url, json=body, headers=headers)
-        resp.raise_for_status()
-        data = resp.json()
-    choices = data.get("choices") or []
-    if not choices:
-        raise ValueError("No choices in chat completion response")
-    message = choices[0].get("message") or {}
-    content = message.get("content")
-    if content is None:
-        raise ValueError("No content in chat completion message")
-    return content.strip()
+    with get_tracer(__name__).start_as_current_span(
+        "llm.chat",
+        attributes={
+            "llm.model": model,
+            "llm.timeout_s": timeout,
+            "llm.message_count": len(messages),
+            "llm.prompt_chars": sum(len(str(m.get("content") or "")) for m in messages),
+        },
+    ) as span:
+        with httpx.Client(timeout=timeout) as client:
+            resp = client.post(url, json=body, headers=headers)
+            resp.raise_for_status()
+            data = resp.json()
+        choices = data.get("choices") or []
+        if not choices:
+            raise ValueError("No choices in chat completion response")
+        message = choices[0].get("message") or {}
+        content = message.get("content")
+        if content is None:
+            raise ValueError("No content in chat completion message")
+        span.set_attribute("llm.response_chars", len(content))
+        return content.strip()

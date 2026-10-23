@@ -5,6 +5,7 @@ Provides endpoints for accessing help documentation, glossary, and FAQ.
 """
 
 import json
+import logging
 import os
 import re
 from pathlib import Path
@@ -13,6 +14,8 @@ from typing import List, Optional
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
+
+logger = logging.getLogger(__name__)
 
 # Help docs directory
 DOCS_DIR = Path(__file__).parent.parent.parent / "docs"
@@ -284,8 +287,8 @@ async def list_docs():
             # Track categories
             if category and category not in categories:
                 categories[category] = extract_title(content)
-        except Exception as e:
-            print(f"Error reading {filepath}: {e}")
+        except Exception:
+            logger.exception("读取帮助文档失败: %s", filepath)
 
     return DocList(items=items, categories=categories)
 

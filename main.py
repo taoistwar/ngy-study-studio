@@ -4,6 +4,7 @@ Main application entry point.
 FastAPI server providing REST API for React/Electron frontend.
 """
 
+import logging
 import traceback
 import warnings
 from contextlib import asynccontextmanager
@@ -13,10 +14,17 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from nb_log import get_logger
 
-# Configure logging using nb_log
-logger = get_logger(__name__, log_level_int=10)  # 10 = DEBUG level
+from api.telemetry import (
+    record_exception,
+    setup_logging,
+    setup_telemetry,
+    shutdown_telemetry,
+)
+
+# 日志必须在导入业务模块前初始化，才能覆盖各模块的 import 期日志
+setup_logging()
+logger = logging.getLogger(__name__)
 
 # Suppress library warnings
 warnings.filterwarnings("ignore", message="PySoundFile failed.*")
@@ -69,6 +77,7 @@ async def lifespan(app: FastAPI):
     logger.info("Offline task worker scheduled")
     yield
     stop_worker()
+    shutdown_telemetry()
     logger.info("Shutting down ASR Service...")
 
 
@@ -82,6 +91,9 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# 必须早于中间件栈构建：instrument_app 会改写 build_middleware_stack
+setup_telemetry(app)
+
 
 # ============== Exception Handlers ==============
 
@@ -89,7 +101,15 @@ app = FastAPI(
 @app.exception_handler(HTTPException)
 async def http_exception_handler(request: Request, exc: HTTPException):
     """Handle HTTP exceptions with detailed logging."""
-    logger.warning(f"HTTP {exc.status_code} error on {request.method} {request.url}: {exc.detail}")
+    logger.warning(
+        "HTTP %s error on %s %s: %s",
+        exc.status_code,
+        request.method,
+        request.url,
+        exc.detail,
+    )
+    if exc.status_code >= 500:
+        record_exception(exc)
     return JSONResponse(
         status_code=exc.status_code,
         content={"detail": exc.detail},
@@ -99,10 +119,14 @@ async def http_exception_handler(request: Request, exc: HTTPException):
 @app.exception_handler(Exception)
 async def general_exception_handler(request: Request, exc: Exception):
     """Handle all uncaught exceptions with detailed logging."""
+    record_exception(exc)
     logger.error(
-        f"Unhandled exception on {request.method} {request.url}:\n"
-        f"Exception: {type(exc).__name__}: {exc}\n"
-        f"Traceback:\n{traceback.format_exc()}"
+        "Unhandled exception on %s %s:\nException: %s: %s\nTraceback:\n%s",
+        request.method,
+        request.url,
+        type(exc).__name__,
+        exc,
+        traceback.format_exc(),
     )
     return JSONResponse(
         status_code=500,

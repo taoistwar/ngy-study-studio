@@ -1,12 +1,11 @@
 """Execution handlers for offline task types."""
 
+import logging
 from typing import Callable, Dict
-
-from nb_log import get_logger
 
 from api.db.file_manager import get_db
 
-logger = get_logger(__name__, log_level_int=20)
+logger = logging.getLogger(__name__)
 
 
 def _check_cancelled(state) -> None:

@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import tempfile
 import threading
@@ -26,6 +27,9 @@ import numpy as np
 
 from api.config import MODELS_DIR
 from api.gpu import GPU_LOCK, free_cuda_cache
+from api.telemetry import get_tracer
+
+logger = logging.getLogger(__name__)
 
 SAMPLE_RATE = 16000
 MODEL_KEY = "Qwen3-ASR-1.7B"
@@ -108,17 +112,25 @@ class StreamingEngine:
                 if progress:
                     progress(f"启动 vLLM 引擎（KV {params['kv_cache_memory_bytes'] // 1024 // 1024}MB，"
                              f"最长 {params['max_model_len']} tokens）...")
-                print(f"[StreamASR] 启动 vLLM 引擎: {params}", flush=True)
+                logger.info("启动 vLLM 流式引擎: %s", params)
                 from qwen_asr import Qwen3ASRModel
 
-                self._model = Qwen3ASRModel.LLM(
-                    model=_model_dir(),
-                    max_inference_batch_size=16,
-                    max_new_tokens=256,
-                    enforce_eager=True,
-                    **params,
-                )
-                print("[StreamASR] 引擎加载完成", flush=True)
+                with get_tracer(__name__).start_as_current_span(
+                    "stream.engine.load",
+                    attributes={
+                        "model.name": MODEL_KEY,
+                        "model.id": MODEL_ID,
+                        "vllm.max_model_len": params.get("max_model_len", 0),
+                    },
+                ):
+                    self._model = Qwen3ASRModel.LLM(
+                        model=_model_dir(),
+                        max_inference_batch_size=16,
+                        max_new_tokens=256,
+                        enforce_eager=True,
+                        **params,
+                    )
+                logger.info("流式识别引擎加载完成")
                 return self._model
 
     @staticmethod
@@ -146,7 +158,7 @@ class StreamingEngine:
                 self._model = None
                 del model
                 free_cuda_cache()
-                print("[StreamASR] 已释放流式识别引擎显存", flush=True)
+                logger.info("已释放流式识别引擎显存")
 
     def start_state(self, language: Optional[str], chunk_size_sec: float):
         with GPU_LOCK:
@@ -290,14 +302,14 @@ def warmup_engine_async() -> None:
     设置环境变量 STREAM_ASR_WARMUP=0 可跳过预热（开发/测试用）。
     """
     if os.environ.get("STREAM_ASR_WARMUP", "1") == "0":
-        print("[StreamASR] 已跳过引擎预热（STREAM_ASR_WARMUP=0）", flush=True)
+        logger.info("已跳过引擎预热（STREAM_ASR_WARMUP=0）")
         return
 
     def _run() -> None:
         try:
             engine.ensure_loaded()
-            print("[StreamASR] 引擎预热完成", flush=True)
-        except Exception as e:  # noqa: BLE001
-            print(f"[StreamASR] 引擎预热失败: {e}", flush=True)
+            logger.info("流式识别引擎预热完成")
+        except Exception:  # noqa: BLE001
+            logger.exception("流式识别引擎预热失败")
 
     threading.Thread(target=_run, name="stream-asr-warmup", daemon=True).start()

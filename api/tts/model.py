@@ -1,6 +1,7 @@
 """Qwen3-TTS model wrapper for text-to-speech synthesis."""
 
 import io
+import logging
 import os
 import subprocess
 import tempfile
@@ -10,12 +11,12 @@ from typing import Any, Callable, List, Optional, Tuple, Union
 
 import numpy as np
 import soundfile as sf
-from nb_log import get_logger
 
 from api.config import MODELS_DIR
-from api.gpu import GPU_LOCK, free_cuda_cache, gpu_busy
+from api.gpu import GPU_LOCK, free_cuda_cache, gpu_busy, gpu_guard
+from api.telemetry import get_tracer
 
-logger = get_logger(__name__, log_level_int=20)
+logger = logging.getLogger(__name__)
 
 # 模型路径配置 - 由 .env 的 MODELS_DIR 指定，未配置时回退到项目内 data/models（与 ASR 一致）
 _BASE_MODEL_DIR = str(MODELS_DIR)
@@ -302,7 +303,7 @@ def get_tts_model():
     """Get or create the CustomVoice TTS model singleton (lazy load on first use)."""
     global _tts_model
     if _tts_model is None:
-        with _INFERENCE_LOCK:
+        with gpu_guard("model.load", model="tts_custom_voice"):
             if _tts_model is None:
                 try:
                     import torch
@@ -329,7 +330,7 @@ def get_tts_base_model():
     """Get or create the Base TTS model singleton for voice cloning (lazy load on first use)."""
     global _tts_base_model
     if _tts_base_model is None:
-        with _INFERENCE_LOCK:
+        with gpu_guard("model.load", model="tts_base"):
             if _tts_base_model is None:
                 try:
                     import torch
@@ -356,7 +357,7 @@ def get_tts_design_model():
     """Get or create the VoiceDesign TTS model singleton (lazy load on first use)."""
     global _tts_design_model
     if _tts_design_model is None:
-        with _INFERENCE_LOCK:
+        with gpu_guard("model.load", model="tts_voice_design"):
             if _tts_design_model is None:
                 try:
                     import torch
@@ -401,21 +402,33 @@ def generate_speech(
     Returns:
         Tuple of (wav_bytes, sample_rate).
     """
-    with _INFERENCE_LOCK:
+    with gpu_guard("tts.synthesize", model="custom_voice"):
         model = get_tts_model()
+        with get_tracer(__name__).start_as_current_span(
+            "tts.synthesize",
+            attributes={
+                "tts.model": "custom_voice",
+                "tts.voice": speaker,
+                "tts.language": language,
+                "tts.chars": len(text),
+            },
+        ) as span:
+            def _synthesize_one(chunk: str) -> Tuple[Any, int]:
+                wavs, sr = model.generate_custom_voice(
+                    text=chunk,
+                    language=language,
+                    speaker=speaker,
+                    instruct=instruct or "",
+                )
+                # wavs is list of numpy arrays, sr is int
+                return wavs[0], sr
 
-        def _synthesize_one(chunk: str) -> Tuple[Any, int]:
-            wavs, sr = model.generate_custom_voice(
-                text=chunk,
-                language=language,
-                speaker=speaker,
-                instruct=instruct or "",
+            audio, sr = _synthesize_by_chunks(text, _synthesize_one, on_progress)
+            wav_bytes = _write_wav_bytes(audio, sr)
+            span.set_attribute(
+                "tts.audio.duration_s",
+                round(len(audio) / sr, 3) if sr else 0.0,
             )
-            # wavs is list of numpy arrays, sr is int
-            return wavs[0], sr
-
-        audio, sr = _synthesize_by_chunks(text, _synthesize_one, on_progress)
-        wav_bytes = _write_wav_bytes(audio, sr)
     # 变速在锁外做（ffmpeg 子进程，不需要占用 GPU）
     return apply_speed_to_wav(wav_bytes, speed), int(sr)
 
@@ -484,31 +497,43 @@ def generate_speech_clone(
     if generate_overrides:
         gen.update(generate_overrides)
 
-    with _INFERENCE_LOCK:
+    with gpu_guard("tts.synthesize", model="base"):
         model = get_tts_base_model()
+        with get_tracer(__name__).start_as_current_span(
+            "tts.synthesize",
+            attributes={
+                "tts.model": "base",
+                "tts.language": language,
+                "tts.chars": len(text),
+                "tts.x_vector_only": x_vector_only_mode,
+            },
+        ) as span:
+            def _synthesize_one(chunk: str) -> Tuple[Any, int]:
+                # 同一段 voice clone 提示在所有分段间复用，保证音色一致
+                if voice_clone_prompt is not None:
+                    wavs, sr = model.generate_voice_clone(
+                        text=chunk,
+                        language=language,
+                        voice_clone_prompt=voice_clone_prompt,
+                        **gen,
+                    )
+                else:
+                    wavs, sr = model.generate_voice_clone(
+                        text=chunk,
+                        language=language,
+                        ref_audio=ref_audio_path,
+                        ref_text=ref_text or "",
+                        x_vector_only_mode=x_vector_only_mode,
+                        **gen,
+                    )
+                return wavs[0], sr
 
-        def _synthesize_one(chunk: str) -> Tuple[Any, int]:
-            # 同一段 voice clone 提示在所有分段间复用，保证音色一致
-            if voice_clone_prompt is not None:
-                wavs, sr = model.generate_voice_clone(
-                    text=chunk,
-                    language=language,
-                    voice_clone_prompt=voice_clone_prompt,
-                    **gen,
-                )
-            else:
-                wavs, sr = model.generate_voice_clone(
-                    text=chunk,
-                    language=language,
-                    ref_audio=ref_audio_path,
-                    ref_text=ref_text or "",
-                    x_vector_only_mode=x_vector_only_mode,
-                    **gen,
-                )
-            return wavs[0], sr
-
-        audio, sr = _synthesize_by_chunks(text, _synthesize_one, on_progress)
-        wav_bytes = _write_wav_bytes(audio, sr)
+            audio, sr = _synthesize_by_chunks(text, _synthesize_one, on_progress)
+            wav_bytes = _write_wav_bytes(audio, sr)
+            span.set_attribute(
+                "tts.audio.duration_s",
+                round(len(audio) / sr, 3) if sr else 0.0,
+            )
     # 变速在锁外做（ffmpeg 子进程，不需要占用 GPU）
     return apply_speed_to_wav(wav_bytes, speed), int(sr)
 
@@ -533,18 +558,29 @@ def generate_speech_design(
     Returns:
         Tuple of (wav_bytes, sample_rate).
     """
-    with _INFERENCE_LOCK:
+    with gpu_guard("tts.synthesize", model="voice_design"):
         model = get_tts_design_model()
+        with get_tracer(__name__).start_as_current_span(
+            "tts.synthesize",
+            attributes={
+                "tts.model": "voice_design",
+                "tts.language": language,
+                "tts.chars": len(text),
+            },
+        ) as span:
+            def _synthesize_one(chunk: str) -> Tuple[Any, int]:
+                wavs, sr = model.generate_voice_design(
+                    text=chunk,
+                    language=language,
+                    instruct=instruct or "",
+                )
+                return wavs[0], sr
 
-        def _synthesize_one(chunk: str) -> Tuple[Any, int]:
-            wavs, sr = model.generate_voice_design(
-                text=chunk,
-                language=language,
-                instruct=instruct or "",
+            audio, sr = _synthesize_by_chunks(text, _synthesize_one, on_progress)
+            wav_bytes = _write_wav_bytes(audio, sr)
+            span.set_attribute(
+                "tts.audio.duration_s",
+                round(len(audio) / sr, 3) if sr else 0.0,
             )
-            return wavs[0], sr
-
-        audio, sr = _synthesize_by_chunks(text, _synthesize_one, on_progress)
-        wav_bytes = _write_wav_bytes(audio, sr)
     # 变速在锁外做（ffmpeg 子进程，不需要占用 GPU）
     return apply_speed_to_wav(wav_bytes, speed), int(sr)

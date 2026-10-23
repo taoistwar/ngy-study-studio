@@ -1,5 +1,6 @@
 """TTS (Text-to-Speech) API routes."""
 
+import logging
 import tempfile
 import time
 import uuid
@@ -7,11 +8,11 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 from fastapi import APIRouter, HTTPException
-from nb_log import get_logger
 from pydantic import BaseModel
 
 from api.db.file_manager import get_db
 from api.offline_task_manager import TaskCancelled, enqueue_task
+from api.telemetry import get_tracer
 from api.tts.dub import concat_wav_files, mix_timeline
 from api.tts.model import (
     SPEED_MAX,
@@ -26,7 +27,7 @@ from api.tts.model import (
 from api.utils.subtitle_parser import parse_lrc, parse_srt
 
 router = APIRouter(prefix="/api/tts", tags=["tts"])
-logger = get_logger(__name__, log_level_int=20)
+logger = logging.getLogger(__name__)
 
 
 class TTSGenerateRequest(BaseModel):
@@ -108,13 +109,19 @@ def _resolve_speed(speed: Optional[float]) -> float:
 # 因此统一交给离线任务队列，前端轮询进度，避免单个请求被 10 分钟超时误判为失败。
 def _wait_for_gpu(state: dict, interval: float = 2.0) -> None:
     """GPU 被其他合成任务占用时，先把「排队中」透出给前端，避免看起来像卡死。"""
+    if not inference_busy():
+        return
     waited = 0
-    while inference_busy():
-        if hasattr(state, "check_cancelled"):
-            state.check_cancelled()
-        state["message"] = f"排队等待其他合成任务…（已等待 {waited} 秒）"
-        time.sleep(interval)
-        waited += int(interval)
+    with get_tracer(__name__).start_as_current_span(
+        "gpu.wait", attributes={"gpu.lock": "tts.synthesize"}
+    ) as span:
+        while inference_busy():
+            if hasattr(state, "check_cancelled"):
+                state.check_cancelled()
+            state["message"] = f"排队等待其他合成任务…（已等待 {waited} 秒）"
+            time.sleep(interval)
+            waited += int(interval)
+        span.set_attribute("gpu.wait_s", waited)
 
 
 def _save_tts_audio(

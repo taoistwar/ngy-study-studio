@@ -2,6 +2,7 @@
 ASR module for loading and using Qwen3-ASR models.
 """
 
+import logging
 import os
 
 from api.config import MODELS_DIR
@@ -23,6 +24,10 @@ from typing import Optional, Tuple, List
 import numpy as np
 import soundfile as sf
 import torch
+
+from api.telemetry import get_tracer
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -178,7 +183,7 @@ class ASRModel:
             cls._current_model_name = None
             cls._current_with_forced_aligner = False
             free_cuda_cache()
-            print("[ASR] 已释放显存（ASR 模型 + 强制对齐），下次识别会重新加载")
+            logger.info("已释放显存（ASR 模型 + 强制对齐），下次识别会重新加载")
 
     # 模型路径配置 - 由 .env 的 MODELS_DIR 指定，未配置时回退到项目内 data/models
     _BASE_MODEL_DIR = str(MODELS_DIR)
@@ -216,9 +221,9 @@ class ASRModel:
         """Download model from HuggingFace Hub to local path."""
         from huggingface_hub import snapshot_download
 
-        print(f"[ASR] 模型未在本地找到，开始下载: {model_id}")
-        print(f"[ASR] 下载目标路径: {local_path}")
-        print(f"[ASR] 使用镜像: {os.environ.get('HF_ENDPOINT', 'https://huggingface.co')}")
+        logger.info("模型未在本地找到，开始下载: %s", model_id)
+        logger.debug("下载目标路径: %s", local_path)
+        logger.debug("使用镜像: %s", os.environ.get("HF_ENDPOINT", "https://huggingface.co"))
 
         try:
             snapshot_download(
@@ -227,9 +232,9 @@ class ASRModel:
                 local_dir_use_symlinks=False,
                 resume_download=True,
             )
-            print(f"[ASR] 模型下载完成: {model_id}")
+            logger.info("模型下载完成: %s", model_id)
         except Exception as e:
-            print(f"[ASR] 模型下载失败: {e}")
+            logger.exception("模型下载失败: %s", model_id)
             raise RuntimeError(f"Failed to download model {model_id}: {e}")
 
     def _free_vram_for_asr(self) -> None:
@@ -282,9 +287,13 @@ class ASRModel:
 
             self._free_vram_for_asr()
 
-            print(f"[ASR] 正在加载模型: {model_name}" + (" (含时间戳对齐)" if with_forced_aligner else ""))
-            print(f"[ASR] 模型ID: {model_id}")
-            print(f"[ASR] HF_ENDPOINT: {os.environ.get('HF_ENDPOINT', 'not set')}")
+            logger.info(
+                "正在加载 ASR 模型: %s%s",
+                model_name,
+                " (含时间戳对齐)" if with_forced_aligner else "",
+            )
+            logger.debug("模型ID: %s", model_id)
+            logger.debug("HF_ENDPOINT: %s", os.environ.get("HF_ENDPOINT", "not set"))
 
             try:
                 from qwen_asr import Qwen3ASRModel
@@ -296,7 +305,7 @@ class ASRModel:
             # Check if model is downloaded locally
             local_model_path = self.get_local_model_path(model_id)
             if self.is_model_downloaded(model_id):
-                print(f"[ASR] 使用本地模型: {local_model_path}")
+                logger.debug("使用本地模型: %s", local_model_path)
                 model_path_to_load = local_model_path
             else:
                 # Download model if not found locally
@@ -311,7 +320,7 @@ class ASRModel:
                 device_map = "cpu"
                 dtype = torch.float32
 
-            print(f"[ASR] 设备: {device_map}, 数据类型: {dtype}")
+            logger.debug("设备: %s, 数据类型: %s", device_map, dtype)
 
             load_kwargs: dict = {
                 "dtype": dtype,
@@ -330,10 +339,21 @@ class ASRModel:
                     device_map=device_map,
                 )
 
-            self._model = Qwen3ASRModel.from_pretrained(model_path_to_load, **load_kwargs)
+            with get_tracer(__name__).start_as_current_span(
+                "model.load",
+                attributes={
+                    "model.name": model_name,
+                    "model.id": model_id,
+                    "model.device": device_map,
+                    "model.with_forced_aligner": with_forced_aligner,
+                },
+            ):
+                self._model = Qwen3ASRModel.from_pretrained(
+                    model_path_to_load, **load_kwargs
+                )
             self._current_model_name = model_name
             self._current_with_forced_aligner = with_forced_aligner
-            print(f"[ASR] 模型加载完成: {model_name}")
+            logger.info("ASR 模型加载完成: %s", model_name)
             return self._model
 
     def transcribe_file(

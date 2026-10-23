@@ -40,6 +40,7 @@ cd gui && npm run build        # 前端校验：tsc + vite build + electron tsc
 main.py                    FastAPI app、lifespan、CORS、静态挂载、/media 流式接口
 api/
 ├── config.py              唯一 .env 加载点；MODELS_DIR
+├── telemetry.py           日志初始化 + OpenTelemetry tracing（本地 JSONL 导出、跨线程 Link）
 ├── router/                HTTP 层，10 个 APIRouter，统一 /api/<模块> 前缀
 ├── db/file_manager.py     数据层巨石文件：dataclass 领域记录 + 建表 + 全部 SQL
 ├── asr/                   ASR 引擎（__init__.py 同步、streaming.py vLLM 流式）
@@ -78,10 +79,20 @@ gui/electron/              main.ts + preload.ts，产物 dist-electron/，electr
 
 在 `api/offline_task_handlers.py` 的 handler 注册表登记任务类型，由 `offline_task_manager` 统一排队执行，前端用离线任务页轮询。
 
+## 观测
+
+- 日志用标准库：`logger = logging.getLogger(__name__)`，禁止 `print`；格式里自动带 `trace=<trace_id> span=<span_id>`。
+- 追踪走 `api/telemetry.py`：`get_tracer(__name__)` 建 span，`record_exception(exc)` 记异常；不要自己 new TracerProvider 或加导出器。
+- 输出：日志 `logs/asr_app.log`（10MB×5），追踪 `logs/traces.jsonl`（50MB×3），两者都在 `.gitignore` 内。
+- 开关：`OTEL_ENABLED=0` 关闭追踪；`OTEL_TRACE_CONSOLE=1` 把 span 打到控制台；`LOG_SQL=1` 才输出 SQL 明细。
+- 慢任务排查：`jq -c 'select(.attributes["task.id"]=="<id>")' logs/traces.jsonl`，按 `trace_id` 再到 `asr_app.log` 里查同一链路的日志。
+- 长任务跨线程只传 `traceparent`（`inject_trace_context` / `link_from_payload`），不要把请求的 context attach 到常驻 worker 线程。
+- 单进程写文件：后端不要起多 worker；多进程时 trace 文件会交错。
+
 ## 编码约定
 
 - 注释与用户可见文案用**中文**；docstring 用英文单行/Google 风格。
-- 日志统一 `nb_log.get_logger`，不要 `print`。
+- 日志统一标准库 `logging`，追踪统一 `api/telemetry.py`，不要 `print`。
 - 私有 helper 用前置下划线；Python 4 空格、前端 2 空格，跟随周边代码。
 - 前端 import 一律用 `@/` 别名；页面 PascalCase，API 对象 camelCase；类型集中在 `types/index.ts`。
 - 后端异常用 `HTTPException(status_code=..., detail=中文原因)`，已有全局处理器统一成 `{"detail": ...}`。

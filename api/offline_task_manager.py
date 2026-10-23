@@ -5,16 +5,18 @@ All long-running recognition / synthesis jobs go through this module so they can
 be prioritized, paused, inspected and resumed after a restart.
 """
 
+import logging
 import threading
 import time
-from datetime import datetime, time as dtime, timedelta
+from datetime import datetime, time as dtime, timedelta, timezone
 from typing import Callable, Optional
 
-from nb_log import get_logger
+from opentelemetry import trace
 
 from api.db.file_manager import get_db
+from api.telemetry import get_tracer, inject_trace_context, link_from_payload, record_exception
 
-logger = get_logger(__name__, log_level_int=20)
+logger = logging.getLogger(__name__)
 
 TERMINAL_STATUSES = ("completed", "failed", "canceled")
 
@@ -214,6 +216,8 @@ def enqueue_task(
     payload: Optional[dict] = None,
     priority: int = 0,
 ) -> dict:
+    # 把发起请求的 trace 上下文写进 payload，worker 侧用 Link 关联回本次请求
+    payload = inject_trace_context(dict(payload or {}))
     task = get_db().add_offline_task(task_type, title, payload=payload, priority=priority)
     _wake_event.set()
     return task
@@ -235,7 +239,57 @@ def _get_handler(task_type: str) -> Callable:
     return handler
 
 
+def _queue_wait_seconds(task: dict) -> float:
+    """任务从入队到开始执行的等待时长（秒）。"""
+    created = task.get("created_at")
+    started = task.get("started_at")
+    if not created:
+        return 0.0
+    try:
+        created_at = datetime.fromisoformat(str(created).replace("Z", "+00:00"))
+        started_at = (
+            datetime.fromisoformat(str(started).replace("Z", "+00:00"))
+            if started
+            else datetime.now(timezone.utc)
+        )
+    except (TypeError, ValueError):
+        return 0.0
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=timezone.utc)
+    if started_at.tzinfo is None:
+        started_at = started_at.replace(tzinfo=timezone.utc)
+    return round(max((started_at - created_at).total_seconds(), 0.0), 3)
+
+
 def _execute_task(task: dict) -> None:
+    """为一次离线任务建立 span，任务结束后补状态与进度属性。"""
+    payload = task.get("payload") or {}
+    with get_tracer(__name__).start_as_current_span(
+        f"offline_task.{task['type']}",
+        kind=trace.SpanKind.CONSUMER,
+        links=link_from_payload(payload),
+        attributes={
+            "task.id": task["id"],
+            "task.type": task["type"],
+            "task.title": task.get("title") or "",
+            "task.priority": int(task.get("priority") or 0),
+            "task.queue_wait_s": _queue_wait_seconds(task),
+        },
+    ) as span:
+        state = _run_task_body(task)
+        status = state.get("status") or "unknown"
+        span.set_attribute("task.status", status)
+        span.set_attribute("task.total", int(state.get("total") or 0))
+        span.set_attribute("task.done", int(state.get("done") or 0))
+        if status == "failed":
+            span.set_status(
+                trace.Status(trace.StatusCode.ERROR, state.get("error") or "任务失败")
+            )
+        elif status == "canceled":
+            span.set_attribute("task.canceled", True)
+
+
+def _run_task_body(task: dict) -> TaskState:
     global _running_task_id
     state = TaskState(task["id"], task)
 
@@ -258,14 +312,16 @@ def _execute_task(task: dict) -> None:
         if state.get("status") not in TERMINAL_STATUSES:
             _finish("completed", state.get("message") or "任务完成")
     except TaskCancelled:
-        logger.info("Offline task canceled: %s", task["id"])
+        logger.info("离线任务已取消: %s", task["id"])
         _finish("canceled", "已取消")
     except Exception as exc:
-        logger.exception("Offline task failed: %s", task["id"])
+        record_exception(exc)
+        logger.exception("离线任务失败: %s", task["id"])
         _finish("failed", "任务失败", _friendly_error(exc))
     finally:
         state.save(force=True)
         _running_task_id = None
+    return state
 
 
 def _worker_loop() -> None:

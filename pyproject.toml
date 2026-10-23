@@ -17,13 +17,16 @@ dependencies = [
     "python-multipart",
     "librosa",
     "mutagen",
-    "nb-log",
     "qwen-tts",
     "httpx",
     "mem0ai>=1.0.9",
     "openai>=2.30.0",
     "dotenv>=0.9.9",
     "pyannote.audio>=3.3.0",
+    "opentelemetry-api>=1.41.1",
+    "opentelemetry-sdk>=1.41.1",
+    "opentelemetry-instrumentation-fastapi>=0.62b1",
+    "opentelemetry-instrumentation-httpx>=0.62b1",
 ]
 
 [tool.uv]

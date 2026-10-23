@@ -4,6 +4,7 @@ ASR (Automatic Speech Recognition) API routes.
 
 import asyncio
 import json
+import logging
 import re
 import shutil
 import subprocess
@@ -14,7 +15,8 @@ from typing import List, Optional, Tuple
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.websockets import WebSocket, WebSocketDisconnect
-from nb_log import get_logger
+from opentelemetry import context as otel_context
+from opentelemetry import trace
 from pydantic import BaseModel
 
 from api.asr import ASRModel
@@ -27,13 +29,13 @@ from api.db.file_manager import (
     merge_asr_results,
     split_long_audio,
 )
-from api.gpu import GPU_LOCK
+from api.gpu import gpu_guard
 from api.offline_task_manager import TaskCancelled, enqueue_task
+from api.telemetry import get_tracer, record_exception
 
 router = APIRouter(prefix="/api/asr", tags=["asr"])
 
-# Configure logging using nb_log
-logger = get_logger(__name__, log_level_int=20)  # 20 = INFO level
+logger = logging.getLogger(__name__)
 
 
 def has_audio_stream(video_path: str) -> bool:
@@ -276,7 +278,16 @@ def _extract_video_audio(db: DatabaseManager, file: FileRecord) -> FileRecord:
     temp_dir = Path(tempfile.gettempdir())
     temp_audio_path = str(temp_dir / f"{file.id}_extracted_audio.wav")
 
-    success, error_msg = extract_audio_from_video(str(full_file_path), temp_audio_path)
+    with get_tracer(__name__).start_as_current_span(
+        "asr.extract_audio",
+        attributes={
+            "asr.file_id": file.id,
+            "media.filename": file.original_filename,
+            "media.duration_s": float(file.duration or 0),
+        },
+    ) as span:
+        success, error_msg = extract_audio_from_video(str(full_file_path), temp_audio_path)
+        span.set_attribute("asr.extract_audio.ok", success)
     if not success:
         logger.error(f"Failed to extract audio from video {file.id}: {error_msg}")
         raise HTTPException(status_code=500, detail=f"音频提取失败: {error_msg}")
@@ -378,19 +389,35 @@ def _run_offline_job(
             f"音频较长，已拆分为 {len(units)} 段，开始识别…" if is_split else "开始识别…"
         )
 
-        result = _process_units(
-            db=db,
-            parent_file_id=file_id,
-            units=units,
-            is_split=is_split,
-            model_name=request.model_name,
-            generate_lyrics=request.generate_lyrics,
-            generate_subtitle=request.generate_subtitle,
-            generate_text=request.generate_text,
-            original_video_file=file if expect_video else None,
-            extracted_audio_file=extracted_audio_file,
-            state=state,
-        )
+        with get_tracer(__name__).start_as_current_span(
+            "asr.transcribe",
+            attributes={
+                "asr.model": request.model_name,
+                "asr.file_id": file_id,
+                "asr.units": len(units),
+                "asr.split": is_split,
+                "asr.video": expect_video,
+                "audio.duration_s": float(file.duration or 0),
+            },
+        ) as span:
+            result = _process_units(
+                db=db,
+                parent_file_id=file_id,
+                units=units,
+                is_split=is_split,
+                model_name=request.model_name,
+                generate_lyrics=request.generate_lyrics,
+                generate_subtitle=request.generate_subtitle,
+                generate_text=request.generate_text,
+                original_video_file=file if expect_video else None,
+                extracted_audio_file=extracted_audio_file,
+                state=state,
+            )
+            span.set_attribute("asr.segments", len(result.get("segments") or []))
+            span.set_attribute("asr.warning_count", len(result.get("warnings") or []))
+            span.set_attribute(
+                "asr.timestamps_fallback", bool(result.get("timestamps_fallback"))
+            )
 
         if expect_video:
             result["is_video"] = True
@@ -430,7 +457,16 @@ def run_realtime_recognition(state: dict, file_id: str, model_name: str) -> None
         if not file:
             raise HTTPException(status_code=404, detail="文件不存在")
         state["message"] = "正在识别录音…"
-        result = asr.transcribe_file(str(db.get_full_file_path(file.file_path)))
+        with get_tracer(__name__).start_as_current_span(
+            "asr.transcribe",
+            attributes={
+                "asr.model": model_name,
+                "asr.file_id": file_id,
+                "audio.duration_s": float(file.duration or 0),
+            },
+        ) as span:
+            result = asr.transcribe_file(str(db.get_full_file_path(file.file_path)))
+            span.set_attribute("asr.text_chars", len(result.text or ""))
 
         history_id = db.add_asr_history(
             file_id=file_id,
@@ -570,7 +606,7 @@ def _process_units(
     timestamps_enabled = need_timestamps
 
     # 整批识别期间持有 GPU 锁：既不与 TTS 抢显存，也避免识别到一半模型被释放、每段都要重新加载
-    with GPU_LOCK:
+    with gpu_guard("asr.transcribe", model=model_name):
         # 先加载模型，让「加载模型」这段耗时对用户可见
         try:
             asr.load_model(model_name, with_forced_aligner=need_timestamps)
@@ -641,9 +677,22 @@ def _process_units(
             # Run ASR on this unit
             try:
                 unit_full_path = db.get_full_file_path(unit.file_path)
-                result, timestamps_fallback = _transcribe_unit(
-                    asr, str(unit_full_path), timestamps_enabled
-                )
+                with get_tracer(__name__).start_as_current_span(
+                    "asr.transcribe.unit",
+                    attributes={
+                        "asr.model": model_name,
+                        "asr.unit_id": unit.id,
+                        "asr.unit_index": idx,
+                        "asr.unit_total": len(units),
+                        "audio.duration_s": float(unit.duration or 0),
+                        "asr.need_timestamps": timestamps_enabled,
+                    },
+                ) as unit_span:
+                    result, timestamps_fallback = _transcribe_unit(
+                        asr, str(unit_full_path), timestamps_enabled
+                    )
+                    unit_span.set_attribute("asr.text_chars", len(result.text or ""))
+                    unit_span.set_attribute("asr.timestamps_fallback", timestamps_fallback)
                 if detected_language is None:
                     detected_language = result.language
                 if timestamps_fallback:
@@ -950,6 +999,9 @@ async def realtime_streaming(websocket: WebSocket):
 
     await websocket.accept()
     session: Optional[streaming_asr.StreamingSession] = None
+    # 一次 start→stop 算一个会话 span；不按音频帧建 span，否则记录量会失控
+    session_span: Optional[trace.Span] = None
+    session_token = None
 
     try:
         while True:
@@ -1006,14 +1058,32 @@ async def realtime_streaming(websocket: WebSocket):
                     chunk_size_sec = float(payload.get("chunk_size_sec") or 2.0)
                 except (TypeError, ValueError):
                     chunk_size_sec = 2.0
+                chunk_size_sec = max(0.5, min(chunk_size_sec, 10.0))
+                session_span = get_tracer(__name__).start_span(
+                    "ws.asr.session",
+                    attributes={
+                        "asr.model": streaming_asr.MODEL_KEY,
+                        "asr.chunk_size_sec": chunk_size_sec,
+                        "asr.language": payload.get("language") or "",
+                    },
+                )
+                session_token = otel_context.attach(
+                    trace.set_span_in_context(session_span)
+                )
                 try:
                     session = await asyncio.to_thread(
                         streaming_asr.sessions.create,
                         payload.get("language") or None,
-                        max(0.5, min(chunk_size_sec, 10.0)),
+                        chunk_size_sec,
                     )
+                    session_span.set_attribute("asr.session_id", session.session_id)
                 except Exception as e:
                     session = None
+                    record_exception(e)
+                    session_span.end()
+                    otel_context.detach(session_token)
+                    session_span = None
+                    session_token = None
                     logger.error(f"流式识别引擎启动失败: {e}")
                     await websocket.send_json({"type": "error", "message": f"引擎启动失败: {e}"})
                     continue
@@ -1025,16 +1095,30 @@ async def realtime_streaming(websocket: WebSocket):
                     continue
                 finished = session
                 session = None
+                duration = len(finished.audio) / streaming_asr.SAMPLE_RATE
                 try:
                     await asyncio.to_thread(streaming_asr.sessions.finish, finished)
-                    duration = len(finished.audio) / streaming_asr.SAMPLE_RATE
                     file_id, history_id = await asyncio.to_thread(
                         streaming_asr.save_session_audio, finished, get_db()
                     )
                 except Exception as e:
+                    record_exception(e)
                     logger.error(f"流式识别收尾失败: {e}")
                     await websocket.send_json({"type": "error", "message": f"保存结果失败: {e}"})
                     continue
+                finally:
+                    if session_span is not None:
+                        session_span.set_attribute(
+                            "asr.audio.duration_s", round(duration, 2)
+                        )
+                        session_span.set_attribute(
+                            "asr.text_chars", len(finished.text or "")
+                        )
+                        session_span.end()
+                        if session_token is not None:
+                            otel_context.detach(session_token)
+                        session_span = None
+                        session_token = None
                 await websocket.send_json(
                     {
                         "type": "final",
@@ -1052,11 +1136,17 @@ async def realtime_streaming(websocket: WebSocket):
     except WebSocketDisconnect:
         pass
     except Exception as e:
+        record_exception(e)
         logger.error(f"流式识别连接异常: {e}")
         try:
             await websocket.close(code=1011, reason=str(e)[:120])
         except Exception:
             pass
     finally:
+        if session_span is not None:
+            session_span.set_attribute("asr.session.aborted", True)
+            session_span.end()
+            if session_token is not None:
+                otel_context.detach(session_token)
         if session is not None:
             streaming_asr.sessions.drop(session)

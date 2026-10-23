@@ -11,9 +11,42 @@
 
 import gc
 import threading
+import time
+from contextlib import contextmanager
+from typing import Iterator
+
+from api.telemetry import get_tracer
 
 # ASR 与 TTS 共用的显存互斥锁：同一时刻只有一方能加载模型或推理
 GPU_LOCK = threading.RLock()
+
+
+@contextmanager
+def gpu_guard(name: str, **attributes) -> Iterator[None]:
+    """持有 GPU_LOCK；仅在真正等待时补一个 ``gpu.wait`` span。
+
+    未发生竞争时（RLock 立即拿到）不产生任何 span，避免逐帧解码时刷屏。
+    """
+    if GPU_LOCK.acquire(blocking=False):
+        try:
+            yield
+        finally:
+            GPU_LOCK.release()
+        return
+
+    started = time.monotonic()
+    span = get_tracer(__name__).start_span(
+        "gpu.wait", attributes={"gpu.lock": name, **attributes}
+    )
+    try:
+        GPU_LOCK.acquire()
+    finally:
+        span.set_attribute("gpu.wait_s", round(time.monotonic() - started, 3))
+        span.end()
+    try:
+        yield
+    finally:
+        GPU_LOCK.release()
 
 
 def gpu_busy() -> bool:

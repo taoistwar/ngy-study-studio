@@ -19,6 +19,7 @@ from api.media_merger.core import MediaMerger, MergeOptions
 from api.media_merger.file_manager import FileManager, MediaFile
 from api.media_merger.exceptions import MergeError, CancelledError, UnsupportedFormatError
 from api.db.file_manager import get_db
+from api.telemetry import get_tracer, record_exception
 
 router = APIRouter(prefix="/api/merge", tags=["merge"])
 
@@ -137,7 +138,16 @@ def _perform_merge(
     """在后台执行合并任务"""
     merger = MediaMerger()
     file_manager = FileManager()
-    
+    span = get_tracer(__name__).start_span(
+        "media.merge",
+        attributes={
+            "media.task_id": task_id,
+            "media.input_count": len(file_ids),
+            "media.output_filename": output_filename or "",
+            "media.reencode": bool(options.reencode),
+        },
+    )
+
     try:
         # 更新任务状态
         _merge_tasks[task_id]["status"] = "processing"
@@ -224,9 +234,18 @@ def _perform_merge(
         _merge_tasks[task_id]["status"] = "cancelled"
         _merge_tasks[task_id]["message"] = "已取消"
     except Exception as e:
+        record_exception(e)
         _merge_tasks[task_id]["status"] = "failed"
         _merge_tasks[task_id]["error"] = str(e)
         _merge_tasks[task_id]["message"] = f"合并失败: {str(e)}"
+    finally:
+        span.set_attribute(
+            "media.status", _merge_tasks[task_id].get("status") or "unknown"
+        )
+        span.set_attribute(
+            "media.progress", float(_merge_tasks[task_id].get("progress") or 0)
+        )
+        span.end()
 
 
 # ============== Routes ==============
