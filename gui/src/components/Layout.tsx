@@ -19,6 +19,7 @@ import {
   PlayCircleOutlined,
   CustomerServiceOutlined,
   ScheduleOutlined,
+  AppstoreOutlined,
 } from '@ant-design/icons'
 import { useNavigate, useLocation } from 'react-router-dom'
 
@@ -56,28 +57,53 @@ Object.entries(KEY_TO_PATH).forEach(([key, path]) => {
 
 const menuItems: MenuProps['items'] = [
   { key: '/', icon: <HomeOutlined />, label: '首页' },
-  { key: '/offline-tasks', icon: <ScheduleOutlined />, label: '离线任务' },
   {
-    key: 'asr',
-    icon: <AudioOutlined />,
-    label: '语音识别',
+    key: 'media',
+    icon: <AppstoreOutlined />,
+    label: '媒体处理',
     children: [
-      { key: '/offline', icon: <AudioOutlined />, label: '离线识别' },
-      { key: '/realtime', icon: <SoundOutlined />, label: '录音识别' },
-      { key: '/streaming', icon: <ThunderboltOutlined />, label: '流式识别' },
-      { key: '/history', icon: <HistoryOutlined />, label: '识别记录' },
-      { key: 'asr-files', icon: <FolderOutlined />, label: '文件管理' },
-    ],
-  },
-  {
-    key: 'tts',
-    icon: <CustomerServiceOutlined />,
-    label: '语音合成',
-    children: [
-      { key: '/voices', icon: <TeamOutlined />, label: '音色管理' },
-      { key: '/voice-preview', icon: <PlayCircleOutlined />, label: '音色预览' },
-      { key: '/offline-tts', icon: <AudioOutlined />, label: '离线合成' },
-      { key: 'tts-files', icon: <FolderOutlined />, label: '文件管理' },
+      { key: '/offline-tasks', icon: <ScheduleOutlined />, label: '离线任务' },
+      {
+        key: 'asr',
+        icon: <AudioOutlined />,
+        label: '语音识别',
+        children: [
+          { key: '/offline', icon: <AudioOutlined />, label: '离线识别' },
+          { key: '/realtime', icon: <SoundOutlined />, label: '录音识别' },
+          { key: '/streaming', icon: <ThunderboltOutlined />, label: '流式识别' },
+          { key: '/history', icon: <HistoryOutlined />, label: '识别记录' },
+          { key: 'asr-files', icon: <FolderOutlined />, label: '文件管理' },
+        ],
+      },
+      {
+        key: 'tts',
+        icon: <CustomerServiceOutlined />,
+        label: '语音合成',
+        children: [
+          { key: '/voices', icon: <TeamOutlined />, label: '音色管理' },
+          { key: '/voice-preview', icon: <PlayCircleOutlined />, label: '音色预览' },
+          { key: '/offline-tts', icon: <AudioOutlined />, label: '离线合成' },
+          { key: 'tts-files', icon: <FolderOutlined />, label: '文件管理' },
+        ],
+      },
+      {
+        key: 'audio',
+        icon: <MergeCellsOutlined />,
+        label: '音频处理',
+        children: [
+          { key: 'audio-merge', icon: <MergeCellsOutlined />, label: '媒体合并' },
+          { key: 'audio-files', icon: <FolderOutlined />, label: '文件管理' },
+        ],
+      },
+      {
+        key: 'video',
+        icon: <MergeCellsOutlined />,
+        label: '视频处理',
+        children: [
+          { key: 'video-merge', icon: <MergeCellsOutlined />, label: '媒体合并' },
+          { key: 'video-files', icon: <FolderOutlined />, label: '文件管理' },
+        ],
+      },
     ],
   },
   {
@@ -89,24 +115,6 @@ const menuItems: MenuProps['items'] = [
       { key: '/interpretation', icon: <BulbOutlined />, label: '解读' },
       { key: '/llm', icon: <RobotOutlined />, label: '大模型管理' },
       { key: 'study-files', icon: <FolderOutlined />, label: '文件管理' },
-    ],
-  },
-  {
-    key: 'audio',
-    icon: <MergeCellsOutlined />,
-    label: '音频处理',
-    children: [
-      { key: 'audio-merge', icon: <MergeCellsOutlined />, label: '媒体合并' },
-      { key: 'audio-files', icon: <FolderOutlined />, label: '文件管理' },
-    ],
-  },
-  {
-    key: 'video',
-    icon: <MergeCellsOutlined />,
-    label: '视频处理',
-    children: [
-      { key: 'video-merge', icon: <MergeCellsOutlined />, label: '媒体合并' },
-      { key: 'video-files', icon: <FolderOutlined />, label: '文件管理' },
     ],
   },
   { key: '/help', icon: <QuestionCircleOutlined />, label: '帮助中心' },
