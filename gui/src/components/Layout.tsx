@@ -58,11 +58,21 @@ Object.entries(KEY_TO_PATH).forEach(([key, path]) => {
 const menuItems: MenuProps['items'] = [
   { key: '/', icon: <HomeOutlined />, label: '首页' },
   {
+    key: 'study',
+    icon: <BookOutlined />,
+    label: '学习平台',
+    children: [
+      { key: '/courses', icon: <BookOutlined />, label: '课程' },
+      { key: '/interpretation', icon: <BulbOutlined />, label: '解读' },
+      { key: '/llm', icon: <RobotOutlined />, label: '大模型管理' },
+      { key: 'study-files', icon: <FolderOutlined />, label: '文件管理' },
+    ],
+  },
+  {
     key: 'media',
     icon: <AppstoreOutlined />,
     label: '媒体处理',
     children: [
-      { key: '/offline-tasks', icon: <ScheduleOutlined />, label: '离线任务' },
       {
         key: 'asr',
         icon: <AudioOutlined />,
@@ -72,7 +82,6 @@ const menuItems: MenuProps['items'] = [
           { key: '/realtime', icon: <SoundOutlined />, label: '录音识别' },
           { key: '/streaming', icon: <ThunderboltOutlined />, label: '流式识别' },
           { key: '/history', icon: <HistoryOutlined />, label: '识别记录' },
-          { key: 'asr-files', icon: <FolderOutlined />, label: '文件管理' },
         ],
       },
       {
@@ -83,38 +92,11 @@ const menuItems: MenuProps['items'] = [
           { key: '/voices', icon: <TeamOutlined />, label: '音色管理' },
           { key: '/voice-preview', icon: <PlayCircleOutlined />, label: '音色预览' },
           { key: '/offline-tts', icon: <AudioOutlined />, label: '离线合成' },
-          { key: 'tts-files', icon: <FolderOutlined />, label: '文件管理' },
         ],
       },
-      {
-        key: 'audio',
-        icon: <MergeCellsOutlined />,
-        label: '音频处理',
-        children: [
-          { key: 'audio-merge', icon: <MergeCellsOutlined />, label: '媒体合并' },
-          { key: 'audio-files', icon: <FolderOutlined />, label: '文件管理' },
-        ],
-      },
-      {
-        key: 'video',
-        icon: <MergeCellsOutlined />,
-        label: '视频处理',
-        children: [
-          { key: 'video-merge', icon: <MergeCellsOutlined />, label: '媒体合并' },
-          { key: 'video-files', icon: <FolderOutlined />, label: '文件管理' },
-        ],
-      },
-    ],
-  },
-  {
-    key: 'study',
-    icon: <BookOutlined />,
-    label: '学习平台',
-    children: [
-      { key: '/courses', icon: <BookOutlined />, label: '课程' },
-      { key: '/interpretation', icon: <BulbOutlined />, label: '解读' },
-      { key: '/llm', icon: <RobotOutlined />, label: '大模型管理' },
-      { key: 'study-files', icon: <FolderOutlined />, label: '文件管理' },
+      { key: 'audio-merge', icon: <MergeCellsOutlined />, label: '媒体合并' },
+      { key: '/offline-tasks', icon: <ScheduleOutlined />, label: '离线任务' },
+      { key: 'audio-files', icon: <FolderOutlined />, label: '文件管理' },
     ],
   },
   { key: '/help', icon: <QuestionCircleOutlined />, label: '帮助中心' },
@@ -143,7 +125,7 @@ export default function Layout() {
     <AntLayout className="min-h-screen">
       <Header className="bg-white border-b border-gray-200 flex items-center px-6">
         <div className="flex-shrink-0 mr-8">
-          <h1 className="text-lg font-bold text-blue-600">ASR 应用</h1>
+          <h1 className="text-lg font-bold text-blue-600">Study Studio</h1>
         </div>
         <Menu
           mode="horizontal"
