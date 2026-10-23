@@ -17,7 +17,6 @@ import {
   message,
 } from "antd";
 import {
-  ArrowRightOutlined,
   BookOutlined,
   DeleteOutlined,
   EditOutlined,
@@ -280,17 +279,9 @@ export default function CourseManagement() {
     {
       title: "操作",
       key: "actions",
-      width: 200,
+      width: 120,
       render: (_, record) => (
         <Space size={0} onClick={(ev) => ev.stopPropagation()}>
-          <Button
-            type="link"
-            size="small"
-            icon={<ArrowRightOutlined />}
-            onClick={() => enterCourse(record.id)}
-          >
-            进入
-          </Button>
           <Button
             type="link"
             size="small"
