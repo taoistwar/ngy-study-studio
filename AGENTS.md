@@ -1,0 +1,124 @@
+# AGENTS.md
+
+本文件是 AI 编码助手在本仓库工作的约定。修改本文件时，同步更新对应章节。
+
+## 必守规则
+
+1. **每次任务处理完成后，自动执行 git 提交**（详见下方「Git 提交规则」），不需要再向用户确认。
+2. 领域术语以 `CONTEXT.md` 为准：**课程 / 课节 / 章节 / 默认语言 / 语言版本**，别再用「课程集」。
+3. 耗时的识别、合成、翻译、解读必须走离线任务队列，禁止在 router 里同步裸跑。
+
+---
+
+## 项目概览
+
+Study Studio 是本地的多媒体学习应用：音频/视频做语音识别 → 生成识别文本、歌词、字幕，再做翻译、配音（TTS）、音色预览、课程管理。
+
+| 层 | 技术 | 位置 |
+| --- | --- | --- |
+| 后端 | FastAPI，Python ≥ 3.11，**uv** 管理依赖 | `main.py`（端口 **7860**） |
+| 前端 | React 18 + TS + Vite + antd 5 + zustand + HashRouter | `gui/`（dev 端口 **3011**） |
+| 数据 | SQLite `data/asr_app.db`，**手写 SQL、无 ORM、无迁移框架** | `api/db/file_manager.py` |
+| 推理 | 本地 ASR（vLLM 流式）/ TTS 模型 | `api/asr/`、`api/tts/` |
+
+## 启动与验证
+
+```bash
+uv run python main.py          # 后端 http://localhost:7860
+cd gui && npm run dev          # 前端 http://localhost:3011
+cd gui && npm run build        # 前端校验：tsc + vite build + electron tsc
+```
+
+- `gui` 没有 Vite proxy，前端直连 `http://localhost:7860/api`（`gui/src/services/api.ts`）。Electron dev 载入 3000 端口，`npm run dev` 用 3011、`npm run electron:dev` 用 3000。
+- **没有任何 lint / format 配置**；`npx tsc` 存在 30+ 既有类型错误，判断自己是否引入问题请用 `read_lints` 或 `npm run build` 对比，不要顺手"修"既有噪声。
+- `test/` 下是临时调试脚本，**不是测试套件**，无 pytest、无 CI。验证以「能启动 + 能构建 + 手工冒烟」为准。
+- 后端启动会预热 vLLM 流式引擎（约 2 分钟），失败只告警不影响启动；ASR 与 TTS 占同一张显卡、互斥，切换时会自动释放。
+
+## 架构地图
+
+```
+main.py                    FastAPI app、lifespan、CORS、静态挂载、/media 流式接口
+api/
+├── config.py              唯一 .env 加载点；MODELS_DIR
+├── router/                HTTP 层，10 个 APIRouter，统一 /api/<模块> 前缀
+├── db/file_manager.py     数据层巨石文件：dataclass 领域记录 + 建表 + 全部 SQL
+├── asr/                   ASR 引擎（__init__.py 同步、streaming.py vLLM 流式）
+├── tts/                   合成与配音
+├── llm/client.py          OpenAI 兼容客户端
+├── offline_task_manager.py  后台任务队列（SQLite 持久化，支持优先级/暂停）
+├── offline_task_handlers.py 任务类型 → handler 注册表
+├── media_merger/          音视频合并
+└── utils/                 格式时长、MIME、CHUNK_SIZE
+gui/src/
+├── App.tsx                唯一路由表（无集中路由常量）
+├── services/api.ts        唯一请求层，按域导出 fileApi / asrApi / ttsApi / courseApi ...
+├── pages/                 22 个页面（PascalCase 单文件）
+├── components/            Layout、AudioPlayer、course/、tts/
+├── stores/index.ts        zustand：useAppStore / useFileStore / useHistoryStore
+└── types/index.ts         前端类型集中处
+gui/electron/              main.ts + preload.ts，产物 dist-electron/，electron-builder 打包
+```
+
+## 常见改动路径
+
+**新增一个 API**
+
+1. 在 `api/router/<模块>.py` 建 `router = APIRouter(prefix="/api/<连字符模块名>", tags=[...])`
+2. 在 `api/router/__init__.py` 里 `from .<模块> import router as <模块>_router` 并加入 `__all__`
+3. 在 `main.py` 的 `app.include_router(...)` 区注册
+4. 前端在 `gui/src/services/api.ts` 增加 `<模块>Api` 对象；涉及页面时在 `App.tsx` 加路由
+
+请求体用**内联在该 router 里的 Pydantic `BaseModel`**，不要新建 models 目录。
+
+**改数据结构**
+
+只改 `api/db/file_manager.py`：dataclass 记录 + `_init_db` 建表 + 手写 SQL。表结构变更新增 `_migrate_*` 幂等迁移，参考已有的 `_migrate_course_schema`。
+
+**加长任务**
+
+在 `api/offline_task_handlers.py` 的 handler 注册表登记任务类型，由 `offline_task_manager` 统一排队执行，前端用离线任务页轮询。
+
+## 编码约定
+
+- 注释与用户可见文案用**中文**；docstring 用英文单行/Google 风格。
+- 日志统一 `nb_log.get_logger`，不要 `print`。
+- 私有 helper 用前置下划线；Python 4 空格、前端 2 空格，跟随周边代码。
+- 前端 import 一律用 `@/` 别名；页面 PascalCase，API 对象 camelCase；类型集中在 `types/index.ts`。
+- 后端异常用 `HTTPException(status_code=..., detail=中文原因)`，已有全局处理器统一成 `{"detail": ...}`。
+- 大量数据的列表用**表格 + 服务端搜索分页**，不要卡片网格全量加载。
+- 不要新增依赖除非必要；新增时用 `uv add`（后端）/ `npm install`（前端），并说明理由。
+
+## Git 提交规则
+
+**每个任务处理完成后必须自动提交**，无需用户再确认。
+
+流程：
+
+```bash
+git status --short          # 先看改了什么，确认没有不该入库的文件
+git add <本次改动涉及的文件>   # 精确 add，不用 git add -A / -.
+git commit -m "type(scope): 中文描述"
+```
+
+提交信息格式固定为 **`type(scope): 中文描述`**，与仓库既有历史一致：
+
+- `type`：`feat` / `fix` / `refactor` / `style` / `docs` / `chore` / `perf` / `test`
+- `scope`：受影响的模块，如 `about` / `study` / `files` / `courses` / `asr` / `llm` / `interpretation` / `tasks` / `naming`
+- 描述用中文、动宾结构、不加句号，说清"改了什么效果"
+
+示例：
+
+```
+feat(courses): 课节支持上传媒体/字幕，视频无字幕时自动生成
+fix(asr): 字幕时间轴按视频时间戳对齐，拆分不再丢弃尾段音频
+refactor(naming): /streaming 页面统一改称「流式识别」
+```
+
+约束：
+
+- **不提交** `.env`、`data/`、`logs/`、`node_modules/`、`dist/`、`dist-electron/`、`__pycache__/`（已在 `.gitignore`，`git add` 时再次确认）。
+- 只有问答、只读排查、没有实际文件改动时**不产生提交**，不要造空 commit。
+- 一次任务内若包含若干互不相干的改动，可拆成多个提交；否则一个提交即可。
+- **不执行 `git push`**、不改 `git config`、不 `--amend`、不 `git reset --hard`，除非用户明确要求。
+- 工作区里已有的、与本次任务无关的未提交改动，**不要一起提交**，也不要去动它们。
+- 提交失败（如无改动、hook 报错）如实告知用户，不要静默重试或伪造提交。
