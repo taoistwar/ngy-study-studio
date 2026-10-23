@@ -910,19 +910,6 @@ export const llmApi = {
   },
 };
 
-// ==================== 关于 / 数字分身 API ====================
-
-export const aboutApi = {
-  chat: async (params: {
-    provider_id?: string;
-    model_id?: string;
-    messages: { role: string; content: string }[];
-  }): Promise<{ reply: string }> => {
-    const response = await api.post("/about/chat", params);
-    return response.data;
-  },
-};
-
 // ==================== 课程 API ====================
 
 /** 课程/课节支持的语言（与 TTS/ASR 的语言命名保持一致） */
