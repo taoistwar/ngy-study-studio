@@ -300,6 +300,7 @@ def _extract_video_audio(db: DatabaseManager, file: FileRecord) -> FileRecord:
         file_type="audio",
         file_category="extract",
         ref_id=file.id,
+        folder_id=file.folder_id,  # 派生文件跟随源文件所在目录（课程目录）
     )
     logger.info(f"Added extracted audio file to database: {extracted_audio_file.id}")
 
@@ -798,6 +799,9 @@ def _process_units(
             segments_to_use, merged_text, total_duration
         )
 
+    # 识别派生的歌词/字幕/文本跟随源文件所在目录，课程下的文件才不会散落到根目录
+    derived_folder_id = parent_file.folder_id if parent_file else None
+
     metadata = {}
     lyrics_file_record = None
     subtitle_file_record = None
@@ -821,6 +825,7 @@ def _process_units(
                     file_type="lyrics",
                     file_category="convert",
                     ref_id=parent_file_id,
+                    folder_id=derived_folder_id,
                 )
                 metadata["lyrics_file_id"] = lyrics_file_record.id
                 metadata["lyrics_file"] = lyrics_filename
@@ -838,6 +843,7 @@ def _process_units(
                     file_type="subtitles",
                     file_category="convert",
                     ref_id=parent_file_id,
+                    folder_id=derived_folder_id,
                 )
                 metadata["subtitle_file_id"] = subtitle_file_record.id
                 metadata["subtitle_file"] = subtitle_filename
@@ -855,6 +861,7 @@ def _process_units(
                     file_type="text",
                     file_category="convert",
                     ref_id=parent_file_id,
+                    folder_id=derived_folder_id,
                 )
                 metadata["text_file_id"] = text_file_record.id
                 metadata["text_file"] = text_filename

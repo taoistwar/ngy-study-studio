@@ -11,6 +11,7 @@ import {
   Space,
   Table,
   Tag,
+  TreeSelect,
   Typography,
   message,
 } from "antd";
@@ -19,10 +20,11 @@ import {
   BookOutlined,
   DeleteOutlined,
   EditOutlined,
+  FolderOutlined,
   PlusOutlined,
 } from "@ant-design/icons";
 import type { ColumnsType, TableProps } from "antd/es/table";
-import { LANGUAGE_OPTIONS, courseApi, type Course } from "@/services/api";
+import { LANGUAGE_OPTIONS, courseApi, fileApi, type Course, type Folder } from "@/services/api";
 
 const { Title, Text } = Typography;
 const { TextArea } = Input;
@@ -34,6 +36,37 @@ type SortOrder = "asc" | "desc";
 
 const languageLabel = (value?: string | null) =>
   LANGUAGE_OPTIONS.find((o) => o.value === value)?.label ?? value ?? "";
+
+interface FolderOption {
+  value: string;
+  title: string;
+  children?: FolderOption[];
+}
+
+/** 文件管理的目录树 → TreeSelect 数据 */
+const buildFolderOptions = (folders: Folder[]): FolderOption[] =>
+  folders.map((folder) => ({
+    value: folder.id,
+    title: folder.name,
+    children: folder.children?.length ? buildFolderOptions(folder.children) : undefined,
+  }));
+
+/** 目录 id → 「父 / 子」完整路径，用于列表展示 */
+const buildFolderPathMap = (folders: Folder[]): Record<string, string> => {
+  const byId = new Map(folders.map((folder) => [folder.id, folder]));
+  const paths: Record<string, string> = {};
+  const resolve = (id: string, seen: Set<string>): string => {
+    if (paths[id]) return paths[id];
+    const folder = byId.get(id);
+    if (!folder || seen.has(id)) return "";
+    seen.add(id);
+    const parentPath = folder.parent_id ? resolve(folder.parent_id, seen) : "";
+    paths[id] = parentPath ? `${parentPath} / ${folder.name}` : folder.name;
+    return paths[id];
+  };
+  folders.forEach((folder) => resolve(folder.id, new Set()));
+  return paths;
+};
 
 /**
  * 课程管理：只负责课程本身的增删改，点击行进入课程详情
@@ -56,7 +89,20 @@ export default function CourseManagement() {
   const [modalOpen, setModalOpen] = useState(false);
   const [editingCourseId, setEditingCourseId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [folderOptions, setFolderOptions] = useState<FolderOption[]>([]);
+  const [folderPaths, setFolderPaths] = useState<Record<string, string>>({});
   const [form] = Form.useForm();
+
+  const loadFolders = async () => {
+    try {
+      const res = await fileApi.getFolderTree();
+      setFolderOptions(buildFolderOptions(res.folders ?? []));
+      setFolderPaths(buildFolderPathMap(res.all_folders ?? []));
+    } catch {
+      setFolderOptions([]);
+      setFolderPaths({});
+    }
+  };
 
   const fetchData = async (
     page: number = 1,
@@ -91,6 +137,7 @@ export default function CourseManagement() {
 
   useEffect(() => {
     void fetchData(1);
+    void loadFolders();
   }, []);
 
   const handleSearch = (value: string) => {
@@ -119,7 +166,8 @@ export default function CourseManagement() {
 
   const handleCreate = () => {
     setEditingCourseId(null);
-    form.setFieldsValue({ name: "", introduction: "", language: undefined });
+    form.setFieldsValue({ name: "", introduction: "", language: undefined, folder_id: undefined });
+    void loadFolders();
     setModalOpen(true);
   };
 
@@ -129,7 +177,9 @@ export default function CourseManagement() {
       name: c.name,
       introduction: c.introduction,
       language: c.language ?? undefined,
+      folder_id: c.folder_id ?? undefined,
     });
+    void loadFolders();
     setModalOpen(true);
   };
 
@@ -142,6 +192,7 @@ export default function CourseManagement() {
           name: v.name,
           introduction: v.introduction,
           language: v.language || undefined,
+          folder_id: v.folder_id ?? null,
         });
         message.success("已更新课程");
       } else {
@@ -149,6 +200,7 @@ export default function CourseManagement() {
           name: v.name,
           introduction: v.introduction,
           language: v.language || undefined,
+          folder_id: v.folder_id ?? null,
         });
         message.success("已创建课程");
       }
@@ -199,6 +251,21 @@ export default function CourseManagement() {
       dataIndex: "introduction",
       ellipsis: true,
       render: (v: string) => v || <Text type="secondary">暂无介绍</Text>,
+    },
+    {
+      title: "文件目录",
+      dataIndex: "folder_id",
+      width: 200,
+      ellipsis: true,
+      render: (v: string | null) =>
+        v ? (
+          <Space size={6}>
+            <FolderOutlined className="text-yellow-500" />
+            <span>{folderPaths[v] ?? v}</span>
+          </Space>
+        ) : (
+          <Text type="secondary">未设置</Text>
+        ),
     },
     {
       title: "语言",
@@ -329,6 +396,26 @@ export default function CourseManagement() {
         <Form form={form} layout="vertical">
           <Form.Item name="name" label="名称" rules={[{ required: true }]}>
             <Input />
+          </Form.Item>
+          <Form.Item
+            name="folder_id"
+            label="文件目录"
+            tooltip="课程下上传的视频/音频/字幕/歌词，以及识别生成的字幕、歌词都归到这个目录"
+            rules={[{ required: true, message: "请选择文件管理中的目录" }]}
+            extra={
+              folderOptions.length === 0
+                ? "文件管理中还没有目录，请先到「文件管理」新建目录"
+                : undefined
+            }
+          >
+            <TreeSelect
+              treeData={folderOptions}
+              placeholder="选择文件管理中的目录"
+              showSearch
+              treeNodeFilterProp="title"
+              treeDefaultExpandAll
+              allowClear
+            />
           </Form.Item>
           <Form.Item name="language" label="语言" tooltip="该课程下课节媒体的默认语言，新建课节时可单独调整">
             <Select

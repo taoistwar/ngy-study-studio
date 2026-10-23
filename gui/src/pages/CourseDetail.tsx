@@ -722,6 +722,7 @@ export default function CourseDetail() {
         chapterOptions={lessonChapterOptions}
         defaultChapterId={selectedChapterId}
         courseLanguage={course?.language}
+        courseFolderId={course?.folder_id}
         lesson={editingLesson}
         onCancel={() => {
           setLessonModalOpen(false);

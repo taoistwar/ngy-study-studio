@@ -21,12 +21,31 @@ class CreateCourseRequest(BaseModel):
     name: str
     introduction: str = ""
     language: Optional[str] = None
+    folder_id: Optional[str] = None  # 课程文件目录（文件管理中的目录）
 
 
 class UpdateCourseRequest(BaseModel):
     name: Optional[str] = None
     introduction: Optional[str] = None
     language: Optional[str] = None
+    folder_id: Optional[str] = None
+
+
+def _validate_folder(db, folder_id: Optional[str]) -> None:
+    """校验课程绑定的文件目录存在，避免课程指向已删除的目录。"""
+    if folder_id and not db.get_folder(folder_id):
+        raise HTTPException(status_code=404, detail="文件目录不存在")
+
+
+def _course_to_item(c) -> dict:
+    return {
+        "id": c.id,
+        "name": c.name,
+        "introduction": c.introduction,
+        "language": c.language,
+        "folder_id": c.folder_id,
+        "created_at": c.created_at,
+    }
 
 
 @router.get("")
@@ -57,16 +76,7 @@ async def list_courses(
     )
     total_pages = (total + limit - 1) // limit if limit and total > 0 else 1
     return {
-        "items": [
-            {
-                "id": c.id,
-                "name": c.name,
-                "introduction": c.introduction,
-                "language": c.language,
-                "created_at": c.created_at,
-            }
-            for c in courses
-        ],
+        "items": [_course_to_item(c) for c in courses],
         "total": total,
         "page": max(page or 1, 1),
         "page_size": limit or total,
@@ -78,14 +88,14 @@ async def list_courses(
 async def create_course(req: CreateCourseRequest):
     """Create a course."""
     db = get_db()
-    c = db.add_course(name=req.name, introduction=req.introduction or "", language=req.language)
-    return {
-        "id": c.id,
-        "name": c.name,
-        "introduction": c.introduction,
-        "language": c.language,
-        "created_at": c.created_at,
-    }
+    _validate_folder(db, req.folder_id)
+    c = db.add_course(
+        name=req.name,
+        introduction=req.introduction or "",
+        language=req.language,
+        folder_id=req.folder_id,
+    )
+    return _course_to_item(c)
 
 
 @router.get("/{course_id}")
@@ -95,31 +105,24 @@ async def get_course(course_id: str):
     c = db.get_course(course_id)
     if not c:
         raise HTTPException(status_code=404, detail="课程不存在")
-    return {
-        "id": c.id,
-        "name": c.name,
-        "introduction": c.introduction,
-        "language": c.language,
-        "created_at": c.created_at,
-    }
+    return _course_to_item(c)
 
 
 @router.patch("/{course_id}")
 async def update_course(course_id: str, req: UpdateCourseRequest):
     """Update a course."""
     db = get_db()
+    _validate_folder(db, req.folder_id)
     c = db.update_course(
-        course_id, name=req.name, introduction=req.introduction, language=req.language
+        course_id,
+        name=req.name,
+        introduction=req.introduction,
+        language=req.language,
+        folder_id=req.folder_id,
     )
     if not c:
         raise HTTPException(status_code=404, detail="课程不存在")
-    return {
-        "id": c.id,
-        "name": c.name,
-        "introduction": c.introduction,
-        "language": c.language,
-        "created_at": c.created_at,
-    }
+    return _course_to_item(c)
 
 
 @router.delete("/{course_id}")

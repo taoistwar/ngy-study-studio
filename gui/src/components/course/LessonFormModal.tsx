@@ -15,6 +15,8 @@ export interface LessonFormModalProps {
   defaultChapterId?: string | null;
   /** 课程的语言，作为新建课节的默认语言 */
   courseLanguage?: string | null;
+  /** 课程的文件目录：课节里上传的媒体/字幕/歌词都存到这个目录 */
+  courseFolderId?: string | null;
   /** 传入表示编辑该课节，null 表示新建 */
   lesson: Lesson | null;
   onCancel: () => void;
@@ -50,6 +52,7 @@ export default function LessonFormModal({
   chapterOptions,
   defaultChapterId,
   courseLanguage,
+  courseFolderId,
   lesson,
   onCancel,
   onSaved,
@@ -139,7 +142,8 @@ export default function LessonFormModal({
     if (files.length === 0) return;
     setUploading(target);
     try {
-      const res = await fileApi.uploadBatch(files);
+      // 上传到课程绑定的文件目录；未绑定目录时落到根目录
+      const res = await fileApi.uploadBatch(files, courseFolderId);
       const ok = res.results.filter(
         (r): r is typeof r & { id: string } => Boolean(r.id)
       );

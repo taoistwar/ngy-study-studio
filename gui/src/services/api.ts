@@ -930,6 +930,8 @@ export interface Course {
   introduction: string;
   /** 课程默认语言，其下课节原始版本的语言 */
   language?: string | null;
+  /** 课程文件目录（文件管理中的目录 id），课节上传与识别派生的文件都归到这里 */
+  folder_id?: string | null;
   created_at: string;
 }
 
@@ -1020,7 +1022,12 @@ export const courseApi = {
     const response = await api.get("/courses", { params: query });
     return response.data;
   },
-  create: async (params: { name: string; introduction?: string; language?: string }): Promise<Course> => {
+  create: async (params: {
+    name: string;
+    introduction?: string;
+    language?: string;
+    folder_id?: string | null;
+  }): Promise<Course> => {
     const response = await api.post("/courses", params);
     return response.data;
   },
@@ -1030,7 +1037,7 @@ export const courseApi = {
   },
   update: async (
     courseId: string,
-    params: { name?: string; introduction?: string; language?: string }
+    params: { name?: string; introduction?: string; language?: string; folder_id?: string | null }
   ): Promise<Course> => {
     const response = await api.patch(`/courses/${courseId}`, params);
     return response.data;

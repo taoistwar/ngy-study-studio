@@ -155,6 +155,7 @@ class CourseRecord:
     introduction: str
     created_at: str = ""
     language: Optional[str] = None  # 课程默认语言
+    folder_id: Optional[str] = None  # 课程文件目录（文件管理中的目录）
 
 
 @dataclass
@@ -567,6 +568,7 @@ class DatabaseManager:
                 name TEXT NOT NULL,
                 introduction TEXT NOT NULL DEFAULT '',
                 language TEXT,
+                folder_id TEXT,
                 created_at TEXT NOT NULL
             )
         """)
@@ -608,6 +610,11 @@ class DatabaseManager:
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_course_chapters_parent ON course_chapters(parent_id)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_course_lessons_course ON course_lessons(course_id)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_course_lessons_chapter ON course_lessons(chapter_id)")
+
+        # 课程可绑定文件管理中的一个目录：课程下上传的视频/音频/字幕/歌词都归到该目录
+        if "folder_id" not in table_columns("courses"):
+            cursor.execute("ALTER TABLE courses ADD COLUMN folder_id TEXT")
+            logger.info("Added folder_id column to courses table")
 
         if not has_legacy:
             return
@@ -1948,6 +1955,9 @@ class DatabaseManager:
             for folder_row in child_folders:
                 delete_folder_recursive(folder_row["id"])
 
+            # 目录被删除后解除课程绑定，避免课程指向不存在的目录
+            cursor.execute("UPDATE courses SET folder_id = NULL WHERE folder_id = ?", (fid,))
+
             # Delete this folder (child folders will be deleted by CASCADE)
             cursor.execute(
                 """
@@ -2849,20 +2859,32 @@ class DatabaseManager:
 
     # ---------- 课程系统：课程（一门课）/ 章节 / 课节 ----------
 
-    def add_course(self, name: str, introduction: str = "", language: Optional[str] = None) -> CourseRecord:
+    def add_course(
+        self,
+        name: str,
+        introduction: str = "",
+        language: Optional[str] = None,
+        folder_id: Optional[str] = None,
+    ) -> CourseRecord:
         """Create a course (一门课)."""
         uid = str(uuid.uuid4())
         created = datetime.now(timezone.utc).isoformat()
         conn = self._get_conn()
         cursor = conn.cursor()
         cursor.execute(
-            "INSERT INTO courses (id, name, introduction, language, created_at) VALUES (?, ?, ?, ?, ?)",
-            (uid, name, introduction or "", language or None, created),
+            "INSERT INTO courses (id, name, introduction, language, folder_id, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (uid, name, introduction or "", language or None, folder_id or None, created),
         )
         conn.commit()
         conn.close()
         return CourseRecord(
-            id=uid, name=name, introduction=introduction or "", created_at=created, language=language or None
+            id=uid,
+            name=name,
+            introduction=introduction or "",
+            created_at=created,
+            language=language or None,
+            folder_id=folder_id or None,
         )
 
     def list_courses(
@@ -2899,7 +2921,7 @@ class DatabaseManager:
 
         # id 参与排序是为了让同名字/同秒创建的记录顺序稳定，分页时不会重复或漏项
         sql = (
-            f"SELECT id, name, introduction, language, created_at FROM courses {where} "
+            f"SELECT id, name, introduction, language, folder_id, created_at FROM courses {where} "
             f"ORDER BY {sort_column} {sort_direction}, id {sort_direction}"
         )
         if limit is not None:
@@ -2915,6 +2937,7 @@ class DatabaseManager:
                 introduction=r["introduction"] or "",
                 language=r["language"],
                 created_at=r["created_at"] or "",
+                folder_id=r["folder_id"],
             )
             for r in rows
         ]
@@ -2940,7 +2963,7 @@ class DatabaseManager:
         conn = self._get_conn()
         cursor = conn.cursor()
         cursor.execute(
-            "SELECT id, name, introduction, language, created_at FROM courses WHERE id = ?",
+            "SELECT id, name, introduction, language, folder_id, created_at FROM courses WHERE id = ?",
             (course_id,),
         )
         row = cursor.fetchone()
@@ -2953,6 +2976,7 @@ class DatabaseManager:
             introduction=row["introduction"] or "",
             language=row["language"],
             created_at=row["created_at"] or "",
+            folder_id=row["folder_id"],
         )
 
     def update_course(
@@ -2961,6 +2985,7 @@ class DatabaseManager:
         name: Optional[str] = None,
         introduction: Optional[str] = None,
         language: Optional[str] = None,
+        folder_id: Optional[str] = None,
     ) -> Optional[CourseRecord]:
         """Update course. Only non-None fields are updated."""
         conn = self._get_conn()
@@ -2974,9 +2999,11 @@ class DatabaseManager:
             )
         if language is not None:
             cursor.execute("UPDATE courses SET language = ? WHERE id = ?", (language, course_id))
+        if folder_id is not None:
+            cursor.execute("UPDATE courses SET folder_id = ? WHERE id = ?", (folder_id, course_id))
         conn.commit()
         cursor.execute(
-            "SELECT id, name, introduction, language, created_at FROM courses WHERE id = ?",
+            "SELECT id, name, introduction, language, folder_id, created_at FROM courses WHERE id = ?",
             (course_id,),
         )
         row = cursor.fetchone()
@@ -2989,6 +3016,7 @@ class DatabaseManager:
             introduction=row["introduction"] or "",
             language=row["language"],
             created_at=row["created_at"] or "",
+            folder_id=row["folder_id"],
         )
 
     def delete_course(self, course_id: str) -> bool:
