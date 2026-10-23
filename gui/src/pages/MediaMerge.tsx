@@ -292,37 +292,46 @@ export default function MediaMerge() {
       dataIndex: 'original_filename',
       key: 'name',
       render: (text: string, record: FileRecord) => (
-        <Space>
-          <Tag color={getFileType(text) === 'audio' ? 'blue' : 'green'}>
+        <div className="flex items-center gap-1 min-w-0">
+          <Tag
+            color={getFileType(text) === 'audio' ? 'blue' : 'green'}
+            className="shrink-0"
+            style={{ marginInlineEnd: 0 }}
+          >
             {getFileType(text) === 'audio' ? '音频' : '视频'}
           </Tag>
-          <span 
-            className="cursor-pointer hover:text-blue-600"
-            onClick={() => handleSelectParentFile(record)}
-          >
-            {text}
-          </span>
+          <Tooltip title={text}>
+            <span
+              className="truncate min-w-0 cursor-pointer hover:text-blue-600"
+              onClick={() => handleSelectParentFile(record)}
+            >
+              {text}
+            </span>
+          </Tooltip>
           {record.children_count && record.children_count > 0 && (
             <Badge count={record.children_count} size="small" title="子文件数量" />
           )}
-        </Space>
+        </div>
       )
     },
     {
       title: '时长',
       dataIndex: 'duration',
       key: 'duration',
+      width: 80,
       render: (duration: number) => duration ? `${Math.floor(duration / 60)}:${(duration % 60).toFixed(0).padStart(2, '0')}` : '-'
     },
     {
       title: '大小',
       dataIndex: 'file_size',
       key: 'size',
+      width: 90,
       render: (size: number) => `${(size / 1024 / 1024).toFixed(2)} MB`
     },
     {
       title: '操作',
       key: 'action',
+      width: 120,
       render: (_: unknown, record: FileRecord) => (
         <Space>
           <Tooltip title="查看子文件">
@@ -354,29 +363,38 @@ export default function MediaMerge() {
       dataIndex: 'original_filename',
       key: 'name',
       render: (text: string) => (
-        <Space>
-          <Tag color={getFileType(text) === 'audio' ? 'blue' : 'green'}>
+        <div className="flex items-center gap-1 min-w-0">
+          <Tag
+            color={getFileType(text) === 'audio' ? 'blue' : 'green'}
+            className="shrink-0"
+            style={{ marginInlineEnd: 0 }}
+          >
             {getFileType(text) === 'audio' ? '音频' : '视频'}
           </Tag>
-          <span className="text-gray-600">{text}</span>
-        </Space>
+          <Tooltip title={text}>
+            <span className="truncate min-w-0 text-gray-600">{text}</span>
+          </Tooltip>
+        </div>
       )
     },
     {
       title: '时长',
       dataIndex: 'duration',
       key: 'duration',
+      width: 80,
       render: (duration: number) => duration ? `${Math.floor(duration / 60)}:${(duration % 60).toFixed(0).padStart(2, '0')}` : '-'
     },
     {
       title: '大小',
       dataIndex: 'file_size',
       key: 'size',
+      width: 90,
       render: (size: number) => `${(size / 1024 / 1024).toFixed(2)} MB`
     },
     {
       title: '操作',
       key: 'action',
+      width: 90,
       render: (_: unknown, record: FileRecord) => (
         <Button 
           type="primary" 
@@ -404,21 +422,33 @@ export default function MediaMerge() {
       dataIndex: 'original_filename',
       key: 'name',
       render: (text: string) => (
-        <Tag color={getFileType(text) === 'audio' ? 'blue' : 'green'}>
-          {text}
-        </Tag>
+        <Tooltip title={text}>
+          <Tag
+            color={getFileType(text) === 'audio' ? 'blue' : 'green'}
+            style={{
+              marginInlineEnd: 0,
+              maxWidth: '100%',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            {text}
+          </Tag>
+        </Tooltip>
       )
     },
     {
       title: '时长',
       dataIndex: 'duration',
       key: 'duration',
+      width: 80,
       render: (duration: number) => duration ? `${Math.floor(duration / 60)}:${(duration % 60).toFixed(0).padStart(2, '0')}` : '-'
     },
     {
       title: '操作',
       key: 'action',
-      width: 150,
+      width: 130,
       render: (_: unknown, _record: SelectedFile, index: number) => (
         <Space>
           <Tooltip title="上移">
@@ -496,6 +526,7 @@ export default function MediaMerge() {
                 columns={fileColumns}
                 rowKey="id"
                 size="small"
+                tableLayout="fixed"
                 loading={filesLoading}
                 scroll={{ y: 200 }}
                 pagination={{
@@ -521,7 +552,20 @@ export default function MediaMerge() {
                 <Space>
                   <RightOutlined />
                   <span>子文件</span>
-                  <Tag color="blue">{selectedParentFile.original_filename}</Tag>
+                  <Tooltip title={selectedParentFile.original_filename}>
+                    <Tag
+                      color="blue"
+                      style={{
+                        marginInlineEnd: 0,
+                        maxWidth: 240,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {selectedParentFile.original_filename}
+                    </Tag>
+                  </Tooltip>
                 </Space>
               }
               className="flex flex-col"
@@ -538,6 +582,7 @@ export default function MediaMerge() {
                   columns={childFileColumns}
                   rowKey="id"
                   size="small"
+                  tableLayout="fixed"
                   loading={childFilesLoading}
                   scroll={{ y: 120 }}
                   pagination={false}
@@ -564,6 +609,7 @@ export default function MediaMerge() {
               columns={selectedColumns}
               rowKey="id"
               size="small"
+              tableLayout="fixed"
               scroll={{ y: 250 }}
               pagination={false}
               locale={{ emptyText: '请从左侧添加文件' }}
