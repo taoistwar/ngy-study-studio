@@ -21,11 +21,11 @@ import {
   CustomerServiceOutlined,
   ScheduleOutlined,
   AppstoreOutlined,
-  SoundFilled,
   MenuFoldOutlined,
   MenuUnfoldOutlined,
 } from '@ant-design/icons'
 import ThemeToggle from './ThemeToggle'
+import Logo from './Logo'
 
 const { Sider, Header, Content } = AntLayout
 
@@ -245,7 +245,7 @@ export default function Layout() {
       >
         <div className="app-brand" onClick={() => navigate('/')}>
           <div className="brand-mark">
-            <SoundFilled />
+            <Logo size={36} />
           </div>
           {!collapsed && (
             <div className="brand-text">
