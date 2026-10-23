@@ -25,7 +25,6 @@ import {
   DeleteOutlined,
   EditOutlined,
   FolderOutlined,
-  PlayCircleOutlined,
   PlusOutlined,
 } from "@ant-design/icons";
 import type { ColumnsType, TableProps } from "antd/es/table";
@@ -491,7 +490,11 @@ export default function CourseDetail() {
       sorter: true,
       sortOrder: lessonSortOrderOf("name"),
       ellipsis: true,
-      render: (name: string) => <Text strong>{name}</Text>,
+      render: (name: string, record) => (
+        <a className="font-medium" onClick={() => navigate(`/study/${record.id}`)}>
+          {name}
+        </a>
+      ),
     },
     {
       title: "介绍",
@@ -517,17 +520,9 @@ export default function CourseDetail() {
     {
       title: "操作",
       key: "actions",
-      width: 250,
+      width: 180,
       render: (_, record) => (
         <Space size={0}>
-          <Button
-            type="link"
-            size="small"
-            icon={<PlayCircleOutlined />}
-            onClick={() => navigate(`/study/${record.id}`)}
-          >
-            进入学习
-          </Button>
           <Button
             type="link"
             size="small"
