@@ -166,6 +166,7 @@ class CourseChapterRecord:
     parent_id: Optional[str]
     name: str
     created_at: str = ""
+    sort_order: int = 0
 
 
 def _parse_file_id_list(raw: Optional[str]) -> List[str]:
@@ -201,6 +202,18 @@ class LessonRecord:
 def _row_get(r, key: str, default=None):
     """Get value from sqlite3.Row by key (Row has no .get method)."""
     return r[key] if key in r.keys() else default
+
+
+def _row_to_chapter_record(r) -> CourseChapterRecord:
+    """Build CourseChapterRecord from DB row (sort_order defaults to 0 on legacy rows)."""
+    return CourseChapterRecord(
+        id=r["id"],
+        course_id=r["course_id"],
+        parent_id=r["parent_id"],
+        name=r["name"],
+        created_at=r["created_at"] or "",
+        sort_order=_row_get(r, "sort_order") or 0,
+    )
 
 
 def _row_to_lesson_record(r) -> LessonRecord:
@@ -443,6 +456,9 @@ class DatabaseManager:
         # 含旧表改名迁移（course_sets/course_directories/courses -> 新三表，保留数据）
         self._migrate_course_schema(conn)
 
+        # 章节支持拖拽排序：补 sort_order 列并按创建顺序回填一次
+        self._migrate_course_chapter_sort_order(conn)
+
         # Migrate interpretation from session-based to course-based (merge items+qa, drop sessions)
         self._migrate_interpretation_to_course(conn)
 
@@ -561,6 +577,7 @@ class DatabaseManager:
                 parent_id TEXT,
                 name TEXT NOT NULL,
                 created_at TEXT NOT NULL,
+                sort_order INTEGER NOT NULL DEFAULT 0,
                 FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE,
                 FOREIGN KEY (parent_id) REFERENCES course_chapters(id) ON DELETE CASCADE
             )
@@ -685,6 +702,34 @@ class DatabaseManager:
             "Renamed course tables: course_sets/course_directories/courses -> "
             "courses/course_chapters/course_lessons"
         )
+
+    def _migrate_course_chapter_sort_order(self, conn: sqlite3.Connection):
+        """Add sort_order to course_chapters, backfilled by creation order once.
+
+        老库章节按名字排序，中文按码点排没有语义。升级时按 created_at 回填一次，
+        之后顺序完全由界面拖拽维护。
+        """
+        cursor = conn.cursor()
+        cursor.execute("PRAGMA table_info(course_chapters)")
+        columns = {row[1] for row in cursor.fetchall()}
+        if "sort_order" in columns:
+            return
+        cursor.execute(
+            "ALTER TABLE course_chapters ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0"
+        )
+        rows = cursor.execute(
+            """SELECT id, course_id, parent_id FROM course_chapters
+               ORDER BY course_id, parent_id, created_at, id"""
+        ).fetchall()
+        next_order: dict = {}
+        for row in rows:
+            key = (row["course_id"], row["parent_id"])
+            order = next_order.get(key, 0)
+            cursor.execute(
+                "UPDATE course_chapters SET sort_order = ? WHERE id = ?", (order, row["id"])
+            )
+            next_order[key] = order + 1
+        logger.info("Added sort_order column to course_chapters, backfilled %d rows", len(rows))
 
     def _migrate_interpretation_to_course(self, conn: sqlite3.Connection):
         """Migrate interpretation from session-based to lesson-based: one interpretation_items with lesson_id, question, category, answer; drop sessions and qa table."""
@@ -2959,15 +3004,21 @@ class DatabaseManager:
     def add_course_chapter(
         self, course_id: str, name: str, parent_id: Optional[str] = None
     ) -> CourseChapterRecord:
-        """Create a chapter under a course (root if parent_id is None)."""
+        """Create a chapter under a course (root if parent_id is None), appended after its siblings."""
         uid = str(uuid.uuid4())
         created = datetime.now(timezone.utc).isoformat()
         conn = self._get_conn()
         cursor = conn.cursor()
         cursor.execute(
-            """INSERT INTO course_chapters (id, course_id, parent_id, name, created_at)
-               VALUES (?, ?, ?, ?, ?)""",
-            (uid, course_id, parent_id, name, created),
+            """SELECT COALESCE(MAX(sort_order), -1) + 1 FROM course_chapters
+               WHERE course_id = ? AND parent_id IS ?""",
+            (course_id, parent_id),
+        )
+        sort_order = cursor.fetchone()[0]
+        cursor.execute(
+            """INSERT INTO course_chapters (id, course_id, parent_id, name, created_at, sort_order)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (uid, course_id, parent_id, name, created, sort_order),
         )
         conn.commit()
         conn.close()
@@ -2977,26 +3028,27 @@ class DatabaseManager:
             parent_id=parent_id,
             name=name,
             created_at=created,
+            sort_order=sort_order,
         )
 
     def list_course_chapters(
         self, course_id: str, parent_id: Optional[str] = None
     ) -> List[CourseChapterRecord]:
-        """List direct children of a chapter (or roots if parent_id is None)."""
+        """List direct children of a chapter (or roots if parent_id is None), in display order."""
         conn = self._get_conn()
         cursor = conn.cursor()
         if parent_id is None:
             cursor.execute(
-                """SELECT id, course_id, parent_id, name, created_at
+                """SELECT id, course_id, parent_id, name, created_at, sort_order
                    FROM course_chapters WHERE course_id = ? AND parent_id IS NULL
-                   ORDER BY name""",
+                   ORDER BY sort_order, created_at, id""",
                 (course_id,),
             )
         else:
             cursor.execute(
-                """SELECT id, course_id, parent_id, name, created_at
+                """SELECT id, course_id, parent_id, name, created_at, sort_order
                    FROM course_chapters WHERE course_id = ? AND parent_id = ?
-                   ORDER BY name""",
+                   ORDER BY sort_order, created_at, id""",
                 (course_id, parent_id),
             )
         rows = cursor.fetchall()
@@ -3008,28 +3060,44 @@ class DatabaseManager:
                 parent_id=r["parent_id"],
                 name=r["name"],
                 created_at=r["created_at"] or "",
+                sort_order=r["sort_order"] or 0,
             )
             for r in rows
         ]
 
     def get_course_chapter_tree(self, course_id: str) -> List[dict]:
-        """Get full chapter tree for a course as nested dicts with 'id', 'name', 'children'."""
+        """Get the chapter tree for a course, in display order.
+
+        Each node carries ``lesson_count`` (direct lessons only, matching how the
+        lesson list filters by chapter) so the UI knows whether a chapter can be
+        deleted without an extra round-trip.
+        """
         conn = self._get_conn()
         cursor = conn.cursor()
         cursor.execute(
-            """SELECT id, course_id, parent_id, name, created_at
-               FROM course_chapters WHERE course_id = ? ORDER BY name""",
+            """SELECT id, course_id, parent_id, name, created_at, sort_order
+               FROM course_chapters WHERE course_id = ?
+               ORDER BY sort_order, created_at, id""",
             (course_id,),
         )
         rows = cursor.fetchall()
+        cursor.execute(
+            "SELECT chapter_id, COUNT(*) FROM course_lessons WHERE course_id = ? GROUP BY chapter_id",
+            (course_id,),
+        )
+        lesson_counts = {r[0]: r[1] for r in cursor.fetchall()}
         conn.close()
         by_parent: dict = {}
         for r in rows:
             pid = r["parent_id"]
             node = {
                 "id": r["id"],
+                "course_id": r["course_id"],
+                "parent_id": pid,
                 "name": r["name"],
                 "created_at": r["created_at"] or "",
+                "sort_order": r["sort_order"] or 0,
+                "lesson_count": lesson_counts.get(r["id"], 0),
                 "children": [],
             }
             by_parent.setdefault(pid, []).append(node)
@@ -3047,50 +3115,90 @@ class DatabaseManager:
         conn = self._get_conn()
         cursor = conn.cursor()
         cursor.execute(
-            "SELECT id, course_id, parent_id, name, created_at FROM course_chapters WHERE id = ?",
+            """SELECT id, course_id, parent_id, name, created_at, sort_order
+               FROM course_chapters WHERE id = ?""",
             (chapter_id,),
         )
         row = cursor.fetchone()
         conn.close()
-        if not row:
-            return None
-        return CourseChapterRecord(
-            id=row["id"],
-            course_id=row["course_id"],
-            parent_id=row["parent_id"],
-            name=row["name"],
-            created_at=row["created_at"] or "",
-        )
+        return _row_to_chapter_record(row) if row else None
 
     def update_course_chapter(
-        self, chapter_id: str, name: Optional[str] = None, parent_id: Optional[str] = None
+        self,
+        chapter_id: str,
+        name: Optional[str] = None,
+        parent_id: Optional[str] = None,
+        set_parent: bool = False,
     ) -> Optional[CourseChapterRecord]:
-        """Update course chapter."""
+        """Rename and/or re-parent a chapter.
+
+        ``set_parent`` distinguishes "keep current parent" from "move to root":
+        ``parent_id=None, set_parent=True`` moves the chapter to root. A moved
+        chapter is appended after its new siblings; cycle checks live in the router.
+        """
         conn = self._get_conn()
         cursor = conn.cursor()
+        cursor.execute(
+            "SELECT course_id, parent_id FROM course_chapters WHERE id = ?", (chapter_id,)
+        )
+        current = cursor.fetchone()
+        if not current:
+            conn.close()
+            return None
         if name is not None:
             cursor.execute("UPDATE course_chapters SET name = ? WHERE id = ?", (name, chapter_id))
-        if parent_id is not None:
+        if set_parent and current["parent_id"] != parent_id:
             cursor.execute(
-                "UPDATE course_chapters SET parent_id = ? WHERE id = ?",
-                (parent_id, chapter_id),
+                """SELECT COALESCE(MAX(sort_order), -1) + 1 FROM course_chapters
+                   WHERE course_id = ? AND parent_id IS ?""",
+                (current["course_id"], parent_id),
+            )
+            next_order = cursor.fetchone()[0]
+            cursor.execute(
+                "UPDATE course_chapters SET parent_id = ?, sort_order = ? WHERE id = ?",
+                (parent_id, next_order, chapter_id),
             )
         conn.commit()
         cursor.execute(
-            "SELECT id, course_id, parent_id, name, created_at FROM course_chapters WHERE id = ?",
+            """SELECT id, course_id, parent_id, name, created_at, sort_order
+               FROM course_chapters WHERE id = ?""",
             (chapter_id,),
         )
         row = cursor.fetchone()
         conn.close()
-        if not row:
-            return None
-        return CourseChapterRecord(
-            id=row["id"],
-            course_id=row["course_id"],
-            parent_id=row["parent_id"],
-            name=row["name"],
-            created_at=row["created_at"] or "",
+        return _row_to_chapter_record(row) if row else None
+
+    def list_all_course_chapters(self, course_id: str) -> List[CourseChapterRecord]:
+        """All chapters of a course (flat list), in display order."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            """SELECT id, course_id, parent_id, name, created_at, sort_order
+               FROM course_chapters WHERE course_id = ?
+               ORDER BY sort_order, created_at, id""",
+            (course_id,),
         )
+        rows = cursor.fetchall()
+        conn.close()
+        return [_row_to_chapter_record(r) for r in rows]
+
+    def reorder_course_chapters(self, items: List[dict]) -> None:
+        """Persist a whole chapter order in one transaction.
+
+        Each item is ``{"id": ..., "parent_id": ..., "sort_order": ...}``; the
+        router validates ownership, parents and cycles before calling this.
+        """
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        try:
+            for item in items:
+                cursor.execute(
+                    "UPDATE course_chapters SET parent_id = ?, sort_order = ? WHERE id = ?",
+                    (item.get("parent_id"), item.get("sort_order", 0), item["id"]),
+                )
+            conn.commit()
+        finally:
+            conn.close()
 
     def delete_course_chapter(self, chapter_id: str) -> bool:
         """Delete course chapter. Fails if it still has lessons or child chapters."""

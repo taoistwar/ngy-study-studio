@@ -13,10 +13,12 @@ import {
   Space,
   Table,
   Tag,
+  Tooltip,
   Tree,
   Typography,
   message,
 } from "antd";
+import type { TreeProps } from "antd";
 import {
   ArrowLeftOutlined,
   BulbOutlined,
@@ -32,6 +34,7 @@ import {
   courseChapterApi,
   lessonApi,
   LANGUAGE_OPTIONS,
+  type ChapterOrderItem,
   type Course,
   type CourseChapterTreeItem,
   type Lesson,
@@ -45,23 +48,95 @@ const PAGE_SIZE_OPTIONS = [20, 50, 100];
 type SortField = "created_at" | "name";
 type SortOrder = "asc" | "desc";
 
-type ChapterTreeNode = { key: string; title: string; children?: ChapterTreeNode[] };
+type ChapterTreeNode = {
+  key: string;
+  title: string;
+  chapter: CourseChapterTreeItem;
+  children?: ChapterTreeNode[];
+};
 
 const toChapterTreeData = (nodes: CourseChapterTreeItem[]): ChapterTreeNode[] =>
   nodes.map((n) => ({
     key: n.id,
     title: n.name,
+    chapter: n,
     children: n.children?.length ? toChapterTreeData(n.children) : undefined,
   }));
 
 const toChapterOptions = (
   nodes: CourseChapterTreeItem[],
-  prefix = ""
+  prefix = "",
+  excluded?: Set<string>
 ): { value: string; label: string }[] =>
-  nodes.flatMap((n) => [
-    { value: n.id, label: prefix + n.name },
-    ...(n.children?.length ? toChapterOptions(n.children, prefix + "  ") : []),
+  nodes
+    .filter((n) => !excluded?.has(n.id))
+    .flatMap((n) => [
+      { value: n.id, label: prefix + n.name },
+      ...(n.children?.length ? toChapterOptions(n.children, prefix + "  ", excluded) : []),
+    ]);
+
+const collectChapterIds = (node: CourseChapterTreeItem): string[] => [
+  node.id,
+  ...(node.children ?? []).flatMap(collectChapterIds),
+];
+
+const containsChapter = (node: CourseChapterTreeItem, id: string): boolean =>
+  (node.children ?? []).some((c) => c.id === id || containsChapter(c, id));
+
+// 拖拽提交用：按父级展开成扁平顺序，sort_order 就是同级下标
+const flattenChapterOrder = (
+  nodes: CourseChapterTreeItem[],
+  parentId: string | null = null
+): ChapterOrderItem[] =>
+  nodes.flatMap((n, index) => [
+    { id: n.id, parent_id: parentId, sort_order: index },
+    ...flattenChapterOrder(n.children ?? [], n.id),
   ]);
+
+// 从树里摘掉一个节点（同时复制整棵树，避免直接改 state）
+const detachChapter = (
+  nodes: CourseChapterTreeItem[],
+  id: string
+): [CourseChapterTreeItem[], CourseChapterTreeItem | null] => {
+  let removed: CourseChapterTreeItem | null = null;
+  const walk = (list: CourseChapterTreeItem[]): CourseChapterTreeItem[] => {
+    const next: CourseChapterTreeItem[] = [];
+    for (const node of list) {
+      if (node.id === id) {
+        removed = node;
+        continue;
+      }
+      next.push({ ...node, children: walk(node.children ?? []) });
+    }
+    return next;
+  };
+  const tree = walk(nodes);
+  return [tree, removed];
+};
+
+// child = 挂成目标的子章节，before/after = 插成目标的兄弟节点
+const attachChapter = (
+  nodes: CourseChapterTreeItem[],
+  targetId: string,
+  node: CourseChapterTreeItem,
+  mode: "child" | "before" | "after"
+): boolean => {
+  for (let i = 0; i < nodes.length; i += 1) {
+    const current = nodes[i];
+    if (current.id === targetId) {
+      if (mode === "child") {
+        current.children = [...(current.children ?? []), node];
+      } else {
+        nodes.splice(mode === "before" ? i : i + 1, 0, node);
+      }
+      return true;
+    }
+    if (current.children?.length && attachChapter(current.children, targetId, node, mode)) {
+      return true;
+    }
+  }
+  return false;
+};
 
 const languageLabel = (value?: string | null) =>
   LANGUAGE_OPTIONS.find((o) => o.value === value)?.label ?? value ?? "";
@@ -94,6 +169,7 @@ export default function CourseDetail() {
   });
 
   const [chapterModalOpen, setChapterModalOpen] = useState(false);
+  const [editingChapter, setEditingChapter] = useState<CourseChapterTreeItem | null>(null);
   const [chapterForm] = Form.useForm();
   const [submitting, setSubmitting] = useState(false);
 
@@ -194,7 +270,14 @@ export default function CourseDetail() {
   }, [courseId, selectedChapterId]);
 
   const handleCreateChapter = () => {
+    setEditingChapter(null);
     chapterForm.setFieldsValue({ name: "", parent_id: selectedChapterId });
+    setChapterModalOpen(true);
+  };
+
+  const handleEditChapter = (chapter: CourseChapterTreeItem) => {
+    setEditingChapter(chapter);
+    chapterForm.setFieldsValue({ name: chapter.name, parent_id: chapter.parent_id });
     setChapterModalOpen(true);
   };
 
@@ -203,12 +286,22 @@ export default function CourseDetail() {
     try {
       const v = await chapterForm.validateFields();
       setSubmitting(true);
-      await courseChapterApi.create(courseId, {
-        name: v.name,
-        parent_id: v.parent_id || null,
-      });
-      message.success("已创建章节");
+      if (editingChapter) {
+        // parent_id 传 null 表示移到根，后端才能区分「不改父级」
+        await courseChapterApi.update(editingChapter.id, {
+          name: v.name,
+          parent_id: v.parent_id || null,
+        });
+        message.success("已保存章节");
+      } else {
+        await courseChapterApi.create(courseId, {
+          name: v.name,
+          parent_id: v.parent_id || null,
+        });
+        message.success("已创建章节");
+      }
       setChapterModalOpen(false);
+      setEditingChapter(null);
       void loadChapterTree();
     } catch (e) {
       if (isValidateError(e)) return;
@@ -216,6 +309,53 @@ export default function CourseDetail() {
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const handleDeleteChapter = async (chapter: CourseChapterTreeItem) => {
+    try {
+      await courseChapterApi.delete(chapter.id);
+      message.success("已删除章节");
+      // 删的正好是当前筛选的章节，就回到「全部课节」
+      if (selectedChapterId === chapter.id) setSelectedChapterId(null);
+      void loadChapterTree();
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : "删除失败");
+    }
+  };
+
+  const submitChapterOrder = async (nextTree: CourseChapterTreeItem[]) => {
+    if (!courseId) return;
+    try {
+      const res = await courseChapterApi.reorder(courseId, flattenChapterOrder(nextTree));
+      if (res.tree) setChapterTree(res.tree);
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : "保存章节顺序失败");
+      void loadChapterTree();
+    }
+  };
+
+  const handleChapterDrop: TreeProps["onDrop"] = (info) => {
+    const dragId = String(info.dragNode.key);
+    const dropId = String(info.node.key);
+    if (dragId === dropId) return;
+
+    const dropPos = info.node.pos.split("-");
+    const relative = info.dropPosition - Number(dropPos[dropPos.length - 1]);
+    const mode: "child" | "before" | "after" =
+      relative === 0 ? "child" : relative < 0 ? "before" : "after";
+
+    const [withoutDragged, dragged] = detachChapter(chapterTree, dragId);
+    if (!dragged) return;
+    if (containsChapter(dragged, dropId)) {
+      message.error("不能把章节移动到它自己的子章节下");
+      return;
+    }
+    if (!attachChapter(withoutDragged, dropId, dragged, mode)) {
+      message.error("调整章节失败，请重试");
+      return;
+    }
+    setChapterTree(withoutDragged); // 乐观更新，保存失败再拉回来
+    void submitChapterOrder(withoutDragged);
   };
 
   const handleCreateLesson = () => {
@@ -266,7 +406,80 @@ export default function CourseDetail() {
     }
   };
 
-  const chapterOptions = toChapterOptions(chapterTree);
+  const lessonChapterOptions = toChapterOptions(chapterTree);
+
+  // 编辑章节时，父级下拉要排除自己和自己的后代，否则会拖成环
+  const chapterOptions = toChapterOptions(
+    chapterTree,
+    "",
+    editingChapter ? new Set(collectChapterIds(editingChapter)) : undefined
+  );
+
+  const renderChapterTitle = (node: ChapterTreeNode) => {
+    const chapter = node.chapter;
+    const childCount = chapter.children?.length ?? 0;
+    const lessonCount = chapter.lesson_count ?? 0;
+    const blockedReason = [
+      childCount ? `${childCount} 个子章节` : "",
+      lessonCount ? `${lessonCount} 节课` : "",
+    ]
+      .filter(Boolean)
+      .join("、");
+
+    return (
+      <span className="group flex items-center gap-1 min-w-0">
+        <span className="truncate flex-1" title={chapter.name}>
+          {chapter.name}
+        </span>
+        {lessonCount > 0 && (
+          <span className="text-[11px] text-gray-400 flex-shrink-0">{lessonCount} 节</span>
+        )}
+        <span className="flex items-center flex-shrink-0 opacity-0 group-hover:opacity-100">
+          <Button
+            type="text"
+            size="small"
+            className="!h-5 !w-5 !min-w-0"
+            icon={<EditOutlined />}
+            onClick={(e) => {
+              e.stopPropagation();
+              handleEditChapter(chapter);
+            }}
+          />
+          {blockedReason ? (
+            <Tooltip title={`还有 ${blockedReason}，请先移走或删除`}>
+              <span onClick={(e) => e.stopPropagation()}>
+                <Button
+                  type="text"
+                  size="small"
+                  disabled
+                  className="!h-5 !w-5 !min-w-0"
+                  icon={<DeleteOutlined />}
+                />
+              </span>
+            </Tooltip>
+          ) : (
+            <Popconfirm
+              title="删除该章节？"
+              description="该章节下没有课节和子章节，删除后不可恢复。"
+              okText="删除"
+              cancelText="取消"
+              okButtonProps={{ danger: true }}
+              onConfirm={() => handleDeleteChapter(chapter)}
+            >
+              <Button
+                type="text"
+                size="small"
+                danger
+                className="!h-5 !w-5 !min-w-0"
+                icon={<DeleteOutlined />}
+                onClick={(e) => e.stopPropagation()}
+              />
+            </Popconfirm>
+          )}
+        </span>
+      </span>
+    );
+  };
 
   const lessonSortOrderOf = (field: SortField) =>
     lessonSortField === field ? (lessonSortOrder === "asc" ? "ascend" : "descend") : null;
@@ -380,6 +593,9 @@ export default function CourseDetail() {
           <Button type="default" icon={<FolderOutlined />} onClick={handleCreateChapter} className="mb-2 w-full" size="small">
             新建章节
           </Button>
+          <Text type="secondary" className="block text-[11px] leading-tight mb-2">
+            悬停章节可改名/删除，拖拽可调整顺序与层级
+          </Text>
           <div
             className={`px-2 py-1 mb-1 rounded cursor-pointer text-sm ${
               selectedChapterId === null ? "bg-blue-50 text-blue-600" : "hover:bg-gray-50"
@@ -395,6 +611,9 @@ export default function CourseDetail() {
               treeData={toChapterTreeData(chapterTree)}
               selectedKeys={selectedChapterId ? [selectedChapterId] : []}
               onSelect={(keys) => setSelectedChapterId((keys[0] as string | undefined) ?? null)}
+              titleRender={(node) => renderChapterTitle(node as unknown as ChapterTreeNode)}
+              draggable={{ icon: false }}
+              onDrop={handleChapterDrop}
               blockNode
             />
           )}
@@ -473,19 +692,26 @@ export default function CourseDetail() {
       </div>
 
       <Modal
-        title="新建章节"
+        title={editingChapter ? "编辑章节" : "新建章节"}
         open={chapterModalOpen}
-        onCancel={() => setChapterModalOpen(false)}
+        onCancel={() => {
+          setChapterModalOpen(false);
+          setEditingChapter(null);
+        }}
         onOk={handleChapterSubmit}
         confirmLoading={submitting}
         destroyOnHidden
       >
         <Form form={chapterForm} layout="vertical">
-          <Form.Item name="parent_id" label="父章节">
+          <Form.Item name="parent_id" label="父章节" extra="清空即移到根层级">
             <Select allowClear options={chapterOptions} placeholder="不选为根章节" />
           </Form.Item>
-          <Form.Item name="name" label="章节名称" rules={[{ required: true }]}>
-            <Input />
+          <Form.Item
+            name="name"
+            label="章节名称"
+            rules={[{ required: true, whitespace: true, message: "请输入章节名称" }]}
+          >
+            <Input maxLength={100} />
           </Form.Item>
         </Form>
       </Modal>
@@ -493,7 +719,7 @@ export default function CourseDetail() {
       <LessonFormModal
         open={lessonModalOpen}
         courseId={courseId}
-        chapterOptions={chapterOptions}
+        chapterOptions={lessonChapterOptions}
         defaultChapterId={selectedChapterId}
         courseLanguage={course?.language}
         lesson={editingLesson}

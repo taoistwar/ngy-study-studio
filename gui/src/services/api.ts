@@ -939,14 +939,26 @@ export interface CourseChapter {
   parent_id: string | null;
   name: string;
   created_at: string;
+  sort_order: number;
   children?: CourseChapterTreeItem[];
 }
 
 export interface CourseChapterTreeItem {
   id: string;
+  course_id: string;
+  parent_id: string | null;
   name: string;
   created_at: string;
+  sort_order: number;
+  /** 直属该章节的课节数（不含子章节） */
+  lesson_count: number;
   children: CourseChapterTreeItem[];
+}
+
+export interface ChapterOrderItem {
+  id: string;
+  parent_id: string | null;
+  sort_order: number;
 }
 
 export interface Lesson {
@@ -1054,6 +1066,14 @@ export const courseChapterApi = {
   },
   delete: async (chapterId: string): Promise<{ ok: boolean }> => {
     const response = await api.delete(`/courses/chapters/${chapterId}`);
+    return response.data;
+  },
+  // 拖拽调整顺序/层级后整棵提交，后端一个事务写完并回传新树
+  reorder: async (
+    courseId: string,
+    items: ChapterOrderItem[]
+  ): Promise<{ ok: boolean; tree: CourseChapterTreeItem[] }> => {
+    const response = await api.put(`/courses/${courseId}/chapters/order`, { items });
     return response.data;
   },
 };
