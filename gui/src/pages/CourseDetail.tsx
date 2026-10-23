@@ -497,12 +497,6 @@ export default function CourseDetail() {
       ),
     },
     {
-      title: "介绍",
-      dataIndex: "introduction",
-      ellipsis: true,
-      render: (v: string) => v || <Text type="secondary">暂无介绍</Text>,
-    },
-    {
       title: "语言",
       dataIndex: "language",
       width: 100,
