@@ -45,10 +45,12 @@ export default function MediaMerge() {
   const [reencode, setReencode] = useState(false)
   const [preserveQuality, setPreserveQuality] = useState(true)
   
-  // 子文件相关状态
+  // 子文件/相关文件状态
   const [selectedParentFile, setSelectedParentFile] = useState<FileRecord | null>(null)
   const [childFiles, setChildFiles] = useState<FileRecord[]>([])
   const [childFilesLoading, setChildFilesLoading] = useState(false)
+  const [relatedFiles, setRelatedFiles] = useState<FileRecord[]>([])
+  const [relatedFilesLoading, setRelatedFilesLoading] = useState(false)
 
   // 获取文件列表（支持搜索、类型过滤、分页；类型过滤时后端会排除 .srt/.lrc）
   const fetchFiles = useCallback(async (page: number = 1) => {
@@ -96,28 +98,36 @@ export default function MediaMerge() {
     fetchSupportedFormats()
   }, [fetchSupportedFormats])
 
-  // 获取子文件
-  const fetchChildFiles = useCallback(async (parentId: string) => {
+  // 获取子文件与相关文件（相关文件含派生产物如歌词/字幕/提取音频，后端会自动带上来源文件）
+  const fetchParentRelations = useCallback(async (parentId: string) => {
     setChildFilesLoading(true)
+    setRelatedFilesLoading(true)
     try {
-      const children = await fileApi.getChildren(parentId, 'child')
+      const [children, related] = await Promise.all([
+        fileApi.getChildren(parentId, 'child'),
+        fileApi.getChildren(parentId, 'related'),
+      ])
       setChildFiles(children)
+      setRelatedFiles(related)
     } catch (error) {
-      console.error('获取子文件失败', error)
+      console.error('获取子文件/相关文件失败', error)
       setChildFiles([])
+      setRelatedFiles([])
     } finally {
       setChildFilesLoading(false)
+      setRelatedFilesLoading(false)
     }
   }, [])
 
-  // 点击原始文件，显示子文件
+  // 点击原始文件，显示子文件与相关文件
   const handleSelectParentFile = async (file: FileRecord) => {
     if (selectedParentFile?.id === file.id) {
       setSelectedParentFile(null)
       setChildFiles([])
+      setRelatedFiles([])
     } else {
       setSelectedParentFile(file)
-      await fetchChildFiles(file.id)
+      await fetchParentRelations(file.id)
     }
   }
 
@@ -285,6 +295,37 @@ export default function MediaMerge() {
     return supportedFormats.audio.includes(`.${ext}`) ? 'audio' : 'video'
   }
 
+  // 列表展示用的类型标签：音视频之外还有歌词/字幕/文本，避免一律显示为「视频」
+  const getFileTag = (filename: string): { text: string; color: string } => {
+    const ext = filename.split('.').pop()?.toLowerCase() || ''
+    if (supportedFormats.audio.includes(`.${ext}`)) return { text: '音频', color: 'blue' }
+    if (supportedFormats.video.includes(`.${ext}`)) return { text: '视频', color: 'green' }
+    if (ext === 'lrc') return { text: '歌词', color: 'purple' }
+    if (['srt', 'vtt', 'ass'].includes(ext)) return { text: '字幕', color: 'orange' }
+    return { text: '文本', color: 'default' }
+  }
+
+  // 只有音视频能参与合并，歌词/字幕/文本只能查看
+  const isMergeableFile = (filename: string) => {
+    const ext = filename.split('.').pop()?.toLowerCase() || ''
+    return supportedFormats.audio.includes(`.${ext}`) || supportedFormats.video.includes(`.${ext}`)
+  }
+
+  // 文件名单元格：类型标签固定不收缩，名称单行省略并悬浮显示全名
+  const renderNameCell = (text: string) => {
+    const tag = getFileTag(text)
+    return (
+      <div className="flex items-center gap-1 min-w-0">
+        <Tag color={tag.color} className="shrink-0" style={{ marginInlineEnd: 0 }}>
+          {tag.text}
+        </Tag>
+        <Tooltip title={text}>
+          <span className="truncate min-w-0 text-gray-600">{text}</span>
+        </Tooltip>
+      </div>
+    )
+  }
+
   // 表格列定义
   const fileColumns = [
     {
@@ -362,20 +403,7 @@ export default function MediaMerge() {
       title: '文件名',
       dataIndex: 'original_filename',
       key: 'name',
-      render: (text: string) => (
-        <div className="flex items-center gap-1 min-w-0">
-          <Tag
-            color={getFileType(text) === 'audio' ? 'blue' : 'green'}
-            className="shrink-0"
-            style={{ marginInlineEnd: 0 }}
-          >
-            {getFileType(text) === 'audio' ? '音频' : '视频'}
-          </Tag>
-          <Tooltip title={text}>
-            <span className="truncate min-w-0 text-gray-600">{text}</span>
-          </Tooltip>
-        </div>
-      )
+      render: (text: string) => renderNameCell(text)
     },
     {
       title: '时长',
@@ -406,6 +434,55 @@ export default function MediaMerge() {
           添加
         </Button>
       )
+    }
+  ]
+
+  // 相关文件表格列定义：歌词/字幕/文本只能查看，不能加入合并
+  const relatedFileColumns = [
+    {
+      title: '文件名',
+      dataIndex: 'original_filename',
+      key: 'name',
+      render: (text: string) => renderNameCell(text)
+    },
+    {
+      title: '时长',
+      dataIndex: 'duration',
+      key: 'duration',
+      width: 80,
+      render: (duration: number) => duration ? `${Math.floor(duration / 60)}:${(duration % 60).toFixed(0).padStart(2, '0')}` : '-'
+    },
+    {
+      title: '大小',
+      dataIndex: 'file_size',
+      key: 'size',
+      width: 90,
+      render: (size: number) => `${(size / 1024 / 1024).toFixed(2)} MB`
+    },
+    {
+      title: '操作',
+      key: 'action',
+      width: 90,
+      render: (_: unknown, record: FileRecord) => {
+        if (!isMergeableFile(record.original_filename)) {
+          return (
+            <Tooltip title="歌词/字幕/文本文件不能参与合并">
+              <span className="text-xs text-gray-400">不可合并</span>
+            </Tooltip>
+          )
+        }
+        return (
+          <Button 
+            type="primary" 
+            size="small" 
+            icon={<PlusOutlined />}
+            onClick={() => handleAddFile(record)}
+            disabled={selectedFiles.find(f => f.id === record.id) !== undefined}
+          >
+            添加
+          </Button>
+        )
+      }
     }
   ]
 
@@ -551,7 +628,7 @@ export default function MediaMerge() {
               title={
                 <Space>
                   <RightOutlined />
-                  <span>子文件</span>
+                  <span>子文件 ({childFiles.length})</span>
                   <Tooltip title={selectedParentFile.original_filename}>
                     <Tag
                       color="blue"
@@ -571,7 +648,7 @@ export default function MediaMerge() {
               className="flex flex-col"
               style={{ minHeight: 200 }}
               extra={
-                <Button size="small" onClick={() => { setSelectedParentFile(null); setChildFiles([]) }}>
+                <Button size="small" onClick={() => { setSelectedParentFile(null); setChildFiles([]); setRelatedFiles([]) }}>
                   关闭
                 </Button>
               }
@@ -587,6 +664,34 @@ export default function MediaMerge() {
                   scroll={{ y: 120 }}
                   pagination={false}
                   locale={{ emptyText: '该文件没有子文件' }}
+                />
+              </div>
+            </Card>
+          )}
+
+          {/* 相关文件列表（同源派生：提取音频、歌词、字幕、译文等） */}
+          {selectedParentFile && (
+            <Card
+              title={
+                <Space>
+                  <RightOutlined />
+                  <span>相关文件 ({relatedFiles.length})</span>
+                </Space>
+              }
+              className="flex flex-col"
+              style={{ minHeight: 180 }}
+            >
+              <div className="flex-1 min-h-0 overflow-hidden">
+                <Table
+                  dataSource={relatedFiles}
+                  columns={relatedFileColumns}
+                  rowKey="id"
+                  size="small"
+                  tableLayout="fixed"
+                  loading={relatedFilesLoading}
+                  scroll={{ y: 120 }}
+                  pagination={false}
+                  locale={{ emptyText: '该文件没有相关文件' }}
                 />
               </div>
             </Card>
