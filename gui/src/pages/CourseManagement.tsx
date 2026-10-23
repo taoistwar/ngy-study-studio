@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   Button,
+  Card,
   Empty,
   Form,
   Input,
@@ -339,51 +340,53 @@ export default function CourseManagement() {
         </Space>
       </div>
 
-      <Table<Course>
-        columns={columns}
-        dataSource={courses}
-        rowKey="id"
-        loading={loading}
-        size="small"
-        scroll={{ x: "max-content" }}
-        pagination={{
-          current: pagination.current,
-          pageSize: pagination.pageSize,
-          total: pagination.total,
-          showSizeChanger: true,
-          pageSizeOptions: PAGE_SIZE_OPTIONS,
-          showQuickJumper: true,
-          showTotal: (total) => `共 ${total} 门课程`,
-        }}
-        onChange={handleTableChange}
-        onRow={(record) => ({
-          onClick: () => enterCourse(record.id),
-          className: "cursor-pointer hover:bg-gray-50",
-        })}
-        locale={{
-          emptyText: (
-            <Empty
-              image={Empty.PRESENTED_IMAGE_SIMPLE}
-              description={keyword ? `没有匹配「${keyword}」的课程` : "还没有课程"}
-            >
-              {keyword ? (
-                <Button
-                  onClick={() => {
-                    setKeywordInput("");
-                    handleSearch("");
-                  }}
-                >
-                  清空搜索
-                </Button>
-              ) : (
-                <Button type="primary" icon={<PlusOutlined />} onClick={handleCreate}>
-                  新建课程
-                </Button>
-              )}
-            </Empty>
-          ),
-        }}
-      />
+      <Card className="shadow-card" styles={{ body: { padding: 0 } }}>
+        <Table<Course>
+          columns={columns}
+          dataSource={courses}
+          rowKey="id"
+          loading={loading}
+          size="small"
+          scroll={{ x: "max-content" }}
+          pagination={{
+            current: pagination.current,
+            pageSize: pagination.pageSize,
+            total: pagination.total,
+            showSizeChanger: true,
+            pageSizeOptions: PAGE_SIZE_OPTIONS,
+            showQuickJumper: true,
+            showTotal: (total) => `共 ${total} 门课程`,
+          }}
+          onChange={handleTableChange}
+          onRow={(record) => ({
+            onClick: () => enterCourse(record.id),
+            className: "cursor-pointer hover:bg-gray-50",
+          })}
+          locale={{
+            emptyText: (
+              <Empty
+                image={Empty.PRESENTED_IMAGE_SIMPLE}
+                description={keyword ? `没有匹配「${keyword}」的课程` : "还没有课程"}
+              >
+                {keyword ? (
+                  <Button
+                    onClick={() => {
+                      setKeywordInput("");
+                      handleSearch("");
+                    }}
+                  >
+                    清空搜索
+                  </Button>
+                ) : (
+                  <Button type="primary" icon={<PlusOutlined />} onClick={handleCreate}>
+                    新建课程
+                  </Button>
+                )}
+              </Empty>
+            ),
+          }}
+        />
+      </Card>
 
       <Modal
         title={editingCourseId ? "编辑课程" : "新建课程"}

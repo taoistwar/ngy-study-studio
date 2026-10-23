@@ -2,9 +2,31 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%232563eb'/%3E%3Cstop offset='1' stop-color='%2306b6d4'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='9' fill='url(%23g)'/%3E%3Cg fill='%23fff'%3E%3Crect x='8' y='13' width='2.6' height='6' rx='1.3'/%3E%3Crect x='13' y='9' width='2.6' height='14' rx='1.3'/%3E%3Crect x='18' y='11' width='2.6' height='10' rx='1.3'/%3E%3Crect x='23' y='14' width='2.6' height='4' rx='1.3'/%3E%3C/g%3E%3C/svg%3E"
+    />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>ASR Application</title>
+    <meta name="theme-color" content="#f3f6fb" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0a0e16" media="(prefers-color-scheme: dark)" />
+    <title>Study Studio · 多媒体学习工作台</title>
+    <script>
+      // 在首屏渲染前套用已保存的皮肤，避免深色皮肤下的白屏闪烁
+      ;(function () {
+        try {
+          var raw = localStorage.getItem('study-studio:theme')
+          var mode = raw ? (JSON.parse(raw).state || {}).mode : null
+          if (mode !== 'light' && mode !== 'dark') {
+            mode = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+          }
+          document.documentElement.dataset.theme = mode
+          if (mode === 'dark') document.documentElement.classList.add('dark')
+        } catch (e) {
+          /* localStorage 不可用时保持默认浅色 */
+        }
+      })()
+    </script>
   </head>
   <body>
     <div id="root"></div>

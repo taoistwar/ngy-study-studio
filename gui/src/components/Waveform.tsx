@@ -1,5 +1,6 @@
 import React, { useRef, useEffect, useState } from 'react'
-import { drawWaveform, drawProgress, formatTime } from '@/utils/audio'
+import { drawWaveform, drawProgress, formatTime, cssVar } from '@/utils/audio'
+import { useThemeStore } from '@/stores'
 
 interface WaveformProps {
   audioBuffer: AudioBuffer | null
@@ -24,6 +25,8 @@ export default function Waveform({
 }: WaveformProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const containerRef = useRef<HTMLDivElement>(null)
+  // 皮肤变化时重绘画布，保证波形配色跟随主题
+  const themeMode = useThemeStore((state) => state.mode)
   const [isDragging, setIsDragging] = useState(false)
   const [dragMode, setDragMode] = useState<'seek' | 'select' | 'adjust-start' | 'adjust-end'>('seek')
   const [dragStartTime, setDragStartTime] = useState<number | null>(null)
@@ -47,7 +50,7 @@ export default function Waveform({
 
     // Draw progress
     drawProgress(canvas, currentTime, duration)
-  }, [audioBuffer, currentTime, duration, selectionStart, selectionEnd])
+  }, [audioBuffer, currentTime, duration, selectionStart, selectionEnd, themeMode])
 
   // 检测是否点击在手柄上
   const getHandleAtPosition = (x: number): 'start' | 'end' | null => {
@@ -191,7 +194,7 @@ export default function Waveform({
     const endX = (selectionEnd / duration) * canvas.width
 
     // 绘制左侧手柄
-    ctx.fillStyle = '#1890ff'
+    ctx.fillStyle = cssVar('--wave-line', '#1890ff')
     ctx.beginPath()
     ctx.moveTo(startX - HANDLE_WIDTH/2, 0)
     ctx.lineTo(startX + HANDLE_WIDTH/2, 0)
@@ -210,7 +213,7 @@ export default function Waveform({
     ctx.lineTo(endX - HANDLE_WIDTH/2, 20)
     ctx.closePath()
     ctx.fill()
-  }, [mode, selectionStart, selectionEnd, duration])
+  }, [mode, selectionStart, selectionEnd, duration, themeMode])
 
   return (
     <div ref={containerRef} className="w-full">

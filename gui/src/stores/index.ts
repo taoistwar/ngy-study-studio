@@ -1,5 +1,7 @@
 import { create } from 'zustand'
+import { persist } from 'zustand/middleware'
 import type { FileRecord, ASRHistory } from '@/types'
+import type { ThemeMode } from '@/theme/antdTheme'
 
 interface AppState {
   // 当前选中的文件
@@ -25,6 +27,31 @@ export const useAppStore = create<AppState>((set) => ({
   loading: false,
   setLoading: (loading) => set({ loading }),
 }))
+
+// 皮肤状态：light / dark，首次进入跟随系统偏好
+const THEME_STORAGE_KEY = 'study-studio:theme'
+
+const systemPrefersDark = () =>
+  typeof window !== 'undefined' &&
+  typeof window.matchMedia === 'function' &&
+  window.matchMedia('(prefers-color-scheme: dark)').matches
+
+interface ThemeState {
+  mode: ThemeMode
+  setMode: (mode: ThemeMode) => void
+  toggleMode: () => void
+}
+
+export const useThemeStore = create<ThemeState>()(
+  persist(
+    (set) => ({
+      mode: systemPrefersDark() ? 'dark' : 'light',
+      setMode: (mode) => set({ mode }),
+      toggleMode: () => set((state) => ({ mode: state.mode === 'dark' ? 'light' : 'dark' })),
+    }),
+    { name: THEME_STORAGE_KEY },
+  ),
+)
 
 // 文件管理状态
 interface FileState {

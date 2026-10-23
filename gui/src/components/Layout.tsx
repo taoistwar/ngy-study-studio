@@ -1,6 +1,7 @@
-import { useMemo } from 'react'
-import { Outlet } from 'react-router-dom'
-import { Layout as AntLayout, Menu } from 'antd'
+import { useEffect, useMemo, useState } from 'react'
+import type { Key } from 'react'
+import { Outlet, useLocation, useNavigate } from 'react-router-dom'
+import { Layout as AntLayout, Button, Menu } from 'antd'
 import type { MenuProps } from 'antd'
 import {
   HomeOutlined,
@@ -20,10 +21,16 @@ import {
   CustomerServiceOutlined,
   ScheduleOutlined,
   AppstoreOutlined,
+  SoundFilled,
+  MenuFoldOutlined,
+  MenuUnfoldOutlined,
 } from '@ant-design/icons'
-import { useNavigate, useLocation } from 'react-router-dom'
+import ThemeToggle from './ThemeToggle'
 
-const { Header, Content } = AntLayout
+const { Sider, Header, Content } = AntLayout
+
+const SIDER_WIDTH = 236
+const SIDER_COLLAPSED_WIDTH = 72
 
 /** Menu key -> path (for items that share same path we use unique keys) */
 const KEY_TO_PATH: Record<string, string> = {
@@ -48,12 +55,6 @@ const KEY_TO_PATH: Record<string, string> = {
   '/help': '/help',
   '/about': '/about',
 }
-
-/** Path -> first menu key that points to it (for selectedKeys when path has multiple keys) */
-const PATH_TO_KEY: Record<string, string> = {}
-Object.entries(KEY_TO_PATH).forEach(([key, path]) => {
-  if (PATH_TO_KEY[path] == null) PATH_TO_KEY[path] = key
-})
 
 const menuItems: MenuProps['items'] = [
   { key: '/', icon: <HomeOutlined />, label: '首页' },
@@ -103,18 +104,127 @@ const menuItems: MenuProps['items'] = [
   { key: '/about', icon: <UserOutlined />, label: '关于' },
 ]
 
+type MenuNode = {
+  key?: Key
+  label?: unknown
+  children?: MenuNode[]
+}
+
+const MENU_TREE = menuItems as MenuNode[]
+
+/** 菜单 key -> 中文名，用于面包屑 */
+const MENU_LABELS: Record<string, string> = {}
+;(function collectLabels(nodes: MenuNode[]) {
+  nodes.forEach((node) => {
+    const key = String(node.key)
+    if (typeof node.label === 'string') MENU_LABELS[key] = node.label
+    if (node.children) collectLabels(node.children)
+  })
+})(MENU_TREE)
+
+/** Path -> 菜单中真实存在的 key（同一路径有多个入口时取菜单树里第一个） */
+const PATH_TO_KEY: Record<string, string> = {}
+;(function collectPathKeys(nodes: MenuNode[]) {
+  nodes.forEach((node) => {
+    const key = String(node.key)
+    const path = KEY_TO_PATH[key]
+    if (path && !node.children && PATH_TO_KEY[path] == null) PATH_TO_KEY[path] = key
+    if (node.children) collectPathKeys(node.children)
+  })
+})(MENU_TREE)
+
+// /files 有多个入口，统一高亮「媒体处理 > 文件管理」
+PATH_TO_KEY['/files'] = 'audio-files'
+
+/** 在菜单树中查找 key，返回从根到该节点的 key 路径 */
+function findKeyPath(nodes: MenuNode[], target: string, trail: string[] = []): string[] | null {
+  for (const node of nodes) {
+    const key = String(node.key)
+    const nextTrail = [...trail, key]
+    if (key === target) return nextTrail
+
+    if (node.children && node.children.length > 0) {
+      const found = findKeyPath(node.children, target, nextTrail)
+      if (found) return found
+    }
+  }
+  return null
+}
+
+function resolveSelectedKey(pathname: string): string {
+  if (PATH_TO_KEY[pathname]) return PATH_TO_KEY[pathname]
+  if (pathname.startsWith('/files')) return PATH_TO_KEY['/files']
+  if (pathname.startsWith('/merge')) return PATH_TO_KEY['/merge']
+  if (pathname.startsWith('/courses') || pathname.startsWith('/study')) {
+    return PATH_TO_KEY['/courses']
+  }
+  return pathname
+}
+
+/** 顶栏标题：按路径前缀匹配，最长优先 */
+const PAGE_META: Array<{ match: string; title: string; subtitle?: string }> = [
+  { match: '/', title: '首页', subtitle: '总览与快捷入口' },
+  { match: '/courses', title: '课程', subtitle: '课程 · 章节 · 课节' },
+  { match: '/study', title: '学习', subtitle: '逐句精听与跟读' },
+  { match: '/interpretation', title: '解读', subtitle: '大模型解读课程内容' },
+  { match: '/llm', title: '大模型管理', subtitle: '模型与接口配置' },
+  { match: '/files/translate', title: '歌词翻译', subtitle: '译文与时间轴对齐' },
+  { match: '/files/dub', title: '文件配音', subtitle: '按片段合成配音' },
+  { match: '/files/child', title: '子文件详情', subtitle: '片段识别与字幕' },
+  { match: '/files', title: '文件管理', subtitle: '媒体文件与子文件' },
+  { match: '/merge', title: '媒体合并', subtitle: '音视频拼接与导出' },
+  { match: '/offline', title: '离线识别', subtitle: '上传音频批量转写' },
+  { match: '/realtime', title: '录音识别', subtitle: '录完音再识别' },
+  { match: '/streaming', title: '流式识别', subtitle: '边说边出字' },
+  { match: '/history', title: '识别记录', subtitle: '历史结果与字幕' },
+  { match: '/voices', title: '音色管理', subtitle: '音色与参考音频' },
+  { match: '/voice-preview', title: '音色预览', subtitle: '试听合成效果' },
+  { match: '/offline-tts', title: '离线合成', subtitle: '文本转语音' },
+  { match: '/offline-tasks', title: '离线任务', subtitle: '排队、进度与日志' },
+  { match: '/help', title: '帮助中心', subtitle: '使用说明与常见问题' },
+  { match: '/about', title: '关于', subtitle: '作者与项目信息' },
+]
+
+function resolvePageMeta(pathname: string) {
+  const matched = [...PAGE_META]
+    .sort((a, b) => b.match.length - a.match.length)
+    .find((item) => (item.match === '/' ? pathname === '/' : pathname.startsWith(item.match)))
+  return matched ?? { title: 'Study Studio', subtitle: '' }
+}
+
 export default function Layout() {
   const navigate = useNavigate()
   const location = useLocation()
+  const [collapsed, setCollapsed] = useState(false)
 
-  const selectedKeys = useMemo(() => {
-    const path = location.pathname
-    if (PATH_TO_KEY[path]) return [PATH_TO_KEY[path]]
-    if (path.startsWith('/files')) return [PATH_TO_KEY['/files']]
-    if (path.startsWith('/merge')) return [PATH_TO_KEY['/merge']]
-    if (path.startsWith('/courses') || path.startsWith('/study')) return [PATH_TO_KEY['/courses']]
-    return [path]
-  }, [location.pathname])
+  const selectedKeys = useMemo(
+    () => [resolveSelectedKey(location.pathname)],
+    [location.pathname],
+  )
+
+  const ancestorKeys = useMemo(() => {
+    const trail = findKeyPath(MENU_TREE, selectedKeys[0])
+    return trail ? trail.slice(0, -1) : []
+  }, [selectedKeys])
+
+  const [openKeys, setOpenKeys] = useState<string[]>(ancestorKeys)
+
+  // 切换路由时确保当前页面所在的菜单分组展开，但不强制收起用户手动打开的分组
+  useEffect(() => {
+    setOpenKeys((prev) => Array.from(new Set([...prev, ...ancestorKeys])))
+  }, [ancestorKeys])
+
+  const pageMeta = useMemo(() => resolvePageMeta(location.pathname), [location.pathname])
+
+  // 面包屑：菜单层级 + 当前页面名，避免与页面内的一级标题重复
+  const crumbs = useMemo(() => {
+    const trail = findKeyPath(MENU_TREE, selectedKeys[0]) ?? []
+    const ancestors = trail
+      .slice(0, -1)
+      .map((key) => MENU_LABELS[key])
+      .filter(Boolean)
+    return [...ancestors, pageMeta.title]
+  }, [selectedKeys, pageMeta])
 
   const handleMenuClick: MenuProps['onClick'] = ({ key }) => {
     const path = KEY_TO_PATH[key as string] ?? key
@@ -122,24 +232,84 @@ export default function Layout() {
   }
 
   return (
-    <AntLayout className="min-h-screen">
-      <Header className="bg-white border-b border-gray-200 flex items-center px-6">
-        <div className="flex-shrink-0 mr-8">
-          <h1 className="text-lg font-bold text-blue-600">Study Studio</h1>
+    <AntLayout hasSider style={{ minHeight: '100vh' }}>
+      <Sider
+        className="app-sider"
+        width={SIDER_WIDTH}
+        collapsedWidth={SIDER_COLLAPSED_WIDTH}
+        collapsed={collapsed}
+        trigger={null}
+        breakpoint="lg"
+        onBreakpoint={(broken) => setCollapsed(broken)}
+        style={{ position: 'sticky', top: 0, height: '100vh', zIndex: 30 }}
+      >
+        <div className="app-brand" onClick={() => navigate('/')}>
+          <div className="brand-mark">
+            <SoundFilled />
+          </div>
+          {!collapsed && (
+            <div className="brand-text">
+              <div className="brand-title">Study Studio</div>
+              <div className="brand-subtitle">多媒体学习工作台</div>
+            </div>
+          )}
         </div>
         <Menu
-          mode="horizontal"
+          mode="inline"
           selectedKeys={selectedKeys}
           items={menuItems}
           onClick={handleMenuClick}
           triggerSubMenuAction="hover"
-          className="border-none flex-1 bg-transparent min-w-0"
-          style={{ flex: 1, minWidth: 0 }}
+          className="app-sider-menu"
+          {...(collapsed ? {} : { openKeys, onOpenChange: setOpenKeys })}
         />
-      </Header>
-      <Content className="p-6 bg-gray-50 overflow-auto">
-        <Outlet />
-      </Content>
+        <div className="app-sider-footer">
+          {collapsed ? (
+            <span>v1.0</span>
+          ) : (
+            <>
+              <span>本地运行 · 数据不外传</span>
+              <span>v1.0</span>
+            </>
+          )}
+        </div>
+      </Sider>
+
+      <AntLayout>
+        <Header className="app-header">
+          <Button
+            type="text"
+            shape="circle"
+            aria-label={collapsed ? '展开导航' : '收起导航'}
+            icon={collapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />}
+            onClick={() => setCollapsed((prev) => !prev)}
+          />
+          <nav className="app-breadcrumb" aria-label="当前位置">
+            {crumbs.map((crumb, index) => {
+              const isLast = index === crumbs.length - 1
+              return (
+                <span key={`${crumb}-${index}`} className="crumb-item">
+                  {index > 0 && <span className="crumb-sep">/</span>}
+                  <span
+                    className={isLast ? 'crumb-current' : 'crumb'}
+                    title={isLast ? pageMeta.subtitle : undefined}
+                  >
+                    {crumb}
+                  </span>
+                </span>
+              )
+            })}
+          </nav>
+          <div style={{ flex: 1 }} />
+          <ThemeToggle />
+        </Header>
+
+        <Content className="app-content">
+          <div key={location.pathname} className="route-fade">
+            <Outlet />
+          </div>
+        </Content>
+      </AntLayout>
     </AntLayout>
   )
 }

@@ -470,7 +470,7 @@ export default function FileManager() {
                 {" "}
                 <a
                   onClick={() => navigate(`/files/${alreadyExists[0].id}`)}
-                  style={{ color: "#1890ff", cursor: "pointer" }}
+                  style={{ color: "var(--brand)", cursor: "pointer" }}
                 >
                   查看第一个
                 </a>
@@ -1385,9 +1385,9 @@ export default function FileManager() {
               style={{
                 width: folderPanelWidth,
                 height: "100%",
-                border: "1px solid #f0f0f0",
-                borderRadius: "8px",
-                background: "#fff",
+                border: "1px solid var(--border-1)",
+                borderRadius: "12px",
+                background: "var(--surface-1)",
               }}
             >
               <div className="flex items-center justify-between px-4 py-3 border-b border-gray-200">
@@ -1428,7 +1428,7 @@ export default function FileManager() {
             <div
               className="cursor-col-resize flex-shrink-0"
               style={{
-                backgroundColor: isResizing ? "#1890ff" : "#e5e7eb",
+                backgroundColor: isResizing ? "var(--brand)" : "var(--border-2)",
                 cursor: "col-resize",
                 minWidth: "6px",
                 width: "6px",
@@ -1437,12 +1437,12 @@ export default function FileManager() {
               }}
               onMouseEnter={(e) => {
                 if (!isResizing) {
-                  e.currentTarget.style.backgroundColor = "#bfdbfe";
+                  e.currentTarget.style.backgroundColor = "var(--brand-ring)";
                 }
               }}
               onMouseLeave={(e) => {
                 if (!isResizing) {
-                  e.currentTarget.style.backgroundColor = "#e5e7eb";
+                  e.currentTarget.style.backgroundColor = "var(--border-2)";
                 }
               }}
               onMouseDown={(e) => {
@@ -1476,9 +1476,9 @@ export default function FileManager() {
               style={{
                 height: "100%",
                 minWidth: 0,
-                border: "1px solid #f0f0f0",
-                borderRadius: "8px",
-                background: "#fff",
+                border: "1px solid var(--border-1)",
+                borderRadius: "12px",
+                background: "var(--surface-1)",
               }}
             >
               <div className="flex items-center justify-between px-4 py-3 border-b border-gray-200">

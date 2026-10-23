@@ -3,6 +3,15 @@
  */
 
 /**
+ * 读取主题色变量：canvas 不参与 CSS 继承，只能手动取值。
+ */
+export const cssVar = (name: string, fallback: string) => {
+  if (typeof window === 'undefined') return fallback
+  const value = getComputedStyle(document.documentElement).getPropertyValue(name).trim()
+  return value || fallback
+}
+
+/**
  * Draw waveform on canvas
  */
 export const drawWaveform = (
@@ -23,7 +32,7 @@ export const drawWaveform = (
   const amp = height / 2
 
   // Clear canvas
-  ctx.fillStyle = '#f5f5f5'
+  ctx.fillStyle = cssVar('--wave-bg', '#f5f5f5')
   ctx.fillRect(0, 0, width, height)
 
   // Calculate visible range
@@ -36,12 +45,12 @@ export const drawWaveform = (
   if (selectionStart !== undefined && selectionEnd !== undefined) {
     const startX = ((selectionStart - startTime) / (endTime - startTime)) * width
     const endX = ((selectionEnd - startTime) / (endTime - startTime)) * width
-    ctx.fillStyle = 'rgba(24, 144, 255, 0.2)'
+    ctx.fillStyle = cssVar('--wave-selection', 'rgba(24, 144, 255, 0.2)')
     ctx.fillRect(startX, 0, endX - startX, height)
   }
 
   // Draw waveform
-  ctx.strokeStyle = '#1890ff'
+  ctx.strokeStyle = cssVar('--wave-line', '#1890ff')
   ctx.lineWidth = 1
   ctx.beginPath()
 
@@ -73,7 +82,7 @@ export const drawWaveform = (
   ctx.stroke()
 
   // Draw center line
-  ctx.strokeStyle = '#d9d9d9'
+  ctx.strokeStyle = cssVar('--wave-axis', '#d9d9d9')
   ctx.beginPath()
   ctx.moveTo(0, amp)
   ctx.lineTo(width, amp)
@@ -96,7 +105,7 @@ export const drawProgress = (
   const progress = (currentTime / duration) * width
 
   // Draw progress line
-  ctx.strokeStyle = '#ff4d4f'
+  ctx.strokeStyle = cssVar('--wave-progress', '#ff4d4f')
   ctx.lineWidth = 2
   ctx.beginPath()
   ctx.moveTo(progress, 0)
