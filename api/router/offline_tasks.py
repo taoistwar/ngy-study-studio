@@ -24,6 +24,7 @@ TASK_TYPE_LABELS = {
     "tts_dub": "配音合成",
     "tts_preview": "音色预览生成",
     "lesson_subtitle": "课节字幕生成",
+    "lesson_convert": "课节语言转换",
     "interpret": "逐句解读",
     "interpret_qa": "解读问答",
 }

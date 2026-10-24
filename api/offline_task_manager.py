@@ -63,6 +63,25 @@ class TaskState(dict):
     raise_if_cancelled = check_cancelled
 
 
+class ChildState(dict):
+    """子任务的进度字典：进度写在自己身上，取消信号转发给父任务。
+
+    子任务（如课节任务里嵌套的一次识别）不应该覆盖父任务的总量与进度，
+    但必须能被同一个取消请求打断。
+    """
+
+    def __init__(self, parent: dict):
+        super().__init__()
+        self._parent = parent
+
+    def check_cancelled(self) -> None:
+        checker = getattr(self._parent, "check_cancelled", None)
+        if callable(checker):
+            checker()
+
+    raise_if_cancelled = check_cancelled
+
+
 def _parse_dt(raw: Optional[str]) -> Optional[datetime]:
     if not raw:
         return None

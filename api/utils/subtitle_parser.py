@@ -163,6 +163,35 @@ def parse_srt(content: str) -> List[Dict[str, Any]]:
     return lines
 
 
+def parse_srt_cues(content: str) -> List[Dict[str, Any]]:
+    """
+    Parse SRT keeping cue end times. Returns list of {"start", "end", "text"} (seconds).
+
+    与 parse_srt 的区别：这里保留原始的结束时间，多行正文用空格拼成一句，
+    供「按原文时间轴重写译文」的场景使用（如课节转换）。
+    """
+    cues: List[Dict[str, Any]] = []
+    if not (content and content.strip()):
+        return cues
+    for block in content.strip().split("\n\n"):
+        lines = [ln.strip() for ln in block.strip().splitlines() if ln.strip()]
+        time_idx = next((i for i, ln in enumerate(lines) if " --> " in ln), -1)
+        if time_idx < 0:
+            continue
+        m = _SRT_TIME.match(lines[time_idx].replace("\t", " "))
+        if not m:
+            continue
+        g = m.groups()
+        start = _time_to_sec(int(g[0]), int(g[1]), int(g[2]), int(g[3]))
+        end = _time_to_sec(int(g[4]), int(g[5]), int(g[6]), int(g[7]))
+        text = " ".join(lines[time_idx + 1 :]).strip()
+        if not text or end <= start:
+            continue
+        cues.append({"start": float(start), "end": float(end), "text": text})
+    cues.sort(key=lambda x: x["start"])
+    return cues
+
+
 def parse_lrc(content: str) -> List[Dict[str, Any]]:
     """
     Parse LRC content. Returns list of {"time": float (seconds), "text": str}, sorted by time.

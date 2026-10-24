@@ -2,16 +2,23 @@
 Course system API: courses (一门课), chapters (章节), lessons (课节).
 """
 
+import json
+import logging
+import tempfile
+from pathlib import Path
 from typing import List, Optional
 
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from api.db.file_manager import get_db
-from api.offline_task_manager import enqueue_task
+from api.db.file_manager import FileRecord, get_db
+from api.offline_task_manager import ChildState, TaskCancelled, enqueue_task
+from api.utils.subtitle_parser import parse_lrc, parse_srt_cues
 
 router = APIRouter(prefix="/api/courses", tags=["courses"])
+
+logger = logging.getLogger(__name__)
 
 
 # ---------- Courses (课程) ----------
@@ -544,3 +551,372 @@ async def delete_lesson(lesson_id: str):
     if not ok:
         raise HTTPException(status_code=404, detail="课节不存在")
     return {"ok": True}
+
+
+# ============== 课节转换：翻译成目标语言并生成字幕/歌词 ==============
+
+# 目标语言取值与课节的 language 字段一致，值是（翻译语言代码, 提示词里的语言名）。
+# 只列翻译提示词已覆盖的语言，避免把未知代码塞进 prompt。
+CONVERT_LANGUAGES = {
+    "Chinese": ("zh", "简体中文"),
+    "English": ("en", "英语"),
+    "Japanese": ("ja", "日语"),
+    "Korean": ("ko", "韩语"),
+    "French": ("fr", "法语"),
+    "German": ("de", "德语"),
+    "Spanish": ("es", "西班牙语"),
+}
+
+
+class ConvertLessonRequest(BaseModel):
+    target_language: str
+    provider_id: Optional[str] = None
+    model_id: Optional[str] = None
+    bilingual: bool = True  # 生成「原文 + 译文」的双语文件
+
+
+def _check_cancelled(state) -> None:
+    checker = getattr(state, "check_cancelled", None)
+    if callable(checker):
+        checker()
+
+
+def _resolve_translate_model(db, provider_id: Optional[str], model_id: Optional[str]):
+    """定位翻译用的大模型；未指定时取第一个提供方的第一个模型。"""
+    if provider_id:
+        provider = db.get_llm_provider(provider_id)
+        if not provider:
+            raise HTTPException(status_code=404, detail="大模型提供方不存在")
+    else:
+        providers = db.list_llm_providers()
+        if not providers:
+            raise HTTPException(status_code=400, detail="未配置大模型提供方，请先在设置中添加")
+        provider = providers[0]
+
+    try:
+        models = json.loads(provider.models_json) if provider.models_json else []
+    except (TypeError, ValueError):
+        models = []
+    model_ids = [m.get("id") for m in models if isinstance(m, dict) and m.get("id")]
+    if model_id:
+        if model_id not in model_ids:
+            raise HTTPException(status_code=400, detail=f"大模型中没有该模型: {model_id}")
+        return provider, model_id
+    if not model_ids:
+        raise HTTPException(status_code=400, detail="该大模型没有可用模型，请先拉取模型列表")
+    return provider, model_ids[0]
+
+
+def _read_source_cues(db, file_id: str) -> List[dict]:
+    """把已关联的字幕/歌词读成 [{start, end, text}]，读不到时返回空列表。"""
+    file = db.get_file(file_id)
+    if not file:
+        return []
+    path = db.get_full_file_path(file.file_path)
+    if not path.exists():
+        return []
+    content = path.read_text(encoding="utf-8", errors="replace")
+
+    if path.suffix.lower() == ".srt":
+        return [
+            {"start": c["start"], "end": c["end"], "text": c["text"]}
+            for c in parse_srt_cues(content)
+            if c["text"]
+        ]
+
+    # LRC 只有行首时间，结束时间按下一行推算
+    lines = parse_lrc(content)
+    cues: List[dict] = []
+    for idx, item in enumerate(lines):
+        start = float(item.get("time") or 0.0)
+        if idx + 1 < len(lines):
+            end = max(start + 0.01, float(lines[idx + 1].get("time") or start) - 0.001)
+        else:
+            end = start + 5.0
+        text = (item.get("text") or "").strip()
+        if text:
+            cues.append({"start": start, "end": end, "text": text})
+    return cues
+
+
+def _pick_source_file(db, file_ids: Optional[List[str]], media_id: str) -> Optional[str]:
+    """挑这次转换的原文文件：跳过转换产物，优先与当前媒体对应，其次课节唯一的那份。"""
+    sources = []
+    for fid in file_ids or []:
+        record = db.get_file(fid)
+        if not record or (record.metadata or {}).get("converted"):
+            continue
+        sources.append(record)
+    for record in sources:
+        if record.ref_id == media_id:
+            return record.id
+    return sources[0].id if len(sources) == 1 else None
+
+
+def _segments_to_cues(segments: Optional[List[dict]]) -> List[dict]:
+    """识别结果段落转成待翻译的 cue。"""
+    cues: List[dict] = []
+    for seg in segments or []:
+        text = (seg.get("text") or "").strip()
+        if not text:
+            continue
+        start = float(seg.get("start") or 0.0)
+        end = float(seg.get("end") or start)
+        cues.append({"start": start, "end": max(end, start + 0.01), "text": text})
+    return cues
+
+
+def _translate_cues(
+    provider,
+    model_id: str,
+    lang_code: str,
+    lang_name: str,
+    cues: List[dict],
+    on_batch=None,
+) -> List[str]:
+    """逐批翻译 cue 文本，返回与 cues 等长的译文列表。"""
+    # 复用文件翻译的提示词与批处理，避免两处翻译口径不一致
+    from api.router.files import TRANSLATE_BATCH_SIZE, _translate_batch
+
+    translated = [""] * len(cues)
+    total = len(cues)
+    for i in range(0, total, TRANSLATE_BATCH_SIZE):
+        batch = cues[i : i + TRANSLATE_BATCH_SIZE]
+        out = _translate_batch(
+            provider,
+            model_id,
+            lang_code,
+            lang_name,
+            [c["text"] for c in batch],
+            i + TRANSLATE_BATCH_SIZE >= total,
+        )
+        for j in range(len(batch)):
+            translated[i + j] = (out[j] if j < len(out) else "").strip()
+        if callable(on_batch):
+            on_batch(min(i + TRANSLATE_BATCH_SIZE, total), total)
+    return translated
+
+
+def _write_cues_file(
+    out_path: Path, cues: List[dict], translated: List[str], ext: str, bilingual: bool
+) -> None:
+    """按 SRT/LRC 写出转换结果；双语时 SRT 两行一条，LRC 用「 / 」拼在一行。"""
+    from api.router.asr import format_lrc_timestamp, format_timestamp
+
+    def _text(original: str, target: str) -> str:
+        if not bilingual:
+            return target or original
+        if original and target:
+            return f"{original}\n{target}" if ext == ".srt" else f"{original} / {target}"
+        return original or target
+
+    with open(out_path, "w", encoding="utf-8") as f:
+        if ext == ".srt":
+            for idx, (cue, target) in enumerate(zip(cues, translated), 1):
+                f.write(f"{idx}\n")
+                f.write(f"{format_timestamp(cue['start'])} --> {format_timestamp(cue['end'])}\n")
+                f.write(f"{_text(cue['text'], target)}\n\n")
+        else:
+            for cue, target in zip(cues, translated):
+                f.write(f"[{format_lrc_timestamp(cue['start'])}]{_text(cue['text'], target)}\n")
+
+
+def _write_converted_file(
+    db, media, cues: List[dict], translated: List[str], lang_code: str, bilingual: bool
+) -> FileRecord:
+    """把译文写成字幕(.srt)/歌词(.lrc) 文件并入文件库，返回文件记录。"""
+    is_video = media.file_type == "video"
+    ext = ".srt" if is_video else ".lrc"
+    stem = Path(media.original_filename).stem
+    filename = f"{stem}_{lang_code}{'_bilingual' if bilingual else ''}{ext}"
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        out_path = Path(temp_dir) / filename
+        _write_cues_file(out_path, cues, translated, ext, bilingual)
+        return db.add_file(
+            source_path=str(out_path),
+            original_filename=filename,
+            file_type="subtitles" if is_video else "lyrics",
+            file_category="convert",
+            ref_id=media.id,
+            folder_id=media.folder_id,  # 跟随媒体所在目录（课程目录）
+            # 打标后再次转换不会把译文当成原文
+            metadata={"converted": True, "language": lang_code, "bilingual": bilingual},
+        )
+
+
+def _recognize_media(state, media, is_video: bool):
+    """媒体没有原文字幕/歌词时先跑一次识别，返回 (cues, 新生成的原文文件 id)。"""
+    from api.router.asr import RecognizeRequest, _run_offline_job
+
+    local = ChildState(state)
+    _run_offline_job(
+        local,
+        media.id,
+        RecognizeRequest(generate_subtitle=is_video, generate_lyrics=not is_video),
+        is_video,
+    )
+    if local.get("status") != "completed":
+        raise RuntimeError(local.get("error") or "识别失败")
+    result = local.get("result") or {}
+    cues = _segments_to_cues(result.get("segments"))
+    original_id = result.get("subtitle_file_id" if is_video else "lyrics_file_id")
+    return cues, original_id
+
+
+def _run_convert_job(state: dict, payload: dict) -> None:
+    """课节转换：复用原文字幕/歌词（或先识别）→ 翻译 → 生成目标语言文件并关联课节。"""
+    db = get_db()
+    lesson_id = payload["lesson_id"]
+    target_language = payload.get("target_language") or ""
+    lang = CONVERT_LANGUAGES.get(target_language)
+    if not lang:
+        state["status"] = "failed"
+        state["error"] = f"不支持的目标语言: {target_language}"
+        return
+    lang_code, lang_name = lang
+    bilingual = bool(payload.get("bilingual", True))
+
+    lesson = db.get_course_lesson(lesson_id)
+    if not lesson:
+        state["status"] = "failed"
+        state["error"] = "课节不存在"
+        return
+    media_files = [f for f in (db.get_file(fid) for fid in (lesson.media_file_ids or [])) if f]
+    if not media_files:
+        state["status"] = "failed"
+        state["error"] = "课节没有媒体文件，无法转换"
+        return
+
+    try:
+        provider, model_id = _resolve_translate_model(
+            db, payload.get("provider_id"), payload.get("model_id")
+        )
+    except HTTPException as e:
+        state["status"] = "failed"
+        state["error"] = str(e.detail)
+        return
+
+    state["status"] = "processing"
+    state["total"] = len(media_files)
+    generated: dict = {"subtitle": [], "lyrics": []}
+    errors: List[str] = []
+
+    def _attach() -> None:
+        """把生成的文件追加到课节；中途失败也保留已完成的部分。"""
+        current = db.get_course_lesson(lesson_id)
+        if current:
+            subs = list(dict.fromkeys([*(current.subtitle_file_ids or []), *generated["subtitle"]]))
+            lyrs = list(dict.fromkeys([*(current.lyrics_file_ids or []), *generated["lyrics"]]))
+            db.update_course_lesson(lesson_id, subtitle_file_ids=subs, lyrics_file_ids=lyrs)
+        state["result"] = {
+            "subtitle_file_ids": generated["subtitle"],
+            "lyrics_file_ids": generated["lyrics"],
+            "errors": errors,
+        }
+
+    try:
+        for idx, media in enumerate(media_files):
+            _check_cancelled(state)
+            is_video = media.file_type == "video"
+            label = f"第 {idx + 1}/{len(media_files)} 个媒体"
+            state["done"] = idx
+            state["progress"] = round(idx / len(media_files) * 100, 1)
+            try:
+                # 课节已有原文字幕/歌词时直接翻译，省掉一次分钟级的识别
+                original_ids = (
+                    lesson.subtitle_file_ids if is_video else lesson.lyrics_file_ids
+                )
+                source_id = _pick_source_file(db, original_ids, media.id)
+                cues = _read_source_cues(db, source_id) if source_id else []
+                if not cues:
+                    state["message"] = f"正在识别{label}…（{media.original_filename}）"
+                    cues, original_id = _recognize_media(state, media, is_video)
+                    _check_cancelled(state)
+                    if original_id:
+                        generated["subtitle" if is_video else "lyrics"].append(original_id)
+                if not cues:
+                    errors.append(f"{media.original_filename}: 没有可翻译的字幕/歌词内容")
+                    continue
+
+                state["message"] = f"正在翻译{label}…（{media.original_filename}）"
+                name = media.original_filename
+
+                def _on_batch(done: int, total: int, _label=label, _name=name) -> None:
+                    state["message"] = f"正在翻译{_label} {done}/{total} 句…（{_name}）"
+
+                translated = _translate_cues(
+                    provider, model_id, lang_code, lang_name, cues, _on_batch
+                )
+                record = _write_converted_file(
+                    db, media, cues, translated, lang_code, bilingual
+                )
+                generated["subtitle" if is_video else "lyrics"].append(record.id)
+            except TaskCancelled:
+                raise
+            except Exception as e:
+                logger.exception(f"课节转换失败：媒体 {media.id}")
+                errors.append(f"{media.original_filename}: {str(e) or e.__class__.__name__}")
+    except TaskCancelled:
+        raise
+    finally:
+        _attach()
+
+    state["done"] = len(media_files)
+    state["progress"] = 100.0
+    if generated["subtitle"] or generated["lyrics"]:
+        parts = []
+        if generated["subtitle"]:
+            parts.append(f"{len(generated['subtitle'])} 条字幕")
+        if generated["lyrics"]:
+            parts.append(f"{len(generated['lyrics'])} 条歌词")
+        state["status"] = "completed"
+        state["message"] = f"已生成 {'、'.join(parts)} 并关联到课节"
+        if errors:
+            state["message"] += f"（{len(errors)} 个失败）"
+    else:
+        state["status"] = "failed"
+        state["error"] = "；".join(errors) or "未能生成目标语言字幕/歌词"
+        state["message"] = "转换失败"
+
+
+@router.post("/lessons/{lesson_id}/convert")
+async def convert_lesson(lesson_id: str, req: ConvertLessonRequest):
+    """把课节媒体翻译成目标语言，生成字幕(.srt)或歌词(.lrc)。
+
+    识别与翻译都是分钟级，接口只登记离线任务并立即返回 task_id，
+    进度用 GET /api/offline-tasks/{task_id} 轮询。
+    """
+    db = get_db()
+    lesson = db.get_course_lesson(lesson_id)
+    if not lesson:
+        raise HTTPException(status_code=404, detail="课节不存在")
+    if req.target_language not in CONVERT_LANGUAGES:
+        raise HTTPException(status_code=400, detail=f"不支持的目标语言: {req.target_language}")
+    if not (lesson.media_file_ids or []):
+        raise HTTPException(status_code=400, detail="课节没有媒体文件，无法转换")
+
+    source_language = lesson.language
+    if not source_language:
+        course = db.get_course(lesson.course_id)
+        source_language = course.language if course else None
+    if source_language and source_language == req.target_language:
+        raise HTTPException(
+            status_code=400, detail="目标语言与课节原始语言相同，请选择其他语言"
+        )
+
+    # 入队前先确认大模型可用，避免任务排到后台才失败
+    provider, model_id = _resolve_translate_model(db, req.provider_id, req.model_id)
+
+    task = enqueue_task(
+        "lesson_convert",
+        f"课节转换 · {lesson.name} → {CONVERT_LANGUAGES[req.target_language][1]}",
+        payload={
+            "lesson_id": lesson_id,
+            "target_language": req.target_language,
+            "provider_id": provider.id,
+            "model_id": model_id,
+            "bilingual": req.bilingual,
+        },
+    )
+    return {"task_id": task["id"], "status": "pending", "lesson_id": lesson_id}

@@ -924,6 +924,17 @@ export const LANGUAGE_OPTIONS: { value: string; label: string }[] = [
   { value: "Russian", label: "俄语" },
 ];
 
+/** 课节「转换」支持的目标语言（与后端翻译提示词覆盖的语言一致） */
+export const CONVERT_LANGUAGE_OPTIONS: { value: string; label: string }[] = [
+  { value: "Chinese", label: "中文" },
+  { value: "English", label: "英语" },
+  { value: "Japanese", label: "日语" },
+  { value: "Korean", label: "韩语" },
+  { value: "French", label: "法语" },
+  { value: "German", label: "德语" },
+  { value: "Spanish", label: "西班牙语" },
+];
+
 export interface Course {
   id: string;
   name: string;
@@ -998,6 +1009,22 @@ export interface LessonSubtitleTaskProgress {
   errors: string[];
   elapsed: number;
   error?: string | null;
+}
+
+/** 课节转换任务进度（数据来自统一离线任务队列） */
+export interface LessonConvertTask {
+  id: string;
+  status: "pending" | "processing" | "completed" | "failed" | "canceled";
+  progress: number;
+  message: string;
+  total: number;
+  done: number;
+  error?: string | null;
+  result?: {
+    subtitle_file_ids?: string[];
+    lyrics_file_ids?: string[];
+    errors?: string[];
+  } | null;
 }
 
 export interface CourseListParams {
@@ -1161,6 +1188,34 @@ export const lessonApi = {
       if (progress.status === "completed") return progress;
       if (progress.status === "failed" || progress.status === "canceled") {
         throw new Error(progress.error || progress.message || "字幕生成失败");
+      }
+    }
+  },
+  // 转换课节：复用原文字幕/歌词（或先识别）后翻译成目标语言，后台任务执行
+  convert: async (
+    lessonId: string,
+    params: {
+      target_language: string;
+      provider_id?: string;
+      model_id?: string;
+      bilingual?: boolean;
+    }
+  ): Promise<{ task_id: string; status: string; lesson_id: string }> => {
+    const response = await api.post(`/courses/lessons/${lessonId}/convert`, params);
+    return response.data;
+  },
+  waitConvertTask: async (
+    taskId: string,
+    onProgress?: (task: LessonConvertTask) => void
+  ): Promise<LessonConvertTask> => {
+    for (;;) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      const response = await api.get(`/offline-tasks/${taskId}`);
+      const task: LessonConvertTask = response.data;
+      onProgress?.(task);
+      if (task.status === "completed") return task;
+      if (task.status === "failed" || task.status === "canceled") {
+        throw new Error(task.error || task.message || "课节转换失败");
       }
     }
   },

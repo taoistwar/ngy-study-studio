@@ -26,6 +26,7 @@ import {
   EditOutlined,
   FolderOutlined,
   PlusOutlined,
+  TranslationOutlined,
 } from "@ant-design/icons";
 import type { ColumnsType, TableProps } from "antd/es/table";
 import {
@@ -39,6 +40,7 @@ import {
   type Lesson,
 } from "@/services/api";
 import LessonFormModal from "@/components/course/LessonFormModal";
+import LessonConvertModal from "@/components/course/LessonConvertModal";
 
 const { Title, Text } = Typography;
 
@@ -174,6 +176,7 @@ export default function CourseDetail() {
 
   const [lessonModalOpen, setLessonModalOpen] = useState(false);
   const [editingLesson, setEditingLesson] = useState<Lesson | null>(null);
+  const [convertingLesson, setConvertingLesson] = useState<Lesson | null>(null);
 
   const loadCourse = useCallback(async () => {
     if (!courseId) return;
@@ -514,7 +517,7 @@ export default function CourseDetail() {
     {
       title: "操作",
       key: "actions",
-      width: 180,
+      width: 240,
       render: (_, record) => (
         <Space size={0}>
           <Button
@@ -524,6 +527,14 @@ export default function CourseDetail() {
             onClick={() => navigate(`/interpretation?lessonId=${record.id}`)}
           >
             解读
+          </Button>
+          <Button
+            type="link"
+            size="small"
+            icon={<TranslationOutlined />}
+            onClick={() => setConvertingLesson(record)}
+          >
+            转换
           </Button>
           <Button
             type="link"
@@ -725,6 +736,14 @@ export default function CourseDetail() {
           void fetchLessons(wasEditing ? lessonPagination.current : 1);
           if (created?.subtitle_task_id) void watchSubtitleTask(created.subtitle_task_id);
         }}
+      />
+
+      <LessonConvertModal
+        open={convertingLesson !== null}
+        lesson={convertingLesson}
+        sourceLanguage={course?.language}
+        onCancel={() => setConvertingLesson(null)}
+        onDone={() => void fetchLessons(lessonPagination.current)}
       />
     </div>
   );

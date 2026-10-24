@@ -4,6 +4,7 @@ import logging
 from typing import Callable, Dict
 
 from api.db.file_manager import get_db
+from api.offline_task_manager import ChildState
 
 logger = logging.getLogger(__name__)
 
@@ -84,19 +85,6 @@ def _handle_tts_preview(state: dict, payload: dict) -> None:
     )
 
 
-class _ChildState(dict):
-    """Progress dict for one video that forwards cancellation to the lesson task."""
-
-    def __init__(self, parent: dict):
-        super().__init__()
-        self._parent = parent
-
-    def check_cancelled(self) -> None:
-        _check_cancelled(self._parent)
-
-    raise_if_cancelled = check_cancelled
-
-
 def _handle_lesson_subtitle(state: dict, payload: dict) -> None:
     """Generate .srt for each video of a lesson and attach it to the lesson."""
     from api.router.asr import RecognizeRequest, _run_offline_job
@@ -128,7 +116,7 @@ def _handle_lesson_subtitle(state: dict, payload: dict) -> None:
             name = file.original_filename if file else file_id
             state["message"] = f"正在为第 {idx + 1}/{len(video_ids)} 个视频生成字幕…（{name}）"
 
-            local = _ChildState(state)
+            local = ChildState(state)
             _run_offline_job(
                 local,
                 file_id,
@@ -158,6 +146,13 @@ def _handle_lesson_subtitle(state: dict, payload: dict) -> None:
         state["status"] = "failed"
         state["error"] = "；".join(errors) or "未能生成字幕"
         state["message"] = "字幕生成失败"
+
+
+def _handle_lesson_convert(state: dict, payload: dict) -> None:
+    """Translate a lesson's media into the target language and attach the generated subtitle/lyrics."""
+    from api.router.courses import _run_convert_job
+
+    _run_convert_job(state, payload)
 
 
 def _handle_interpret(state: dict, payload: dict) -> None:
@@ -192,6 +187,7 @@ HANDLERS: Dict[str, Callable[[dict, dict], None]] = {
     "tts_dub": _handle_tts_dub,
     "tts_preview": _handle_tts_preview,
     "lesson_subtitle": _handle_lesson_subtitle,
+    "lesson_convert": _handle_lesson_convert,
     "interpret": _handle_interpret,
     "interpret_qa": _handle_interpret_qa,
 }
