@@ -639,6 +639,15 @@ def _resolve_translate_model(db, provider_id: Optional[str], model_id: Optional[
     return provider, model_ids[0]
 
 
+def _find_active_convert_task(db, lesson_id: str) -> Optional[dict]:
+    """找该课节正在排队/执行的转换任务，避免同一课节并发转换。"""
+    for status in ("pending", "processing"):
+        for task in db.list_offline_tasks(status=status, task_type="lesson_convert"):
+            if (task.get("payload") or {}).get("lesson_id") == lesson_id:
+                return task
+    return None
+
+
 def _read_source_cues(db, file_id: str) -> List[dict]:
     """把已关联的字幕/歌词读成 [{start, end, text}]，读不到时返回空列表。"""
     file = db.get_file(file_id)
@@ -698,6 +707,18 @@ def _segments_to_cues(segments: Optional[List[dict]]) -> List[dict]:
     return cues
 
 
+# 译文缺失容忍度：超过这个比例就认为模型没按格式返回，宁可不产出也不写「原文副本」
+_MAX_EMPTY_TRANSLATION_RATIO = 0.3
+
+
+def _translation_usable(translated: List[str]) -> bool:
+    """空译文占比不超过阈值才算有效翻译。"""
+    if not translated:
+        return False
+    empty = sum(1 for t in translated if not (t or "").strip())
+    return empty <= len(translated) * _MAX_EMPTY_TRANSLATION_RATIO
+
+
 def _translate_cues(
     provider,
     model_id: str,
@@ -705,6 +726,7 @@ def _translate_cues(
     lang_name: str,
     cues: List[dict],
     on_batch=None,
+    check_cancelled=None,
 ) -> List[str]:
     """逐批翻译 cue 文本，返回与 cues 等长的译文列表。"""
     # 复用文件翻译的提示词与批处理，避免两处翻译口径不一致
@@ -713,6 +735,9 @@ def _translate_cues(
     translated = [""] * len(cues)
     total = len(cues)
     for i in range(0, total, TRANSLATE_BATCH_SIZE):
+        # 翻译是逐批的 HTTP 调用，长视频会拖很久；每批前响应一次取消
+        if callable(check_cancelled):
+            check_cancelled()
         batch = cues[i : i + TRANSLATE_BATCH_SIZE]
         out = _translate_batch(
             provider,
@@ -902,8 +927,19 @@ def _run_convert_job(state: dict, payload: dict) -> None:
                     state["message"] = f"正在翻译{_label} {done}/{total} 句…（{_name}）"
 
                 translated = _translate_cues(
-                    provider, model_id, lang_code, lang_name, cues, _on_batch
+                    provider,
+                    model_id,
+                    lang_code,
+                    lang_name,
+                    cues,
+                    _on_batch,
+                    check_cancelled=lambda: _check_cancelled(state),
                 )
+                if not _translation_usable(translated):
+                    empty = sum(1 for t in translated if not t.strip())
+                    raise RuntimeError(
+                        f"翻译结果异常：{empty}/{len(translated)} 句为空，未写入该语言版本"
+                    )
                 record = _write_converted_file(
                     db, media, cues, translated, lang_code, bilingual
                 )
@@ -938,10 +974,11 @@ def _run_convert_job(state: dict, payload: dict) -> None:
 
 @router.post("/lessons/{lesson_id}/convert")
 async def convert_lesson(lesson_id: str, req: ConvertLessonRequest):
-    """把课节媒体翻译成目标语言，生成字幕(.srt)或歌词(.lrc)。
+    """把课节媒体翻译成目标语言，生成字幕(.srt)或歌词(.lrc)并写入语言版本。
 
     识别与翻译都是分钟级，接口只登记离线任务并立即返回 task_id，
-    进度用 GET /api/offline-tasks/{task_id} 轮询。
+    进度用 GET /api/offline-tasks/{task_id} 轮询。同一课节同时只允许一个转换任务：
+    同语言重复提交会直接返回排队中的 task_id，换语言则 409。
     """
     db = get_db()
     lesson = db.get_course_lesson(lesson_id)
@@ -959,6 +996,22 @@ async def convert_lesson(lesson_id: str, req: ConvertLessonRequest):
     if source_language and source_language == req.target_language:
         raise HTTPException(
             status_code=400, detail="目标语言与课节原始语言相同，请选择其他语言"
+        )
+
+    # 同一课节同时只跑一个转换任务：识别与写版本都按整节课做，并发会互相覆盖
+    active = _find_active_convert_task(db, lesson_id)
+    if active:
+        if (active.get("payload") or {}).get("target_language") == req.target_language:
+            # 同语言重复提交就直接复用排队中的任务，前端继续轮询同一个 task_id
+            return {
+                "task_id": active["id"],
+                "status": active["status"],
+                "lesson_id": lesson_id,
+                "reused": True,
+            }
+        raise HTTPException(
+            status_code=409,
+            detail="该课节已有转换任务在进行中，请等它完成后再转换其他语言",
         )
 
     # 入队前先确认大模型可用，避免任务排到后台才失败
