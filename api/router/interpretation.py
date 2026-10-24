@@ -34,35 +34,20 @@ class AddQARequest(BaseModel):
     sentence_index: Optional[int] = None
 
 
-def _get_sentences_for_lesson(db, lesson) -> List[dict]:
-    """Load subtitle/lyrics from lesson and parse to list of {index, time, text}."""
-    sub_id = lesson.subtitle_file_id
-    lrc_id = lesson.lyrics_file_id
-    content: Optional[str] = None
-    is_srt = False
-    if sub_id:
-        file_record = db.get_file(sub_id)
-        if not file_record:
-            return []
-        path = DatabaseManager.get_full_file_path(file_record.file_path)
-        if not path.exists():
-            return []
-        content = path.read_text(encoding="utf-8", errors="replace")
-        is_srt = (path.suffix or "").lower() == ".srt"
-    elif lrc_id:
-        file_record = db.get_file(lrc_id)
-        if not file_record:
-            return []
-        path = DatabaseManager.get_full_file_path(file_record.file_path)
-        if not path.exists():
-            return []
-        content = path.read_text(encoding="utf-8", errors="replace")
-        is_srt = False
-    else:
+def _load_sentences_from_file(db, file_id: Optional[str]) -> List[dict]:
+    """Parse one subtitle/lyrics file into [{index, time, text}]."""
+    if not file_id:
         return []
+    file_record = db.get_file(file_id)
+    if not file_record:
+        return []
+    path = DatabaseManager.get_full_file_path(file_record.file_path)
+    if not path.exists():
+        return []
+    content = path.read_text(encoding="utf-8", errors="replace")
     if not content:
         return []
-    if is_srt:
+    if (path.suffix or "").lower() == ".srt":
         parsed = parse_srt(content)
     else:
         parsed = parse_lrc(content)
@@ -71,14 +56,27 @@ def _get_sentences_for_lesson(db, lesson) -> List[dict]:
     ]
 
 
+def _get_sentences_for_lesson(
+    db, lesson, language: Optional[str] = None
+) -> List[dict]:
+    """Load sentences of one 语言版本; default is the 原始版本 (lesson subtitle/lyrics)."""
+    if language:
+        version = db.get_lesson_version(lesson.id, language)
+        if not version:
+            return []
+        file_id = next(iter([*version.subtitle_file_ids, *version.lyrics_file_ids]), None)
+        return _load_sentences_from_file(db, file_id)
+    return _load_sentences_from_file(db, lesson.subtitle_file_id or lesson.lyrics_file_id)
+
+
 @router.get("/lessons/{lesson_id}/sentences")
-async def get_sentences(lesson_id: str):
-    """Get parsed sentences (from lesson subtitle/lyrics) for the lesson."""
+async def get_sentences(lesson_id: str, language: Optional[str] = None):
+    """Get parsed sentences for the lesson; ``language`` picks a 语言版本 (default 原始版本)."""
     db = get_db()
     lesson = db.get_course_lesson(lesson_id)
     if not lesson:
         raise HTTPException(status_code=404, detail="课节不存在")
-    sentences = _get_sentences_for_lesson(db, lesson)
+    sentences = _get_sentences_for_lesson(db, lesson, language)
     return {"sentences": sentences}
 
 

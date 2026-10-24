@@ -223,6 +223,7 @@ export default function CourseDetail() {
         search: kw.trim() || undefined,
         sort_by: sBy ?? undefined,
         sort_order: sOrder ?? undefined,
+        include_versions: true,
       });
       setLessons(res.items ?? []);
       setLessonPagination({ current: page, pageSize: size, total: res.total ?? 0 });
@@ -500,11 +501,24 @@ export default function CourseDetail() {
       ),
     },
     {
-      title: "语言",
+      title: "语言 / 版本",
       dataIndex: "language",
-      width: 100,
-      render: (v: string | null) =>
-        v ? <Tag color="blue">{languageLabel(v)}</Tag> : <Text type="secondary">未设置</Text>,
+      width: 180,
+      render: (v: string | null, record) => {
+        const extras = (record.versions ?? []).filter(
+          (x) => x.language !== v && (x.subtitle_file_ids.length > 0 || x.lyrics_file_ids.length > 0)
+        );
+        return (
+          <Space size={4} wrap>
+            {v ? <Tag color="blue">{languageLabel(v)}</Tag> : <Text type="secondary">未设置</Text>}
+            {extras.map((x) => (
+              <Tag key={x.id} color="green">
+                {languageLabel(x.language)}
+              </Tag>
+            ))}
+          </Space>
+        );
+      },
     },
     {
       title: "创建时间",

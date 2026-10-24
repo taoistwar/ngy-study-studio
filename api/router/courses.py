@@ -344,8 +344,20 @@ class UpdateLessonRequest(BaseModel):
     language: Optional[str] = None
 
 
-def _lesson_to_item(c):
+def _version_to_item(v) -> dict:
     return {
+        "id": v.id,
+        "lesson_id": v.lesson_id,
+        "language": v.language,
+        "subtitle_file_ids": v.subtitle_file_ids,
+        "lyrics_file_ids": v.lyrics_file_ids,
+        "dub_file_ids": v.dub_file_ids,
+        "created_at": v.created_at,
+    }
+
+
+def _lesson_to_item(c, versions: Optional[List] = None) -> dict:
+    item = {
         "id": c.id,
         "course_id": c.course_id,
         "chapter_id": c.chapter_id,
@@ -360,6 +372,9 @@ def _lesson_to_item(c):
         "language": c.language,
         "created_at": c.created_at,
     }
+    if versions is not None:
+        item["versions"] = [_version_to_item(v) for v in versions]
+    return item
 
 
 @router.get("/{course_id}/lessons")
@@ -371,12 +386,14 @@ async def list_lessons_by_course(
     search: Optional[str] = None,
     sort_by: str = "created_at",
     sort_order: str = "desc",
+    include_versions: bool = False,
 ):
     """List lessons in a course, optionally filtered by chapter.
 
     A single course can hold tens of thousands of lessons, so the detail
     page pages server-side. Omitting ``page`` keeps returning everything,
-    which the lesson pickers rely on.
+    which the lesson pickers rely on. ``include_versions`` adds each lesson's
+    语言版本 list and is only meant for paged list views.
     """
     db = get_db()
     if not db.get_course(course_id):
@@ -399,9 +416,15 @@ async def list_lessons_by_course(
         sort_by=sort_by,
         sort_order=sort_order,
     )
+    versions_map = (
+        db.list_lesson_versions_for([c.id for c in lessons]) if include_versions else {}
+    )
     total_pages = (total + limit - 1) // limit if limit and total > 0 else 1
     return {
-        "items": [_lesson_to_item(c) for c in lessons],
+        "items": [
+            _lesson_to_item(c, versions_map.get(c.id, []) if include_versions else None)
+            for c in lessons
+        ],
         "total": total,
         "page": max(page or 1, 1),
         "page_size": limit or total,
@@ -513,15 +536,24 @@ async def create_lesson(course_id: str, req: CreateLessonRequest):
 
 @router.get("/lessons/{lesson_id}")
 async def get_lesson(lesson_id: str):
-    """Get one lesson with chapter path (breadcrumb)."""
+    """Get one lesson with chapter path (breadcrumb) and its 语言版本 list."""
     db = get_db()
     c = db.get_course_lesson(lesson_id)
     if not c:
         raise HTTPException(status_code=404, detail="课节不存在")
     path = db.get_course_chapter_path(c.chapter_id)
-    out = _lesson_to_item(c)
+    out = _lesson_to_item(c, db.list_lesson_versions(lesson_id))
     out["chapter_path"] = [{"id": p.id, "name": p.name} for p in path]
     return out
+
+
+@router.get("/lessons/{lesson_id}/versions")
+async def list_lesson_versions(lesson_id: str):
+    """List 语言版本 of a lesson (原始版本 = 课程默认语言那条)."""
+    db = get_db()
+    if not db.get_course_lesson(lesson_id):
+        raise HTTPException(status_code=404, detail="课节不存在")
+    return {"versions": [_version_to_item(v) for v in db.list_lesson_versions(lesson_id)]}
 
 
 @router.patch("/lessons/{lesson_id}")
@@ -765,7 +797,7 @@ def _recognize_media(state, media, is_video: bool):
 
 
 def _run_convert_job(state: dict, payload: dict) -> None:
-    """课节转换：复用原文字幕/歌词（或先识别）→ 翻译 → 生成目标语言文件并关联课节。"""
+    """课节转换：复用原文字幕/歌词（或先识别）→ 翻译 → 写入目标语言版本。"""
     db = get_db()
     lesson_id = payload["lesson_id"]
     target_language = payload.get("target_language") or ""
@@ -799,19 +831,43 @@ def _run_convert_job(state: dict, payload: dict) -> None:
 
     state["status"] = "processing"
     state["total"] = len(media_files)
-    generated: dict = {"subtitle": [], "lyrics": []}
+    # 识别产出的原文字幕/歌词要挂回课节的原文版本；转换产物只进目标语言版本
+    original_generated: dict = {"subtitle": [], "lyrics": []}
+    converted: dict = {"subtitle": [], "lyrics": []}
     errors: List[str] = []
 
     def _attach() -> None:
-        """把生成的文件追加到课节；中途失败也保留已完成的部分。"""
-        current = db.get_course_lesson(lesson_id)
-        if current:
-            subs = list(dict.fromkeys([*(current.subtitle_file_ids or []), *generated["subtitle"]]))
-            lyrs = list(dict.fromkeys([*(current.lyrics_file_ids or []), *generated["lyrics"]]))
-            db.update_course_lesson(lesson_id, subtitle_file_ids=subs, lyrics_file_ids=lyrs)
+        """写入语言版本；中途失败也保留已完成的部分。"""
+        if original_generated["subtitle"] or original_generated["lyrics"]:
+            current = db.get_course_lesson(lesson_id)
+            if current:
+                subs = list(
+                    dict.fromkeys(
+                        [*(current.subtitle_file_ids or []), *original_generated["subtitle"]]
+                    )
+                )
+                lyrs = list(
+                    dict.fromkeys([*(current.lyrics_file_ids or []), *original_generated["lyrics"]])
+                )
+                db.update_course_lesson(
+                    lesson_id, subtitle_file_ids=subs, lyrics_file_ids=lyrs
+                )
+        version = None
+        if converted["subtitle"] or converted["lyrics"]:
+            # 同语言再转换就覆盖那一行，不重复堆积文件
+            version = db.upsert_lesson_version(
+                lesson_id,
+                target_language,
+                subtitle_file_ids=converted["subtitle"],
+                lyrics_file_ids=converted["lyrics"],
+                replace=True,
+            )
         state["result"] = {
-            "subtitle_file_ids": generated["subtitle"],
-            "lyrics_file_ids": generated["lyrics"],
+            "subtitle_file_ids": converted["subtitle"],
+            "lyrics_file_ids": converted["lyrics"],
+            "original_subtitle_file_ids": original_generated["subtitle"],
+            "original_lyrics_file_ids": original_generated["lyrics"],
+            "version": _version_to_item(version) if version else None,
             "errors": errors,
         }
 
@@ -834,7 +890,7 @@ def _run_convert_job(state: dict, payload: dict) -> None:
                     cues, original_id = _recognize_media(state, media, is_video)
                     _check_cancelled(state)
                     if original_id:
-                        generated["subtitle" if is_video else "lyrics"].append(original_id)
+                        original_generated["subtitle" if is_video else "lyrics"].append(original_id)
                 if not cues:
                     errors.append(f"{media.original_filename}: 没有可翻译的字幕/歌词内容")
                     continue
@@ -851,7 +907,7 @@ def _run_convert_job(state: dict, payload: dict) -> None:
                 record = _write_converted_file(
                     db, media, cues, translated, lang_code, bilingual
                 )
-                generated["subtitle" if is_video else "lyrics"].append(record.id)
+                converted["subtitle" if is_video else "lyrics"].append(record.id)
             except TaskCancelled:
                 raise
             except Exception as e:
@@ -864,14 +920,14 @@ def _run_convert_job(state: dict, payload: dict) -> None:
 
     state["done"] = len(media_files)
     state["progress"] = 100.0
-    if generated["subtitle"] or generated["lyrics"]:
+    if converted["subtitle"] or converted["lyrics"]:
         parts = []
-        if generated["subtitle"]:
-            parts.append(f"{len(generated['subtitle'])} 条字幕")
-        if generated["lyrics"]:
-            parts.append(f"{len(generated['lyrics'])} 条歌词")
+        if converted["subtitle"]:
+            parts.append(f"{len(converted['subtitle'])} 条字幕")
+        if converted["lyrics"]:
+            parts.append(f"{len(converted['lyrics'])} 条歌词")
         state["status"] = "completed"
-        state["message"] = f"已生成 {'、'.join(parts)} 并关联到课节"
+        state["message"] = f"已生成 {target_language} 版本的 {'、'.join(parts)}"
         if errors:
             state["message"] += f"（{len(errors)} 个失败）"
     else:

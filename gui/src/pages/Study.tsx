@@ -22,6 +22,7 @@ import {
   llmApi,
   interpretationApi,
   lessonApi,
+  LANGUAGE_OPTIONS,
   type LlmProvider,
   type Lesson,
   type InterpretationSentence,
@@ -31,6 +32,9 @@ import type { FileRecord } from "@/types";
 
 const { Title, Text } = Typography;
 const { TextArea } = Input;
+
+const languageLabel = (value?: string | null) =>
+  LANGUAGE_OPTIONS.find((o) => o.value === value)?.label ?? value ?? "";
 
 /** 解析解读内容：<think>内为普通文本，后面为 markdown */
 function parseInterpretation(raw: string): { think: string; markdown: string } {
@@ -54,7 +58,11 @@ export default function Study() {
 
   const [lesson, setLesson] = useState<Lesson | null>(null);
   const [mediaFile, setMediaFile] = useState<FileRecord | null>(null);
+  /** 原始版本句子：解读固定基于它 */
   const [sentences, setSentences] = useState<InterpretationSentence[]>([]);
+  /** 当前选中语言版本的句子；null 表示看原文 */
+  const [versionSentences, setVersionSentences] = useState<InterpretationSentence[] | null>(null);
+  const [subtitleVersion, setSubtitleVersion] = useState("");
   const [items, setItems] = useState<InterpretationItem[]>([]);
   const [providers, setProviders] = useState<LlmProvider[]>([]);
   const [selectedProviderId, setSelectedProviderId] = useState("");
@@ -77,6 +85,8 @@ export default function Study() {
     (async () => {
       setLoading(true);
       setError("");
+      setSubtitleVersion("");
+      setVersionSentences(null);
       try {
         const [c, provRes] = await Promise.all([
           lessonApi.get(lessonId),
@@ -121,13 +131,46 @@ export default function Study() {
     };
   }, [mediaFile, lesson, mediaMounted]);
 
-  const currentIndex = (() => {
-    for (let i = sentences.length - 1; i >= 0; i--) {
-      if (currentTime >= sentences[i].time) return i;
+  // 字幕/歌词可切换语言版本；解读面板始终跟着原始版本走
+  const displaySentences = versionSentences ?? sentences;
+  const originalLanguage = lesson?.language ?? null;
+  const versionOptions = [
+    { value: "", label: `原文${originalLanguage ? `（${languageLabel(originalLanguage)}）` : ""}` },
+    ...(lesson?.versions ?? [])
+      .filter(
+        (v) =>
+          v.language !== originalLanguage &&
+          (v.subtitle_file_ids.length > 0 || v.lyrics_file_ids.length > 0)
+      )
+      .map((v) => ({ value: v.language, label: languageLabel(v.language) })),
+  ];
+
+  const indexAt = (rows: InterpretationSentence[]) => {
+    for (let i = rows.length - 1; i >= 0; i--) {
+      if (currentTime >= rows[i].time) return i;
     }
     return 0;
-  })();
-  const currentSentence = sentences[currentIndex];
+  };
+  const currentIndex = indexAt(displaySentences);
+  const originalIndex = indexAt(sentences);
+  const currentSentence = sentences[originalIndex];
+
+  const handleVersionChange = async (language: string) => {
+    if (!lessonId) return;
+    setSubtitleVersion(language);
+    if (!language) {
+      setVersionSentences(null);
+      return;
+    }
+    try {
+      const res = await interpretationApi.getSentences(lessonId, language);
+      setVersionSentences(res.sentences ?? []);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "加载语言版本失败");
+      setSubtitleVersion("");
+      setVersionSentences(null);
+    }
+  };
 
   // 根据播放进度自动滚动字幕列表：只滚动列表容器（避免带动页面导致视频被顶出视野），
   // 并让当前句上方最多保留 3 行字幕
@@ -138,7 +181,7 @@ export default function Study() {
     const delta = anchor.getBoundingClientRect().top - container.getBoundingClientRect().top;
     container.scrollTo({ top: container.scrollTop + delta, behavior: "smooth" });
   }, [currentIndex]);
-  const currentItem = items.find((i) => i.category === "interpretation" && i.sentence_index === currentIndex);
+  const currentItem = items.find((i) => i.category === "interpretation" && i.sentence_index === originalIndex);
 
   const handleAsk = async () => {
     if (!lessonId || !question.trim() || !selectedProviderId || !selectedModelId) return;
@@ -149,7 +192,7 @@ export default function Study() {
         provider_id: selectedProviderId,
         model_id: selectedModelId,
         question: question.trim(),
-        sentence_index: currentSentence != null ? currentIndex : undefined,
+        sentence_index: currentSentence != null ? originalIndex : undefined,
       });
       setItems((prev) => [...prev, newItem]);
       setQuestion("");
@@ -232,8 +275,8 @@ export default function Study() {
   const currentTimelineEntries = items
     .filter(
       (i) =>
-        (i.category === "interpretation" && i.sentence_index === currentIndex) ||
-        (i.category === "qa" && (i.sentence_index == null || i.sentence_index === currentIndex))
+        (i.category === "interpretation" && i.sentence_index === originalIndex) ||
+        (i.category === "qa" && (i.sentence_index == null || i.sentence_index === originalIndex))
     )
     .sort((a, b) => {
       const timeA = a.start_time ?? new Date(a.created_at).getTime() / 1000;
@@ -267,6 +310,17 @@ export default function Study() {
           title="媒体与字幕"
           size="small"
           className="h-full flex flex-col"
+          extra={
+            versionOptions.length > 1 ? (
+              <Select
+                size="small"
+                value={subtitleVersion}
+                onChange={handleVersionChange}
+                options={versionOptions}
+                style={{ minWidth: 140 }}
+              />
+            ) : null
+          }
           bodyStyle={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, overflow: "hidden" }}
         >
           <div className="flex-shrink-0 mb-2">
@@ -297,7 +351,7 @@ export default function Study() {
             style={{ maxHeight: "calc(100vh - 180px)" }}
             className="flex-1 min-h-0 overflow-y-auto border rounded p-2 bg-gray-50"
           >
-            {sentences.map((s, i) => (
+            {displaySentences.map((s, i) => (
               <div
                 key={i}
                 ref={(el) => {
@@ -330,7 +384,7 @@ export default function Study() {
                 {s.text}
               </div>
             ))}
-            {sentences.length === 0 && <Empty description="暂无字幕" />}
+            {displaySentences.length === 0 && <Empty description="暂无字幕" />}
           </div>
         </Card>
 
@@ -338,6 +392,11 @@ export default function Study() {
           {currentSentence && (
             <div className="mb-3 p-2 rounded bg-gray-50">
               <Text strong>当前句：</Text>
+              {subtitleVersion && (
+                <Text type="secondary" className="text-xs ml-2">
+                  解读基于原文版本
+                </Text>
+              )}
               <div className="text-gray-700">{currentSentence.text}</div>
             </div>
           )}

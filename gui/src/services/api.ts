@@ -995,6 +995,19 @@ export interface Lesson {
   chapter_path?: { id: string; name: string }[];
   /** 新建视频课节且未选字幕时，后端自动创建的字幕生成任务 */
   subtitle_task_id?: string;
+  /** 课节的语言版本（列表接口需传 include_versions） */
+  versions?: LessonLanguageVersion[];
+}
+
+/** 课节的语言版本：某一语言下的字幕/歌词（配音列预留给后续） */
+export interface LessonLanguageVersion {
+  id: string;
+  lesson_id: string;
+  language: string;
+  subtitle_file_ids: string[];
+  lyrics_file_ids: string[];
+  dub_file_ids: string[];
+  created_at: string;
 }
 
 export interface LessonSubtitleTaskProgress {
@@ -1118,6 +1131,8 @@ export interface LessonListParams {
   search?: string;
   sort_by?: "created_at" | "name";
   sort_order?: "asc" | "desc";
+  /** 分页列表可带上每节课的语言版本（不分页时不建议开，可能上万条） */
+  include_versions?: boolean;
 }
 
 export const lessonApi = {
@@ -1134,7 +1149,12 @@ export const lessonApi = {
     if (params?.search) query.search = params.search;
     if (params?.sort_by) query.sort_by = params.sort_by;
     if (params?.sort_order) query.sort_order = params.sort_order;
+    if (params?.include_versions) query.include_versions = 1;
     const response = await api.get(`/courses/${courseId}/lessons`, { params: query });
+    return response.data;
+  },
+  listVersions: async (lessonId: string): Promise<{ versions: LessonLanguageVersion[] }> => {
+    const response = await api.get(`/courses/lessons/${lessonId}/versions`);
     return response.data;
   },
   create: async (
@@ -1257,8 +1277,14 @@ const waitInterpretationTask = async (taskId: string): Promise<InterpretationIte
 };
 
 export const interpretationApi = {
-  getSentences: async (lessonId: string): Promise<{ sentences: InterpretationSentence[] }> => {
-    const response = await api.get(`/interpretation/lessons/${lessonId}/sentences`);
+  // language 指定语言版本；不传即原始版本（解读固定用原始版本）
+  getSentences: async (
+    lessonId: string,
+    language?: string
+  ): Promise<{ sentences: InterpretationSentence[] }> => {
+    const response = await api.get(`/interpretation/lessons/${lessonId}/sentences`, {
+      params: language ? { language } : undefined,
+    });
     return response.data;
   },
 

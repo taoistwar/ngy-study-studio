@@ -68,6 +68,12 @@ export default function LessonConvertModal({
   }));
   const source = lessonLanguage ?? sourceLanguage ?? "";
   const languageOptions = CONVERT_LANGUAGE_OPTIONS.filter((o) => o.value !== source);
+  const targetLabel = CONVERT_LANGUAGE_OPTIONS.find((o) => o.value === targetLanguage)?.label ?? "";
+  const existingVersion = (lesson?.versions ?? []).find(
+    (v) =>
+      v.language === targetLanguage &&
+      (v.subtitle_file_ids.length > 0 || v.lyrics_file_ids.length > 0)
+  );
 
   const handleOk = async () => {
     if (!lesson) return;
@@ -172,9 +178,18 @@ export default function LessonConvertModal({
           </Checkbox>
         </Form.Item>
       </Form>
+      {existingVersion && (
+        <Alert
+          type="info"
+          showIcon
+          className="mb-3"
+          message={`该课节已有${targetLabel}版本`}
+          description="重新转换会覆盖这个版本的字幕/歌词，旧文件仍保留在文件管理里。"
+        />
+      )}
       <div className="text-xs text-gray-500 leading-relaxed">
-        课节已有原文字幕/歌词时直接翻译，没有则先做一次识别再翻译。整个过程在离线任务队列执行，
-        可到「离线任务」页查看进度。
+        课节已有原文版本的字幕/歌词时直接翻译，没有则先做一次识别再翻译。转换结果是课节的一个
+        「语言版本」，学习页可以切换查看；整个过程在离线任务队列执行，可到「离线任务」页查看进度。
       </div>
     </Modal>
   );

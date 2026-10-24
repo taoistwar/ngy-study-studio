@@ -200,6 +200,19 @@ class LessonRecord:
     language: Optional[str] = None  # 媒体（视频/音频）语言
 
 
+@dataclass
+class LessonVersionRecord:
+    """语言版本：课节在某一语言下的字幕/歌词/配音组合；语言 = 课程默认语言的那条即原始版本。"""
+
+    id: str
+    lesson_id: str
+    language: str
+    subtitle_file_ids: List[str] = field(default_factory=list)
+    lyrics_file_ids: List[str] = field(default_factory=list)
+    dub_file_ids: List[str] = field(default_factory=list)
+    created_at: str = ""
+
+
 def _row_get(r, key: str, default=None):
     """Get value from sqlite3.Row by key (Row has no .get method)."""
     return r[key] if key in r.keys() else default
@@ -214,6 +227,19 @@ def _row_to_chapter_record(r) -> CourseChapterRecord:
         name=r["name"],
         created_at=r["created_at"] or "",
         sort_order=_row_get(r, "sort_order") or 0,
+    )
+
+
+def _row_to_lesson_version_record(r) -> LessonVersionRecord:
+    """Build LessonVersionRecord from DB row (file ids stored as JSON arrays)."""
+    return LessonVersionRecord(
+        id=r["id"],
+        lesson_id=r["lesson_id"],
+        language=r["language"],
+        subtitle_file_ids=_parse_file_id_list(_row_get(r, "subtitle_file_ids")),
+        lyrics_file_ids=_parse_file_id_list(_row_get(r, "lyrics_file_ids")),
+        dub_file_ids=_parse_file_id_list(_row_get(r, "dub_file_ids")),
+        created_at=r["created_at"] or "",
     )
 
 
@@ -459,6 +485,9 @@ class DatabaseManager:
 
         # 章节支持拖拽排序：补 sort_order 列并按创建顺序回填一次
         self._migrate_course_chapter_sort_order(conn)
+
+        # 课节的语言版本：一门课节在某一语言下的字幕/歌词/配音组合
+        self._migrate_lesson_language_versions(conn)
 
         # Migrate interpretation from session-based to course-based (merge items+qa, drop sessions)
         self._migrate_interpretation_to_course(conn)
@@ -737,6 +766,91 @@ class DatabaseManager:
             )
             next_order[key] = order + 1
         logger.info("Added sort_order column to course_chapters, backfilled %d rows", len(rows))
+
+    def _migrate_lesson_language_versions(self, conn: sqlite3.Connection):
+        """Create lesson_language_versions and backfill existing subtitles/lyrics once.
+
+        原始版本 = 课节语言（缺省取课程默认语言）那一行，内容取课节已关联、且未标记
+        ``converted`` 的字幕/歌词；升级前已转换的文件按文件 metadata.language 归到各自版本。
+        """
+        cursor = conn.cursor()
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS lesson_language_versions (
+                id TEXT PRIMARY KEY,
+                lesson_id TEXT NOT NULL,
+                language TEXT NOT NULL,
+                subtitle_file_ids TEXT NOT NULL DEFAULT '[]',
+                lyrics_file_ids TEXT NOT NULL DEFAULT '[]',
+                dub_file_ids TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (lesson_id) REFERENCES course_lessons(id) ON DELETE CASCADE,
+                UNIQUE (lesson_id, language)
+            )
+        """)
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_lesson_versions_lesson ON lesson_language_versions(lesson_id)"
+        )
+
+        # 已有版本行的课节直接跳过，迁移可重复执行
+        migrated = {
+            row["lesson_id"]
+            for row in cursor.execute(
+                "SELECT DISTINCT lesson_id FROM lesson_language_versions"
+            ).fetchall()
+        }
+        rows = cursor.execute(
+            """SELECT l.id, l.language, l.subtitle_file_ids, l.lyrics_file_ids, l.created_at,
+                      c.language AS course_language
+               FROM course_lessons l LEFT JOIN courses c ON c.id = l.course_id"""
+        ).fetchall()
+
+        created = 0
+        for row in rows:
+            if row["id"] in migrated:
+                continue
+            original_language = row["language"] or row["course_language"]
+            sub_ids = _parse_file_id_list(row["subtitle_file_ids"])
+            lyr_ids = _parse_file_id_list(row["lyrics_file_ids"])
+            meta = self._file_metadata_map(cursor, [*sub_ids, *lyr_ids])
+
+            originals = {"subtitle": [], "lyrics": []}
+            converted: dict = {}
+            for kind, ids in (("subtitle", sub_ids), ("lyrics", lyr_ids)):
+                for fid in ids:
+                    file_meta = meta.get(fid) or {}
+                    language = file_meta.get("language")
+                    if file_meta.get("converted") and language:
+                        converted.setdefault(language, {"subtitle": [], "lyrics": []})[kind].append(fid)
+                    else:
+                        originals[kind].append(fid)
+
+            if original_language and (originals["subtitle"] or originals["lyrics"]):
+                self._upsert_version_row(
+                    cursor,
+                    row["id"],
+                    original_language,
+                    originals["subtitle"],
+                    originals["lyrics"],
+                    None,
+                    replace=True,
+                    created_at=row["created_at"],
+                )
+                created += 1
+            for language, files in converted.items():
+                if language == original_language:
+                    continue
+                self._upsert_version_row(
+                    cursor,
+                    row["id"],
+                    language,
+                    files["subtitle"],
+                    files["lyrics"],
+                    None,
+                    created_at=row["created_at"],
+                )
+                created += 1
+        if created:
+            logger.info("Backfilled %d lesson language version(s)", created)
 
     def _migrate_interpretation_to_course(self, conn: sqlite3.Connection):
         """Migrate interpretation from session-based to lesson-based: one interpretation_items with lesson_id, question, category, answer; drop sessions and qa table."""
@@ -3290,6 +3404,7 @@ class DatabaseManager:
                 json.dumps(lyr_ids),
             ),
         )
+        self._sync_original_version(cursor, uid)
         conn.commit()
         conn.close()
         return LessonRecord(
@@ -3448,6 +3563,9 @@ class DatabaseManager:
             )
         if language is not None:
             cursor.execute("UPDATE course_lessons SET language = ? WHERE id = ?", (language, lesson_id))
+        if subtitle_file_ids is not None or lyrics_file_ids is not None or language is not None:
+            # 课节的字幕/歌词/语言变了，原始版本跟着同步（转换产物不计入原文）
+            self._sync_original_version(cursor, lesson_id)
         conn.commit()
         cursor.execute(
             """SELECT id, course_id, chapter_id, name, introduction,
@@ -3471,6 +3589,201 @@ class DatabaseManager:
         conn.commit()
         conn.close()
         return deleted
+
+    # ---------- 课节语言版本 ----------
+
+    @staticmethod
+    def _file_metadata_map(cursor, file_ids: List[str]) -> dict:
+        """批量取文件 metadata：转换产物靠 metadata.language 归到对应语言版本。"""
+        ids = [fid for fid in file_ids if fid]
+        if not ids:
+            return {}
+        placeholders = ",".join("?" * len(ids))
+        rows = cursor.execute(
+            f"SELECT id, metadata FROM files WHERE id IN ({placeholders})", ids
+        ).fetchall()
+        meta_map: dict = {}
+        for row in rows:
+            try:
+                meta_map[row["id"]] = json.loads(row["metadata"]) if row["metadata"] else {}
+            except (TypeError, json.JSONDecodeError):
+                meta_map[row["id"]] = {}
+        return meta_map
+
+    def _upsert_version_row(
+        self,
+        cursor,
+        lesson_id: str,
+        language: str,
+        subtitle_file_ids: Optional[List[str]] = None,
+        lyrics_file_ids: Optional[List[str]] = None,
+        dub_file_ids: Optional[List[str]] = None,
+        replace: bool = False,
+        created_at: Optional[str] = None,
+    ) -> None:
+        """写一行语言版本。传 None 保留原值；replace=True 覆盖而不是追加。"""
+        row = cursor.execute(
+            """SELECT id, subtitle_file_ids, lyrics_file_ids, dub_file_ids
+               FROM lesson_language_versions WHERE lesson_id = ? AND language = ?""",
+            (lesson_id, language),
+        ).fetchone()
+
+        def _merged(current: Optional[str], incoming: Optional[List[str]]) -> str:
+            if incoming is None:
+                return json.dumps(_parse_file_id_list(current))
+            if replace:
+                return json.dumps(list(dict.fromkeys(incoming)))
+            return json.dumps(list(dict.fromkeys([*_parse_file_id_list(current), *incoming])))
+
+        if row is None:
+            cursor.execute(
+                """INSERT INTO lesson_language_versions
+                   (id, lesson_id, language, subtitle_file_ids, lyrics_file_ids, dub_file_ids, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    uuid.uuid4().hex[:12],
+                    lesson_id,
+                    language,
+                    json.dumps(list(dict.fromkeys(subtitle_file_ids or []))),
+                    json.dumps(list(dict.fromkeys(lyrics_file_ids or []))),
+                    json.dumps(list(dict.fromkeys(dub_file_ids or []))),
+                    created_at or datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+            return
+        cursor.execute(
+            """UPDATE lesson_language_versions
+               SET subtitle_file_ids = ?, lyrics_file_ids = ?, dub_file_ids = ?
+               WHERE id = ?""",
+            (
+                _merged(row["subtitle_file_ids"], subtitle_file_ids),
+                _merged(row["lyrics_file_ids"], lyrics_file_ids),
+                _merged(row["dub_file_ids"], dub_file_ids),
+                row["id"],
+            ),
+        )
+
+    def _sync_original_version(self, cursor, lesson_id: str) -> None:
+        """原始版本 = 课节当前关联的字幕/歌词（排除转换产物），语言取课节或课程语言。"""
+        row = cursor.execute(
+            """SELECT l.language, l.subtitle_file_ids, l.lyrics_file_ids, l.created_at,
+                      c.language AS course_language
+               FROM course_lessons l LEFT JOIN courses c ON c.id = l.course_id
+               WHERE l.id = ?""",
+            (lesson_id,),
+        ).fetchone()
+        if not row:
+            return
+        language = row["language"] or row["course_language"]
+        if not language:
+            return
+
+        sub_ids = _parse_file_id_list(row["subtitle_file_ids"])
+        lyr_ids = _parse_file_id_list(row["lyrics_file_ids"])
+        meta = self._file_metadata_map(cursor, [*sub_ids, *lyr_ids])
+        originals_sub = [fid for fid in sub_ids if not (meta.get(fid) or {}).get("converted")]
+        originals_lyr = [fid for fid in lyr_ids if not (meta.get(fid) or {}).get("converted")]
+
+        if not originals_sub and not originals_lyr:
+            cursor.execute(
+                "DELETE FROM lesson_language_versions WHERE lesson_id = ? AND language = ?",
+                (lesson_id, language),
+            )
+            return
+        self._upsert_version_row(
+            cursor,
+            lesson_id,
+            language,
+            originals_sub,
+            originals_lyr,
+            None,
+            replace=True,
+            created_at=row["created_at"],
+        )
+
+    def list_lesson_versions(self, lesson_id: str) -> List[LessonVersionRecord]:
+        """List all 语言版本 of one lesson, oldest first."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            """SELECT id, lesson_id, language, subtitle_file_ids, lyrics_file_ids,
+                      dub_file_ids, created_at
+               FROM lesson_language_versions WHERE lesson_id = ?
+               ORDER BY created_at, language""",
+            (lesson_id,),
+        )
+        rows = cursor.fetchall()
+        conn.close()
+        return [_row_to_lesson_version_record(r) for r in rows]
+
+    def list_lesson_versions_for(self, lesson_ids: List[str]) -> dict:
+        """List 语言版本 for many lessons at once, keyed by lesson id (for list pages)."""
+        ids = [lid for lid in dict.fromkeys(lesson_ids) if lid]
+        if not ids:
+            return {}
+        placeholders = ",".join("?" * len(ids))
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            f"""SELECT id, lesson_id, language, subtitle_file_ids, lyrics_file_ids,
+                       dub_file_ids, created_at
+                FROM lesson_language_versions WHERE lesson_id IN ({placeholders})
+                ORDER BY created_at, language""",
+            ids,
+        )
+        rows = cursor.fetchall()
+        conn.close()
+        grouped: dict = {}
+        for row in rows:
+            record = _row_to_lesson_version_record(row)
+            grouped.setdefault(record.lesson_id, []).append(record)
+        return grouped
+
+    def get_lesson_version(self, lesson_id: str, language: str) -> Optional[LessonVersionRecord]:
+        """Get one 语言版本 by (lesson, language)."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            """SELECT id, lesson_id, language, subtitle_file_ids, lyrics_file_ids,
+                      dub_file_ids, created_at
+               FROM lesson_language_versions WHERE lesson_id = ? AND language = ?""",
+            (lesson_id, language),
+        )
+        row = cursor.fetchone()
+        conn.close()
+        return _row_to_lesson_version_record(row) if row else None
+
+    def upsert_lesson_version(
+        self,
+        lesson_id: str,
+        language: str,
+        subtitle_file_ids: Optional[List[str]] = None,
+        lyrics_file_ids: Optional[List[str]] = None,
+        dub_file_ids: Optional[List[str]] = None,
+        replace: bool = False,
+    ) -> LessonVersionRecord:
+        """Create/update one 语言版本; ``replace`` overwrites file lists instead of appending."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        self._upsert_version_row(
+            cursor,
+            lesson_id,
+            language,
+            subtitle_file_ids,
+            lyrics_file_ids,
+            dub_file_ids,
+            replace=replace,
+        )
+        conn.commit()
+        cursor.execute(
+            """SELECT id, lesson_id, language, subtitle_file_ids, lyrics_file_ids,
+                      dub_file_ids, created_at
+               FROM lesson_language_versions WHERE lesson_id = ? AND language = ?""",
+            (lesson_id, language),
+        )
+        row = cursor.fetchone()
+        conn.close()
+        return _row_to_lesson_version_record(row)
 
     def get_course_chapter_path(self, chapter_id: str) -> List[CourseChapterRecord]:
         """Get breadcrumb path from root to chapter (inclusive)."""
