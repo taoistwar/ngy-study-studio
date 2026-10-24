@@ -13,6 +13,8 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from api.db.file_manager import FileRecord, get_db
+from api.languages import CONVERTIBLE_CODES, label as language_label, normalize_code
+from api.llm import translate
 from api.offline_task_manager import ChildState, TaskCancelled, enqueue_task
 from api.utils.subtitle_parser import parse_lrc, parse_srt_cues
 
@@ -99,7 +101,7 @@ async def create_course(req: CreateCourseRequest):
     c = db.add_course(
         name=req.name,
         introduction=req.introduction or "",
-        language=req.language,
+        language=normalize_code(req.language),
         folder_id=req.folder_id,
     )
     return _course_to_item(c)
@@ -124,7 +126,7 @@ async def update_course(course_id: str, req: UpdateCourseRequest):
         course_id,
         name=req.name,
         introduction=req.introduction,
-        language=req.language,
+        language=normalize_code(req.language),
         folder_id=req.folder_id,
     )
     if not c:
@@ -525,7 +527,7 @@ async def create_lesson(course_id: str, req: CreateLessonRequest):
         media_file_ids=req.media_file_ids,
         subtitle_file_ids=req.subtitle_file_ids,
         lyrics_file_ids=req.lyrics_file_ids,
-        language=req.language,
+        language=normalize_code(req.language),
     )
     task_id = _start_lesson_subtitle_task(db, c, req.subtitle_file_ids)
     item = _lesson_to_item(c)
@@ -568,7 +570,7 @@ async def update_lesson(lesson_id: str, req: UpdateLessonRequest):
         media_file_ids=req.media_file_ids,
         subtitle_file_ids=req.subtitle_file_ids,
         lyrics_file_ids=req.lyrics_file_ids,
-        language=req.language,
+        language=normalize_code(req.language),
     )
     if not c:
         raise HTTPException(status_code=404, detail="课节不存在")
@@ -586,19 +588,6 @@ async def delete_lesson(lesson_id: str):
 
 
 # ============== 课节转换：翻译成目标语言并生成字幕/歌词 ==============
-
-# 目标语言取值与课节的 language 字段一致，值是（翻译语言代码, 提示词里的语言名）。
-# 只列翻译提示词已覆盖的语言，避免把未知代码塞进 prompt。
-CONVERT_LANGUAGES = {
-    "Chinese": ("zh", "简体中文"),
-    "English": ("en", "英语"),
-    "Japanese": ("ja", "日语"),
-    "Korean": ("ko", "韩语"),
-    "French": ("fr", "法语"),
-    "German": ("de", "德语"),
-    "Spanish": ("es", "西班牙语"),
-}
-
 
 class ConvertLessonRequest(BaseModel):
     target_language: str
@@ -723,34 +712,26 @@ def _translate_cues(
     provider,
     model_id: str,
     lang_code: str,
-    lang_name: str,
     cues: List[dict],
     on_batch=None,
     check_cancelled=None,
 ) -> List[str]:
     """逐批翻译 cue 文本，返回与 cues 等长的译文列表。"""
-    # 复用文件翻译的提示词与批处理，避免两处翻译口径不一致
-    from api.router.files import TRANSLATE_BATCH_SIZE, _translate_batch
-
+    batch_size = translate.TRANSLATE_BATCH_SIZE
     translated = [""] * len(cues)
     total = len(cues)
-    for i in range(0, total, TRANSLATE_BATCH_SIZE):
+    for i in range(0, total, batch_size):
         # 翻译是逐批的 HTTP 调用，长视频会拖很久；每批前响应一次取消
         if callable(check_cancelled):
             check_cancelled()
-        batch = cues[i : i + TRANSLATE_BATCH_SIZE]
-        out = _translate_batch(
-            provider,
-            model_id,
-            lang_code,
-            lang_name,
-            [c["text"] for c in batch],
-            i + TRANSLATE_BATCH_SIZE >= total,
+        batch = cues[i : i + batch_size]
+        out = translate.translate_lines(
+            provider, model_id, lang_code, [c["text"] for c in batch]
         )
         for j in range(len(batch)):
             translated[i + j] = (out[j] if j < len(out) else "").strip()
         if callable(on_batch):
-            on_batch(min(i + TRANSLATE_BATCH_SIZE, total), total)
+            on_batch(min(i + batch_size, total), total)
     return translated
 
 
@@ -806,7 +787,7 @@ def _recognize_media(state, media, is_video: bool):
     """媒体没有原文字幕/歌词时先跑一次识别，返回 (cues, 新生成的原文文件 id)。"""
     from api.router.asr import RecognizeRequest, _run_offline_job
 
-    local = ChildState(state)
+    local = ChildState(state, message_prefix=f"识别 {media.original_filename}：")
     _run_offline_job(
         local,
         media.id,
@@ -825,13 +806,12 @@ def _run_convert_job(state: dict, payload: dict) -> None:
     """课节转换：复用原文字幕/歌词（或先识别）→ 翻译 → 写入目标语言版本。"""
     db = get_db()
     lesson_id = payload["lesson_id"]
-    target_language = payload.get("target_language") or ""
-    lang = CONVERT_LANGUAGES.get(target_language)
-    if not lang:
+    target_language = normalize_code(payload.get("target_language")) or ""
+    if target_language not in CONVERTIBLE_CODES:
         state["status"] = "failed"
         state["error"] = f"不支持的目标语言: {target_language}"
         return
-    lang_code, lang_name = lang
+    lang_code = target_language
     bilingual = bool(payload.get("bilingual", True))
 
     lesson = db.get_course_lesson(lesson_id)
@@ -930,7 +910,6 @@ def _run_convert_job(state: dict, payload: dict) -> None:
                     provider,
                     model_id,
                     lang_code,
-                    lang_name,
                     cues,
                     _on_batch,
                     check_cancelled=lambda: _check_cancelled(state),
@@ -963,7 +942,7 @@ def _run_convert_job(state: dict, payload: dict) -> None:
         if converted["lyrics"]:
             parts.append(f"{len(converted['lyrics'])} 条歌词")
         state["status"] = "completed"
-        state["message"] = f"已生成 {target_language} 版本的 {'、'.join(parts)}"
+        state["message"] = f"已生成 {language_label(target_language)} 版本的 {'、'.join(parts)}"
         if errors:
             state["message"] += f"（{len(errors)} 个失败）"
     else:
@@ -984,16 +963,18 @@ async def convert_lesson(lesson_id: str, req: ConvertLessonRequest):
     lesson = db.get_course_lesson(lesson_id)
     if not lesson:
         raise HTTPException(status_code=404, detail="课节不存在")
-    if req.target_language not in CONVERT_LANGUAGES:
+    # 兼容旧的「语言名」请求（Chinese），统一成语言代码
+    target_language = normalize_code(req.target_language) or ""
+    if target_language not in CONVERTIBLE_CODES:
         raise HTTPException(status_code=400, detail=f"不支持的目标语言: {req.target_language}")
     if not (lesson.media_file_ids or []):
         raise HTTPException(status_code=400, detail="课节没有媒体文件，无法转换")
 
-    source_language = lesson.language
+    source_language = normalize_code(lesson.language)
     if not source_language:
         course = db.get_course(lesson.course_id)
-        source_language = course.language if course else None
-    if source_language and source_language == req.target_language:
+        source_language = normalize_code(course.language) if course else None
+    if source_language and source_language == target_language:
         raise HTTPException(
             status_code=400, detail="目标语言与课节原始语言相同，请选择其他语言"
         )
@@ -1001,7 +982,7 @@ async def convert_lesson(lesson_id: str, req: ConvertLessonRequest):
     # 同一课节同时只跑一个转换任务：识别与写版本都按整节课做，并发会互相覆盖
     active = _find_active_convert_task(db, lesson_id)
     if active:
-        if (active.get("payload") or {}).get("target_language") == req.target_language:
+        if normalize_code((active.get("payload") or {}).get("target_language")) == target_language:
             # 同语言重复提交就直接复用排队中的任务，前端继续轮询同一个 task_id
             return {
                 "task_id": active["id"],
@@ -1019,10 +1000,10 @@ async def convert_lesson(lesson_id: str, req: ConvertLessonRequest):
 
     task = enqueue_task(
         "lesson_convert",
-        f"课节转换 · {lesson.name} → {CONVERT_LANGUAGES[req.target_language][1]}",
+        f"课节转换 · {lesson.name} → {language_label(target_language)}",
         payload={
             "lesson_id": lesson_id,
-            "target_language": req.target_language,
+            "target_language": target_language,
             "provider_id": provider.id,
             "model_id": model_id,
             "bilingual": req.bilingual,

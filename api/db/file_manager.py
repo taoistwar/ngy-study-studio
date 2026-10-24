@@ -22,6 +22,7 @@ from typing import List, Optional, Tuple
 
 import numpy as np
 
+from api.languages import LANGUAGES
 from api.telemetry import sql_logging_enabled
 
 logger = logging.getLogger(__name__)
@@ -489,6 +490,9 @@ class DatabaseManager:
         # 课节的语言版本：一门课节在某一语言下的字幕/歌词/配音组合
         self._migrate_lesson_language_versions(conn)
 
+        # 语言取值统一成语言代码（Chinese → zh），语言名只留在 TTS 边界
+        self._migrate_language_codes(conn)
+
         # Migrate interpretation from session-based to course-based (merge items+qa, drop sessions)
         self._migrate_interpretation_to_course(conn)
 
@@ -851,6 +855,20 @@ class DatabaseManager:
                 created += 1
         if created:
             logger.info("Backfilled %d lesson language version(s)", created)
+
+    def _migrate_language_codes(self, conn: sqlite3.Connection):
+        """Rewrite 语言字段 from names (Chinese) to codes (zh). Idempotent by nature."""
+        cursor = conn.cursor()
+        mapping = {lang.name: lang.code for lang in LANGUAGES}
+        updated = 0
+        for table in ("courses", "course_lessons", "lesson_language_versions"):
+            for name, code in mapping.items():
+                cursor.execute(
+                    f"UPDATE {table} SET language = ? WHERE language = ?", (code, name)
+                )
+                updated += cursor.rowcount or 0
+        if updated:
+            logger.info("Migrated %d language value(s) to codes", updated)
 
     def _migrate_interpretation_to_course(self, conn: sqlite3.Connection):
         """Migrate interpretation from session-based to lesson-based: one interpretation_items with lesson_id, question, category, answer; drop sessions and qa table."""

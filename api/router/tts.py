@@ -11,6 +11,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from api.db.file_manager import get_db
+from api.languages import to_tts_name
 from api.offline_task_manager import TaskCancelled, enqueue_task
 from api.telemetry import get_tracer
 from api.tts.dub import concat_wav_files, mix_timeline
@@ -34,7 +35,7 @@ class TTSGenerateRequest(BaseModel):
     text: str
     voice_id: Optional[str] = None  # id from tts_voices
     speaker: Optional[str] = None  # backward compat: treated as voice_id if voice_id not set
-    language: Optional[str] = "Chinese"
+    language: Optional[str] = "zh"  # 语言代码，进模型前转成语言名
     speed: Optional[float] = 1.0  # 语速倍率，1.0 为原始速度
     folder_id: Optional[str] = None
     parent_id: Optional[str] = None
@@ -70,7 +71,7 @@ class TTSDubRequest(BaseModel):
     subtitle_file_id: Optional[str] = None
     lyrics_file_id: Optional[str] = None
     voice_id: str
-    language: Optional[str] = "Chinese"
+    language: Optional[str] = "zh"  # 语言代码，进模型前转成语言名
     speed: Optional[float] = 1.0  # 语速倍率，1.0 为原始速度
     folder_id: Optional[str] = None
     priority: int = 0
@@ -290,7 +291,7 @@ async def tts_generate(req: TTSGenerateRequest):
     if not voice:
         raise HTTPException(status_code=400, detail=f"不支持的音色: {voice_id}")
 
-    language = req.language or "Chinese"
+    language = to_tts_name(req.language)
     speed = _resolve_speed(req.speed)
 
     # 长文本会在模型层按 ~100 字自动分段合成，这里用同一规则先算出段数，进度才有意义
@@ -551,7 +552,7 @@ async def tts_dub(req: TTSDubRequest):
     if not lines:
         raise HTTPException(status_code=400, detail="字幕/歌词中没有有效文本行")
 
-    language = req.language or "Chinese"
+    language = to_tts_name(req.language)
     speed = _resolve_speed(req.speed)
 
     base_name = Path(file_record.original_filename or path.name).stem

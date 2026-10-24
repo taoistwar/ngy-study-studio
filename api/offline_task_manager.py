@@ -64,15 +64,21 @@ class TaskState(dict):
 
 
 class ChildState(dict):
-    """子任务的进度字典：进度写在自己身上，取消信号转发给父任务。
+    """子任务的进度字典：进度写在自己身上，取消信号与提示文案转发给父任务。
 
     子任务（如课节任务里嵌套的一次识别）不应该覆盖父任务的总量与进度，
-    但必须能被同一个取消请求打断。
+    但必须能被同一个取消请求打断，并且让用户看到子任务的细粒度进度。
     """
 
-    def __init__(self, parent: dict):
+    def __init__(self, parent: dict, message_prefix: str = ""):
         super().__init__()
         self._parent = parent
+        self._prefix = message_prefix
+
+    def __setitem__(self, key, value):
+        dict.__setitem__(self, key, value)
+        if key == "message" and isinstance(value, str) and value:
+            self._parent["message"] = f"{self._prefix}{value}"
 
     def check_cancelled(self) -> None:
         checker = getattr(self._parent, "check_cancelled", None)

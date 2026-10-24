@@ -531,7 +531,7 @@ export default function CourseDetail() {
     {
       title: "操作",
       key: "actions",
-      width: 240,
+      width: 260,
       render: (_, record) => (
         <Space size={0}>
           <Button
@@ -548,7 +548,7 @@ export default function CourseDetail() {
             icon={<TranslationOutlined />}
             onClick={() => setConvertingLesson(record)}
           >
-            转换
+            转换语言
           </Button>
           <Button
             type="link"

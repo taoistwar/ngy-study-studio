@@ -724,7 +724,7 @@ export const ttsApi = {
     const response = await api.post("/tts/generate", {
       text: params.text,
       voice_id: params.voice_id,
-      language: params.language ?? "Chinese",
+      language: params.language ?? "zh",
       speed: params.speed ?? 1.0,
       folder_id: params.folder_id ?? undefined,
       parent_id: params.parent_id ?? undefined,
@@ -771,7 +771,7 @@ export const ttsApi = {
       subtitle_file_id: params.subtitle_file_id ?? undefined,
       lyrics_file_id: params.lyrics_file_id ?? undefined,
       voice_id: params.voice_id,
-      language: params.language ?? "Chinese",
+      language: params.language ?? "zh",
       speed: params.speed ?? 1.0,
       folder_id: params.folder_id ?? undefined,
     });
@@ -912,28 +912,31 @@ export const llmApi = {
 
 // ==================== 课程 API ====================
 
-/** 课程/课节支持的语言（与 TTS/ASR 的语言命名保持一致） */
-export const LANGUAGE_OPTIONS: { value: string; label: string }[] = [
-  { value: "Chinese", label: "中文" },
-  { value: "English", label: "英语" },
-  { value: "Japanese", label: "日语" },
-  { value: "Korean", label: "韩语" },
-  { value: "Cantonese", label: "粤语" },
-  { value: "German", label: "德语" },
-  { value: "French", label: "法语" },
-  { value: "Russian", label: "俄语" },
+/**
+ * 语言单一表（后端 api/languages.py 的镜像）：value 一律用语言代码，
+ * 语言名（Chinese…）只在后端 TTS 边界出现。
+ */
+const LANGUAGE_TABLE: { value: string; label: string; forCourse?: boolean; forConvert?: boolean }[] = [
+  { value: "zh", label: "中文", forCourse: true, forConvert: true },
+  { value: "en", label: "英语", forCourse: true, forConvert: true },
+  { value: "ja", label: "日语", forCourse: true, forConvert: true },
+  { value: "ko", label: "韩语", forCourse: true, forConvert: true },
+  { value: "yue", label: "粤语", forCourse: true },
+  { value: "de", label: "德语", forCourse: true, forConvert: true },
+  { value: "fr", label: "法语", forCourse: true, forConvert: true },
+  { value: "ru", label: "俄语", forCourse: true },
+  { value: "es", label: "西班牙语", forConvert: true },
 ];
 
-/** 课节「转换」支持的目标语言（与后端翻译提示词覆盖的语言一致） */
-export const CONVERT_LANGUAGE_OPTIONS: { value: string; label: string }[] = [
-  { value: "Chinese", label: "中文" },
-  { value: "English", label: "英语" },
-  { value: "Japanese", label: "日语" },
-  { value: "Korean", label: "韩语" },
-  { value: "French", label: "法语" },
-  { value: "German", label: "德语" },
-  { value: "Spanish", label: "西班牙语" },
-];
+/** 课程/课节/TTS 可选的语言 */
+export const LANGUAGE_OPTIONS: { value: string; label: string }[] = LANGUAGE_TABLE.filter(
+  (l) => l.forCourse
+).map(({ value, label }) => ({ value, label }));
+
+/** 课节「转换」可选的目标语言 */
+export const CONVERT_LANGUAGE_OPTIONS: { value: string; label: string }[] = LANGUAGE_TABLE.filter(
+  (l) => l.forConvert
+).map(({ value, label }) => ({ value, label }));
 
 export interface Course {
   id: string;
@@ -1228,6 +1231,9 @@ export const lessonApi = {
     taskId: string,
     onProgress?: (task: LessonConvertTask) => void
   ): Promise<LessonConvertTask> => {
+    const startedAt = Date.now();
+    let lastChangeAt = startedAt;
+    let lastSignature = "";
     for (;;) {
       await new Promise((resolve) => setTimeout(resolve, 1500));
       const response = await api.get(`/offline-tasks/${taskId}`);
@@ -1236,6 +1242,18 @@ export const lessonApi = {
       if (task.status === "completed") return task;
       if (task.status === "failed" || task.status === "canceled") {
         throw new Error(task.error || task.message || "课节转换失败");
+      }
+      // 后端重启或 worker 卡死时任务会一直停在 pending/processing，别无限转圈
+      const signature = `${task.status}|${task.done}|${task.message}`;
+      if (signature !== lastSignature) {
+        lastSignature = signature;
+        lastChangeAt = Date.now();
+      }
+      if (Date.now() - lastChangeAt > 10 * 60 * 1000) {
+        throw new Error("转换任务长时间没有进展，可能已中断，请到「离线任务」页确认");
+      }
+      if (Date.now() - startedAt > 6 * 60 * 60 * 1000) {
+        throw new Error("转换任务超时，请到「离线任务」页确认");
       }
     }
   },

@@ -30,6 +30,7 @@ from api.db.file_manager import (
     split_long_audio,
 )
 from api.gpu import gpu_guard
+from api.languages import normalize_code
 from api.offline_task_manager import TaskCancelled, enqueue_task
 from api.telemetry import get_tracer, record_exception
 
@@ -473,7 +474,7 @@ def run_realtime_recognition(state: dict, file_id: str, model_name: str) -> None
             file_id=file_id,
             text=result.text,
             model_name=model_name,
-            language=result.language,
+            language=normalize_code(result.language),
             source_type="realtime",
         )
 
@@ -733,7 +734,7 @@ def _process_units(
                         file_id=unit.id,
                         text=result.text,
                         model_name=model_name,
-                        language=result.language,
+                        language=normalize_code(result.language),
                         source_type="offline",
                         metadata=unit_metadata if unit_metadata else None,
                     )
@@ -872,7 +873,7 @@ def _process_units(
         file_id=parent_file_id,
         text=merged_text,
         model_name=model_name,
-        language=detected_language,
+        language=normalize_code(detected_language),
         source_type=source_type,
         metadata=metadata if metadata else None,
     )
@@ -890,7 +891,7 @@ def _process_units(
             file_id=original_video_file.id,
             text=merged_text,
             model_name=model_name,
-            language=detected_language,
+            language=normalize_code(detected_language),
             source_type=source_type,
             metadata=video_metadata if video_metadata else None,
         )

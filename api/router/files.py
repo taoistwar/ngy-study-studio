@@ -4,7 +4,6 @@ File management API routes.
 
 import hashlib
 import json
-import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -21,7 +20,7 @@ from api.db.file_manager import (
     split_audio_by_silence,
     trim_audio,
 )
-from api.llm.client import chat_completion
+from api.llm import translate
 from api.utils import format_duration
 from api.utils.subtitle_parser import parse_lrc, parse_srt
 
@@ -352,50 +351,8 @@ def _load_lyrics_or_subtitle_content(db, file_id: str):
     return file, lines, fmt, content
 
 
-# Target language code -> display name for prompts
-TRANSLATE_LANG_NAMES = {
-    "en": "英语",
-    "zh": "简体中文",
-    "ja": "日语",
-    "ko": "韩语",
-    "fr": "法语",
-    "es": "西班牙语",
-    "de": "德语",
-}
-
-TRANSLATE_BATCH_SIZE = 12
-
-
-def _translate_batch(
-    provider, model_id: str, lang_code: str, lang_name: str, line_texts: List[str], is_last_batch: bool
-) -> List[str]:
-    """Call LLM to translate a batch of lines. Returns list of translated lines."""
-    lang_label = TRANSLATE_LANG_NAMES.get(lang_code, lang_code)
-    input_block = "\n".join(line_texts)
-    user_content = f"""你是一名专业翻译。将以下歌词/字幕句子翻译成{lang_label}。
-要求：只输出翻译结果，每句一行，与输入顺序严格一致；不要输出序号、时间戳或任何解释。
-
-输入（每行一句）：
-{input_block}"""
-    result = chat_completion(
-        base_url=provider.base_url,
-        api_key=provider.api_key,
-        model=model_id,
-        messages=[{"role": "user", "content": user_content}],
-        max_tokens=4096,
-        temperature=0.3,
-        timeout=300.0,
-    )
-    # 去除大模型可能返回的 <think>...</think> 块
-    result = re.sub(r"<think>.*?</think>", "", result, flags=re.DOTALL)
-    out_lines = [s.strip() for s in result.strip().split("\n") if s.strip()]
-    if len(out_lines) != len(line_texts) and not is_last_batch:
-        # Retry with single line if batch count mismatch (optional: could also retry whole batch)
-        pass
-    # If still mismatch, pad or truncate to match input count
-    while len(out_lines) < len(line_texts):
-        out_lines.append("")
-    return out_lines[: len(line_texts)]
+# 翻译提示词与批处理在 api/llm/translate.py，与课节语言版本共用
+TRANSLATE_BATCH_SIZE = translate.TRANSLATE_BATCH_SIZE
 
 
 def _write_lrc_from_lines(lines: List[dict], output_path: Path) -> None:
@@ -482,9 +439,7 @@ async def translate_file(file_id: str, req: TranslateRequest):
         for i in range(0, len(lines), TRANSLATE_BATCH_SIZE):
             batch = lines[i : i + TRANSLATE_BATCH_SIZE]
             line_texts = [b["text"] for b in batch]
-            lang_name = TRANSLATE_LANG_NAMES.get(lang, lang)
-            is_last = i + TRANSLATE_BATCH_SIZE >= len(lines)
-            out_texts = _translate_batch(provider, req.model_id, lang, lang_name, line_texts, is_last)
+            out_texts = translate.translate_lines(provider, req.model_id, lang, line_texts)
             for j, orig in enumerate(batch):
                 trans = out_texts[j] if j < len(out_texts) else ""
                 lines_target_only.append({"time": orig["time"], "text": trans})

@@ -42,12 +42,16 @@ import {
 } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import dayjs from 'dayjs'
-import { historyApi, fileApi } from '@/services/api'
+import { historyApi, fileApi, LANGUAGE_OPTIONS } from '@/services/api'
 import type { ASRHistory, FileRecord } from '@/types'
 
 const { Title, Text } = Typography
 const { TextArea } = Input
 const { RangePicker } = DatePicker
+
+// 识别历史存的是语言代码，展示时转中文名；旧数据可能仍是语言名，原样兜底
+const languageLabel = (value?: string | null) =>
+  LANGUAGE_OPTIONS.find((o) => o.value === value)?.label ?? value ?? ''
 
 const API_BASE_URL = 'http://localhost:7860'
 
@@ -638,7 +642,7 @@ export default function History() {
       dataIndex: 'language',
       key: 'language',
       width: 100,
-      render: (text: string) => text || '自动检测',
+      render: (text: string) => languageLabel(text) || '自动检测',
     },
     {
       title: '识别结果预览',

@@ -34,9 +34,10 @@ import type { FileRecord } from "@/types";
 const { Title, Paragraph, Text } = Typography;
 const { TextArea } = Input;
 
+// 语言用代码；Auto 是 TTS 模型自己的语言探测哨兵值，原样透传
 const LANGUAGE_OPTIONS = [
-  { value: "Chinese", label: "中文" },
-  { value: "English", label: "English" },
+  { value: "zh", label: "中文" },
+  { value: "en", label: "English" },
   { value: "Auto", label: "自动检测" },
 ];
 
@@ -110,7 +111,7 @@ export default function OfflineTTS() {
   const navigate = useNavigate();
   const [text, setText] = useState("");
   const [voiceId, setVoiceId] = useState("Vivian");
-  const [language, setLanguage] = useState("Chinese");
+  const [language, setLanguage] = useState("zh");
   const [speed, setSpeed] = useState(1.0);
   const [linkAsChild, setLinkAsChild] = useState(false);
   const [folderId, setFolderId] = useState<string | null>(null);

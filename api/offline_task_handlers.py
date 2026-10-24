@@ -4,7 +4,9 @@ import logging
 from typing import Callable, Dict
 
 from api.db.file_manager import get_db
+from api.languages import to_tts_name
 from api.offline_task_manager import ChildState
+from api.telemetry import get_tracer, record_exception
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +52,7 @@ def _handle_tts_generate(state: dict, payload: dict) -> None:
         state,
         payload["text"],
         payload["voice_id"],
-        payload.get("language") or "Chinese",
+        to_tts_name(payload.get("language")),
         float(payload.get("speed") or 1.0),
         payload.get("folder_id"),
         payload.get("parent_id"),
@@ -65,7 +67,7 @@ def _handle_tts_dub(state: dict, payload: dict) -> None:
         state,
         [tuple(x) for x in payload.get("lines") or []],
         payload["voice_id"],
-        payload.get("language") or "Chinese",
+        to_tts_name(payload.get("language")),
         float(payload.get("speed") or 1.0),
         payload["output_filename"],
         payload["source_file_id"],
@@ -116,7 +118,7 @@ def _handle_lesson_subtitle(state: dict, payload: dict) -> None:
             name = file.original_filename if file else file_id
             state["message"] = f"正在为第 {idx + 1}/{len(video_ids)} 个视频生成字幕…（{name}）"
 
-            local = ChildState(state)
+            local = ChildState(state, message_prefix=f"{name}：")
             _run_offline_job(
                 local,
                 file_id,
@@ -149,10 +151,24 @@ def _handle_lesson_subtitle(state: dict, payload: dict) -> None:
 
 
 def _handle_lesson_convert(state: dict, payload: dict) -> None:
-    """Translate a lesson's media into the target language and attach the generated subtitle/lyrics."""
+    """Translate a lesson's media into the target language and write the language version."""
     from api.router.courses import _run_convert_job
 
-    _run_convert_job(state, payload)
+    with get_tracer(__name__).start_as_current_span("lesson.convert") as span:
+        span.set_attribute("lesson.id", payload.get("lesson_id") or "")
+        span.set_attribute("lesson.target_language", payload.get("target_language") or "")
+        try:
+            _run_convert_job(state, payload)
+        except Exception as e:
+            record_exception(e)
+            raise
+        finally:
+            result = state.get("result") or {}
+            span.set_attribute(
+                "lesson.generated_file_count",
+                len(result.get("subtitle_file_ids") or []) + len(result.get("lyrics_file_ids") or []),
+            )
+            span.set_attribute("lesson.error_count", len(result.get("errors") or []))
 
 
 def _handle_interpret(state: dict, payload: dict) -> None:

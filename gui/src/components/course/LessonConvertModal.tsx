@@ -122,7 +122,7 @@ export default function LessonConvertModal({
 
   return (
     <Modal
-      title={lesson ? `转换成其他语言 · ${lesson.name}` : "转换成其他语言"}
+      title={lesson ? `转换语言 · ${lesson.name}` : "转换语言"}
       open={open}
       onCancel={onCancel}
       onOk={handleOk}
