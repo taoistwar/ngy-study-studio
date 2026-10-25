@@ -22,6 +22,8 @@ interface ModelRow {
   reasoning?: boolean;
   contextWindow?: number;
   maxTokens?: number;
+  /** 每分钟最多请求次数，0 或留空表示不限 */
+  rpm?: number;
   [key: string]: unknown;
 }
 
@@ -87,7 +89,8 @@ export default function LlmManagement() {
     "input": ["text"],
     "reasoning": false,
     "contextWindow": 16000,
-    "maxTokens": 4096
+    "maxTokens": 4096,
+    "rpm": 0
   }
 ]`;
     setFormModelsJson(initial);
@@ -222,6 +225,7 @@ export default function LlmManagement() {
       reasoning: false,
       contextWindow: 16000,
       maxTokens: 4096,
+      rpm: 0,
     };
     arr = [...arr, newRow];
     setFormModelsJson(JSON.stringify(arr, null, 2));
@@ -256,7 +260,7 @@ export default function LlmManagement() {
   const addEmptyListModel = () => {
     setListModels((prev) => [
       ...prev,
-      { id: "", name: "", input: ["text"], reasoning: false, contextWindow: 16000, maxTokens: 4096 },
+      { id: "", name: "", input: ["text"], reasoning: false, contextWindow: 16000, maxTokens: 4096, rpm: 0 },
     ]);
   };
 
@@ -368,7 +372,7 @@ export default function LlmManagement() {
         onOk={handleSubmit}
         onCancel={() => setModalVisible(false)}
         confirmLoading={submitLoading}
-        width={840}
+        width={960}
         destroyOnClose
       >
         <div className="space-y-3 pt-2">
@@ -435,7 +439,7 @@ export default function LlmManagement() {
                       value={formModelsJson}
                       onChange={(e) => setFormModelsJson(e.target.value)}
                       rows={8}
-                      placeholder='[{"id":"model-id","name":"显示名","input":["text"],"reasoning":false,"contextWindow":16000,"maxTokens":4096}]'
+                      placeholder='[{"id":"model-id","name":"显示名","input":["text"],"reasoning":false,"contextWindow":16000,"maxTokens":4096,"rpm":0}]'
                     />
                   ),
                 },
@@ -538,6 +542,21 @@ export default function LlmManagement() {
                               ),
                             },
                             {
+                              title: "RPM",
+                              dataIndex: "rpm",
+                              width: 96,
+                              render: (val: number | undefined, record: ModelRow & { _index: number }) => (
+                                <InputNumber
+                                  min={0}
+                                  precision={0}
+                                  value={val ?? 0}
+                                  onChange={(v) => updateListModel(record._index, "rpm", v ?? 0)}
+                                  placeholder="0（不限）"
+                                  className="w-full"
+                                />
+                              ),
+                            },
+                            {
                               title: "操作",
                               key: "action",
                               width: 80,
@@ -561,6 +580,9 @@ export default function LlmManagement() {
                 },
               ]}
             />
+            <div className="text-gray-500 text-xs mt-1">
+              RPM 为每分钟最多请求次数，0 或留空表示不限；按「提供方 + 模型」分别计数，超出后请求会排队等待。
+            </div>
           </div>
         </div>
       </Modal>

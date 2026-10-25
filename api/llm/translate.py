@@ -9,7 +9,7 @@ import re
 from typing import List
 
 from api.languages import prompt_name
-from api.llm.client import chat_completion
+from api.llm.client import chat_with_provider
 
 # 一批送多少句给大模型：太多容易漏行，太少调用次数多、更慢
 TRANSLATE_BATCH_SIZE = 12
@@ -26,11 +26,10 @@ def translate_lines(
 
 输入（每行一句）：
 {input_block}"""
-    result = chat_completion(
-        base_url=provider.base_url,
-        api_key=provider.api_key,
-        model=model_id,
-        messages=[{"role": "user", "content": user_content}],
+    result = chat_with_provider(
+        provider,
+        model_id,
+        [{"role": "user", "content": user_content}],
         max_tokens=4096,
         temperature=0.3,
         timeout=300.0,

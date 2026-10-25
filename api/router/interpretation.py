@@ -9,7 +9,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from api.db.file_manager import DatabaseManager, get_db
-from api.llm.client import chat_completion
+from api.llm.client import chat_with_provider
 from api.offline_task_manager import TaskCancelled, enqueue_task
 from api.utils.subtitle_parser import parse_lrc, parse_srt
 
@@ -137,11 +137,10 @@ async def interpret_sentence(lesson_id: str, req: InterpretSentenceRequest):
 请直接给出对「待解读的句子」的解读内容，不要重复整句。"""
 
     try:
-        result = chat_completion(
-            base_url=provider.base_url,
-            api_key=provider.api_key,
-            model=req.model_id,
-            messages=[{"role": "user", "content": user_content}],
+        result = chat_with_provider(
+            provider,
+            req.model_id,
+            [{"role": "user", "content": user_content}],
             max_tokens=1024,
             temperature=0.5,
         )
@@ -277,11 +276,10 @@ async def add_qa(lesson_id: str, req: AddQARequest):
 请简要回答。"""
 
     try:
-        answer = chat_completion(
-            base_url=provider.base_url,
-            api_key=provider.api_key,
-            model=req.model_id,
-            messages=[{"role": "user", "content": user_content}],
+        answer = chat_with_provider(
+            provider,
+            req.model_id,
+            [{"role": "user", "content": user_content}],
             max_tokens=1024,
             temperature=0.5,
         )
@@ -415,11 +413,10 @@ def _run_interpret_job(
         state["message"] = "正在请求大模型解读…"
         state["progress"] = 30.0
         try:
-            answer = chat_completion(
-                base_url=provider.base_url,
-                api_key=provider.api_key,
-                model=model_id,
-                messages=[{"role": "user", "content": user_content}],
+            answer = chat_with_provider(
+                provider,
+                model_id,
+                [{"role": "user", "content": user_content}],
                 max_tokens=1024,
                 temperature=0.5,
             )
@@ -495,11 +492,10 @@ def _run_interpret_qa_job(
         state["message"] = "正在请求大模型回答…"
         state["progress"] = 30.0
         try:
-            answer = chat_completion(
-                base_url=provider.base_url,
-                api_key=provider.api_key,
-                model=model_id,
-                messages=[{"role": "user", "content": user_content}],
+            answer = chat_with_provider(
+                provider,
+                model_id,
+                [{"role": "user", "content": user_content}],
                 max_tokens=1024,
                 temperature=0.5,
             )

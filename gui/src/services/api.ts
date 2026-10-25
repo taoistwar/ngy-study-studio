@@ -838,6 +838,8 @@ export interface LlmModelItem {
   cost?: Record<string, number>;
   contextWindow?: number;
   maxTokens?: number;
+  /** 每分钟最多请求次数，0 或留空表示不限 */
+  rpm?: number;
 }
 
 export interface LlmProvider {
