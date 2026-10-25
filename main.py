@@ -62,14 +62,8 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.error(f"Failed to initialize database: {e}\n{traceback.format_exc()}")
         raise
-    # 后台预热流式识别引擎（vLLM，首次约 2 分钟；失败只记日志，不影响服务启动）
-    try:
-        from api.asr.streaming import warmup_engine_async
-
-        warmup_engine_async()
-        logger.info("Streaming ASR engine warmup scheduled")
-    except Exception as e:
-        logger.warning(f"Failed to schedule streaming ASR warmup: {e}")
+    # 流式识别引擎不做启动预热：显存可能被 TTS / 离线识别占用，预热会失败并白占显存，
+    # 改为首个流式会话（WebSocket start）到来时才懒加载（见 api/asr/streaming.py）。
     # 离线任务 worker：统一消费识别/合成/预览等长任务
     from api.offline_task_manager import start_worker, stop_worker
 

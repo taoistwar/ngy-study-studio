@@ -32,7 +32,7 @@ cd gui && npm run build        # 前端校验：tsc + vite build + electron tsc
 - `gui` 没有 Vite proxy，前端直连 `http://localhost:7860/api`（`gui/src/services/api.ts`）。Electron dev 载入 3000 端口，`npm run dev` 用 3011、`npm run electron:dev` 用 3000。
 - **没有任何 lint / format 配置**；`npx tsc` 存在 30+ 既有类型错误，判断自己是否引入问题请用 `read_lints` 或 `npm run build` 对比，不要顺手"修"既有噪声。
 - `test/` 下是临时调试脚本，**不是测试套件**，无 pytest、无 CI。验证以「能启动 + 能构建 + 手工冒烟」为准。
-- 后端启动会预热 vLLM 流式引擎（约 2 分钟），失败只告警不影响启动；ASR 与 TTS 占同一张显卡、互斥，切换时会自动释放。
+- 流式识别引擎**不做启动预热**，首个流式会话（WebSocket `start`）到来时才懒加载（约 2 分钟，走 `loading` 消息告知前端）；ASR 与 TTS 占同一张显卡、互斥，切换时会自动释放。
 
 ## 架构地图
 

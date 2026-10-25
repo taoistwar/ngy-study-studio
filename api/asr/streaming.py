@@ -6,7 +6,8 @@
 - 引擎常驻显存（权重约 3.9GB + KV cache），与 TTS / 离线识别（transformers backend）
   在 10G 卡上不能共存：TTS 或离线识别加载模型前必须先调用 `release_streaming_engine()`
   （已挂到 api/asr/__init__.py 与 api/tts/model.py 的释放钩子里）。
-- 引擎加载约 2 分钟（读 3.9GB 权重 + vLLM 初始化），服务启动时会后台预热。
+- 引擎加载约 2 分钟（读 3.9GB 权重 + vLLM 初始化），不做启动预热：显存被 TTS /
+  离线识别占着时预热必然失败，因此改为首个流式会话（`start` 消息）到来时才懒加载。
 
 协议入口见 api/router/asr.py 的 WebSocket `/api/asr/realtime`。
 """
@@ -14,7 +15,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import tempfile
 import threading
 import time
@@ -96,6 +96,9 @@ class StreamingEngine:
 
     def ensure_loaded(self, progress=None):
         """加载（或复用）引擎。首次加载约 2 分钟，期间持有 GPU_LOCK。
+
+        只在真正需要解码时调用（首个流式会话的 start / feed），不做启动预热：
+        启动时显存可能被 TTS 或离线识别占着，预热必然失败且会白白挤掉别的模型。
 
         Args:
             progress: 可选回调，用于向前端推送加载阶段说明。
@@ -294,22 +297,3 @@ sessions = StreamingSessionManager()
 def release_streaming_engine() -> None:
     """供 TTS / 离线识别加载模型前调用（见 api/asr/__init__.py 与 api/tts/model.py）。"""
     engine.release()
-
-
-def warmup_engine_async() -> None:
-    """后台预热引擎（服务启动时调用；失败只打日志，不影响启动）。
-
-    设置环境变量 STREAM_ASR_WARMUP=0 可跳过预热（开发/测试用）。
-    """
-    if os.environ.get("STREAM_ASR_WARMUP", "1") == "0":
-        logger.info("已跳过引擎预热（STREAM_ASR_WARMUP=0）")
-        return
-
-    def _run() -> None:
-        try:
-            engine.ensure_loaded()
-            logger.info("流式识别引擎预热完成")
-        except Exception:  # noqa: BLE001
-            logger.exception("流式识别引擎预热失败")
-
-    threading.Thread(target=_run, name="stream-asr-warmup", daemon=True).start()
