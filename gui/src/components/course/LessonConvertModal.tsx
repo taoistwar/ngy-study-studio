@@ -1,12 +1,7 @@
 import { useEffect, useState } from "react";
 import { Alert, Checkbox, Form, Modal, Select, message } from "antd";
-import {
-  CONVERT_LANGUAGE_OPTIONS,
-  lessonApi,
-  llmApi,
-  type Lesson,
-  type LlmProvider,
-} from "@/services/api";
+import { lessonApi, llmApi, type Lesson, type LlmProvider } from "@/services/api";
+import { convertLanguageOptions, useLanguages } from "@/services/languages";
 
 export interface LessonConvertModalProps {
   open: boolean;
@@ -30,6 +25,7 @@ export default function LessonConvertModal({
   onCancel,
   onDone,
 }: LessonConvertModalProps) {
+  const languages = useLanguages();
   const [providers, setProviders] = useState<LlmProvider[]>([]);
   const [providerId, setProviderId] = useState("");
   const [modelId, setModelId] = useState("");
@@ -46,8 +42,6 @@ export default function LessonConvertModal({
     setError("");
     setRunning(false);
     setBilingual(true);
-    const source = lessonLanguage ?? sourceLanguage ?? null;
-    setTargetLanguage(CONVERT_LANGUAGE_OPTIONS.find((o) => o.value !== source)?.value);
     void (async () => {
       try {
         const res = await llmApi.listProviders();
@@ -67,8 +61,16 @@ export default function LessonConvertModal({
     label: m.name || m.id,
   }));
   const source = lessonLanguage ?? sourceLanguage ?? "";
-  const languageOptions = CONVERT_LANGUAGE_OPTIONS.filter((o) => o.value !== source);
-  const targetLabel = CONVERT_LANGUAGE_OPTIONS.find((o) => o.value === targetLanguage)?.label ?? "";
+  const languageOptions = convertLanguageOptions(languages).filter((o) => o.value !== source);
+  const targetLabel = languageOptions.find((o) => o.value === targetLanguage)?.label ?? "";
+
+  // 语言表异步加载；选项就绪后补默认目标，并纠正已失效的旧选择（如原语言被排除）
+  useEffect(() => {
+    if (!open || languageOptions.length === 0) return;
+    if (!targetLanguage || !languageOptions.some((o) => o.value === targetLanguage)) {
+      setTargetLanguage(languageOptions[0].value);
+    }
+  }, [open, targetLanguage, languageOptions]);
   const existingVersion = (lesson?.versions ?? []).find(
     (v) =>
       v.language === targetLanguage &&

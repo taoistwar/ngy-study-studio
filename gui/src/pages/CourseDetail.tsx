@@ -33,12 +33,12 @@ import {
   courseApi,
   courseChapterApi,
   lessonApi,
-  LANGUAGE_OPTIONS,
   type ChapterOrderItem,
   type Course,
   type CourseChapterTreeItem,
   type Lesson,
 } from "@/services/api";
+import { languageLabel, useLanguages } from "@/services/languages";
 import LessonFormModal from "@/components/course/LessonFormModal";
 import LessonConvertModal from "@/components/course/LessonConvertModal";
 
@@ -139,9 +139,6 @@ const attachChapter = (
   return false;
 };
 
-const languageLabel = (value?: string | null) =>
-  LANGUAGE_OPTIONS.find((o) => o.value === value)?.label ?? value ?? "";
-
 const isValidateError = (e: unknown) =>
   e instanceof Error && (e as unknown as { errorFields?: unknown[] }).errorFields !== undefined;
 
@@ -153,6 +150,7 @@ export default function CourseDetail() {
   const { courseId = "" } = useParams();
   const navigate = useNavigate();
 
+  const languages = useLanguages();
   const [course, setCourse] = useState<Course | null>(null);
   const [notFound, setNotFound] = useState(false);
   const [chapterTree, setChapterTree] = useState<CourseChapterTreeItem[]>([]);
@@ -510,10 +508,10 @@ export default function CourseDetail() {
         );
         return (
           <Space size={4} wrap>
-            {v ? <Tag color="blue">{languageLabel(v)}</Tag> : <Text type="secondary">未设置</Text>}
+            {v ? <Tag color="blue">{languageLabel(languages, v)}</Tag> : <Text type="secondary">未设置</Text>}
             {extras.map((x) => (
               <Tag key={x.id} color="green">
-                {languageLabel(x.language)}
+                {languageLabel(languages, x.language)}
               </Tag>
             ))}
           </Space>
@@ -591,7 +589,7 @@ export default function CourseDetail() {
             {course?.name ?? "加载中…"}
             {course?.language && (
               <Tag color="blue" className="ml-2 align-middle">
-                {languageLabel(course.language)}
+                {languageLabel(languages, course.language)}
               </Tag>
             )}
           </Title>

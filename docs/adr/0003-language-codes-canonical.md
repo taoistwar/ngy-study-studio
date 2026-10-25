@@ -14,5 +14,5 @@
 
 - 存量数据被改写（`Chinese` → `zh`），老客户端/老任务 payload 里的语言名仍可用：`normalize_code` 接受两者，`to_tts_name` 对未知值原样透传（`Auto` 这类模型哨兵值不受影响）。
 - 识别历史也按代码落库，界面用 `LANGUAGE_OPTIONS` 映射回中文名；旧历史里的语言名原样展示，不做二次迁移。
-- 前端 `LANGUAGE_TABLE` 是后端表的镜像，新增语言仍需同时改两处——真正的单一来源要等一个 `/api/languages` 接口，这次没做。
+- 前端不维护语言表：`GET /api/languages` 下发 code/label 与 `course`/`convertible` 两个开关，界面下拉与标签都从它派生，加载失败时回退显示语言代码。
 - 语言代码同时是文件命名的后缀（`xxx_en_bilingual.srt`）与版本行的 `language` 列，三者靠同一张表保证一致。

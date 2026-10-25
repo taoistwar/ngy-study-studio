@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { Button, Form, Input, Modal, Select, Spin, message } from "antd";
 import { FileOutlined, UploadOutlined } from "@ant-design/icons";
-import { LANGUAGE_OPTIONS, fileApi, lessonApi, type Lesson } from "@/services/api";
+import { fileApi, lessonApi, type Lesson } from "@/services/api";
+import { courseLanguageOptions, useLanguages } from "@/services/languages";
 import FilePickerModal, { type PickedFileLabel } from "./FilePickerModal";
 
 const { TextArea } = Input;
@@ -58,6 +59,7 @@ export default function LessonFormModal({
   onSaved,
 }: LessonFormModalProps) {
   const [form] = Form.useForm();
+  const languages = useLanguages();
   const [mediaKind, setMediaKind] = useState<"video" | "audio">("video");
   const [submitting, setSubmitting] = useState(false);
   const [uploading, setUploading] = useState<null | "media" | "subtitle" | "lyrics">(null);
@@ -271,7 +273,7 @@ export default function LessonFormModal({
             rules={[{ required: true, message: "请选择视频/音频的语言" }]}
           >
             <Select
-              options={LANGUAGE_OPTIONS}
+              options={courseLanguageOptions(languages)}
               placeholder="选择视频/音频的语言"
               style={{ width: 200 }}
             />

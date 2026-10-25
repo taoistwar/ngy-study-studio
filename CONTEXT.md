@@ -50,4 +50,3 @@ _Avoid_: 媒体、素材
 ## Flagged ambiguities
 
 - 「课程」一词在旧代码与旧界面里横跨两层（课程集/课程），已决议：**课程 = 一门课，课节 = 一节课**；代码与界面已完成改名（course_sets → courses、courses → course_lessons、course_directories → course_chapters）。
-- 「语言版本」为暂定名，用户口头称「重制××语言的字幕和配音」；名词待用户确认。

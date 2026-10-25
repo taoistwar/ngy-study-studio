@@ -14,7 +14,6 @@ from pydantic import BaseModel, Field
 
 from api.db.file_manager import (
     AUDIO_FORMATS,
-    FILES_DIR,
     convert_audio_format,
     get_db,
     split_audio_by_silence,
@@ -433,6 +432,23 @@ async def translate_file(file_id: str, req: TranslateRequest):
     folder_id = getattr(file, "folder_id", None)
     created = []
 
+    def _save(generated_lines: List[dict], filename: str) -> None:
+        """写临时文件再入库，避免直接覆盖存储目录里的同名文件。"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            out_path = Path(temp_dir) / filename
+            if fmt == "lrc":
+                _write_lrc_from_lines(generated_lines, out_path)
+            else:
+                _write_srt_from_lines(generated_lines, out_path)
+            record = db.add_file(
+                source_path=str(out_path),
+                original_filename=filename,
+                file_type=file.file_type,
+                file_category="convert",
+                folder_id=folder_id,
+            )
+        created.append({"id": record.id, "original_filename": record.original_filename})
+
     for lang in req.target_languages:
         lines_target_only = []
         lines_bilingual = []  # 仅当 req.bilingual 时使用
@@ -449,37 +465,11 @@ async def translate_file(file_id: str, req: TranslateRequest):
                     lines_bilingual.append({"time": orig["time"], "text": line_text})
 
         # 1) 仅目标语言
-        out_filename_target = f"{stem}_{lang}{ext}"
-        out_path_target = FILES_DIR / out_filename_target
-        if fmt == "lrc":
-            _write_lrc_from_lines(lines_target_only, out_path_target)
-        else:
-            _write_srt_from_lines(lines_target_only, out_path_target)
-        new_file = db.add_file(
-            source_path=str(out_path_target),
-            original_filename=out_filename_target,
-            file_type=file.file_type,
-            file_category="convert",
-            folder_id=folder_id,
-        )
-        created.append({"id": new_file.id, "original_filename": new_file.original_filename})
+        _save(lines_target_only, f"{stem}_{lang}{ext}")
 
         # 2) 双语（源 + 目标），仅当勾选双语时
         if req.bilingual:
-            out_filename_bilingual = f"{stem}_{lang}_bilingual{ext}"
-            out_path_bilingual = FILES_DIR / out_filename_bilingual
-            if fmt == "lrc":
-                _write_lrc_from_lines(lines_bilingual, out_path_bilingual)
-            else:
-                _write_srt_from_lines(lines_bilingual, out_path_bilingual)
-            new_file_b = db.add_file(
-                source_path=str(out_path_bilingual),
-                original_filename=out_filename_bilingual,
-                file_type=file.file_type,
-                file_category="convert",
-                folder_id=folder_id,
-            )
-            created.append({"id": new_file_b.id, "original_filename": new_file_b.original_filename})
+            _save(lines_bilingual, f"{stem}_{lang}_bilingual{ext}")
 
     return {"files": created}
 

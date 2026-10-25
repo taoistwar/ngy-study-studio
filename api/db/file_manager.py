@@ -155,7 +155,7 @@ class CourseRecord:
     name: str
     introduction: str
     created_at: str = ""
-    language: Optional[str] = None  # 课程默认语言
+    language: Optional[str] = None  # 默认语言：课程唯一的语言属性，存语言代码
     folder_id: Optional[str] = None  # 课程文件目录（文件管理中的目录）
 
 
@@ -194,11 +194,11 @@ class LessonRecord:
     media_file_id: str  # legacy: first of media_file_ids
     subtitle_file_id: Optional[str]  # legacy: first of subtitle_file_ids
     lyrics_file_id: Optional[str]  # legacy: first of lyrics_file_ids
-    media_file_ids: List[str] = field(default_factory=list)
+    media_file_ids: List[str] = field(default_factory=list)  # 媒体文件：课节引用的视频/音频
     subtitle_file_ids: List[str] = field(default_factory=list)
     lyrics_file_ids: List[str] = field(default_factory=list)
     created_at: str = ""
-    language: Optional[str] = None  # 媒体（视频/音频）语言
+    language: Optional[str] = None  # 媒体（视频/音频）语言，缺省跟随课程的默认语言
 
 
 @dataclass

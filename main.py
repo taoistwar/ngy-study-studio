@@ -32,7 +32,7 @@ warnings.filterwarnings("ignore", message=".*__audioread_load.*Deprecated")
 
 # Import REST API routers
 from api.db.file_manager import FILES_DIR, get_db  # noqa: E402
-from api.router import asr_router, courses_router, files_router, help_router, history_router, interpretation_router, llm_router, merge_router, offline_tasks_router, tts_router  # noqa: E402
+from api.router import asr_router, courses_router, files_router, help_router, history_router, interpretation_router, languages_router, llm_router, merge_router, offline_tasks_router, tts_router  # noqa: E402
 from api.utils import CHUNK_SIZE, get_mime_type  # noqa: E402
 
 
@@ -158,6 +158,7 @@ app.include_router(offline_tasks_router)
 app.include_router(tts_router)
 app.include_router(interpretation_router)
 app.include_router(llm_router)
+app.include_router(languages_router)
 
 
 # ============== Streaming Audio Endpoints ==============

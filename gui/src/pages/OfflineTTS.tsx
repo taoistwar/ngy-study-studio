@@ -28,18 +28,16 @@ import {
 } from "@ant-design/icons";
 import type { ColumnsType } from "antd/es/table";
 import { ttsApi, fileApi, type Folder, type TTSVoice, type TTSTaskProgress } from "@/services/api";
+import { languageLabel, useLanguages } from "@/services/languages";
 import TtsSegmentList, { type TtsSegmentItem } from "@/components/tts/TtsSegmentList";
 import type { FileRecord } from "@/types";
 
 const { Title, Paragraph, Text } = Typography;
 const { TextArea } = Input;
 
-// 语言用代码；Auto 是 TTS 模型自己的语言探测哨兵值，原样透传
-const LANGUAGE_OPTIONS = [
-  { value: "zh", label: "中文" },
-  { value: "en", label: "English" },
-  { value: "Auto", label: "自动检测" },
-];
+// TTS 模型支持的语言代码（Auto 是模型自己的语言探测哨兵值，原样透传），
+// 展示文案由 /api/languages 提供
+const TTS_LANGUAGE_CODES = ["zh", "en"];
 
 // 语速倍率范围，与后端 api/tts/model.py 的 SPEED_MIN/SPEED_MAX 保持一致
 const SPEED_MIN = 0.5;
@@ -109,6 +107,14 @@ function clearStoredState() {
 
 export default function OfflineTTS() {
   const navigate = useNavigate();
+  const languages = useLanguages();
+  const languageOptions = [
+    ...TTS_LANGUAGE_CODES.map((code) => ({
+      value: code,
+      label: languageLabel(languages, code) || code,
+    })),
+    { value: "Auto", label: "自动检测" },
+  ];
   const [text, setText] = useState("");
   const [voiceId, setVoiceId] = useState("Vivian");
   const [language, setLanguage] = useState("zh");
@@ -767,7 +773,7 @@ export default function OfflineTTS() {
                   <Select
                     value={language}
                     onChange={setLanguage}
-                    options={LANGUAGE_OPTIONS}
+                    options={languageOptions}
                     className="w-full max-w-xs"
                   />
                 </div>
@@ -883,7 +889,7 @@ export default function OfflineTTS() {
                   <Select
                     value={language}
                     onChange={setLanguage}
-                    options={LANGUAGE_OPTIONS}
+                    options={languageOptions}
                     className="w-full max-w-xs"
                   />
                 </div>

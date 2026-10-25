@@ -912,31 +912,67 @@ export const llmApi = {
 
 // ==================== 课程 API ====================
 
+/** 语言目录条目：后端 api/languages.py 是唯一来源，前端不再维护语言表 */
+export interface LanguageInfo {
+  code: string;
+  label: string;
+  /** 可作为课节转换的目标语言 */
+  convertible: boolean;
+  /** 可作为课程/课节/TTS 的语言选项 */
+  course: boolean;
+}
+
+export const languageApi = {
+  list: async (): Promise<{ languages: LanguageInfo[] }> => {
+    const response = await api.get("/languages");
+    return response.data;
+  },
+};
+
+interface PollableTask {
+  status: string;
+  progress?: number;
+  message?: string;
+  done?: number;
+  error?: string | null;
+}
+
 /**
- * 语言单一表（后端 api/languages.py 的镜像）：value 一律用语言代码，
- * 语言名（Chinese…）只在后端 TTS 边界出现。
+ * 轮询后台任务直到结束。
+ *
+ * 后端重启或 worker 卡死时任务会一直停在 pending/processing，所以加两道闸：
+ * 连续 10 分钟没有变化、总时长超过 6 小时就报错，避免界面无限转圈。
  */
-const LANGUAGE_TABLE: { value: string; label: string; forCourse?: boolean; forConvert?: boolean }[] = [
-  { value: "zh", label: "中文", forCourse: true, forConvert: true },
-  { value: "en", label: "英语", forCourse: true, forConvert: true },
-  { value: "ja", label: "日语", forCourse: true, forConvert: true },
-  { value: "ko", label: "韩语", forCourse: true, forConvert: true },
-  { value: "yue", label: "粤语", forCourse: true },
-  { value: "de", label: "德语", forCourse: true, forConvert: true },
-  { value: "fr", label: "法语", forCourse: true, forConvert: true },
-  { value: "ru", label: "俄语", forCourse: true },
-  { value: "es", label: "西班牙语", forConvert: true },
-];
-
-/** 课程/课节/TTS 可选的语言 */
-export const LANGUAGE_OPTIONS: { value: string; label: string }[] = LANGUAGE_TABLE.filter(
-  (l) => l.forCourse
-).map(({ value, label }) => ({ value, label }));
-
-/** 课节「转换」可选的目标语言 */
-export const CONVERT_LANGUAGE_OPTIONS: { value: string; label: string }[] = LANGUAGE_TABLE.filter(
-  (l) => l.forConvert
-).map(({ value, label }) => ({ value, label }));
+async function pollOfflineTask<T extends PollableTask>(
+  path: string,
+  failText: string,
+  onProgress?: (task: T) => void
+): Promise<T> {
+  const startedAt = Date.now();
+  let lastChangeAt = startedAt;
+  let lastSignature = "";
+  for (;;) {
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    const response = await api.get(path);
+    const task: T = response.data;
+    onProgress?.(task);
+    if (task.status === "completed") return task;
+    if (task.status === "failed" || task.status === "canceled") {
+      throw new Error(task.error || task.message || failText);
+    }
+    const signature = `${task.status}|${task.done ?? ""}|${task.message ?? ""}`;
+    if (signature !== lastSignature) {
+      lastSignature = signature;
+      lastChangeAt = Date.now();
+    }
+    if (Date.now() - lastChangeAt > 10 * 60 * 1000) {
+      throw new Error(`${failText}：任务长时间没有进展，可能已中断，请到「离线任务」页确认`);
+    }
+    if (Date.now() - startedAt > 6 * 60 * 60 * 1000) {
+      throw new Error(`${failText}：任务超时，请到「离线任务」页确认`);
+    }
+  }
+}
 
 export interface Course {
   id: string;
@@ -1202,18 +1238,8 @@ export const lessonApi = {
   waitSubtitleTask: async (
     taskId: string,
     onProgress?: (progress: LessonSubtitleTaskProgress) => void
-  ): Promise<LessonSubtitleTaskProgress> => {
-    for (;;) {
-      await new Promise((resolve) => setTimeout(resolve, 1500));
-      const response = await api.get(`/courses/subtitle-tasks/${taskId}`);
-      const progress: LessonSubtitleTaskProgress = response.data;
-      onProgress?.(progress);
-      if (progress.status === "completed") return progress;
-      if (progress.status === "failed" || progress.status === "canceled") {
-        throw new Error(progress.error || progress.message || "字幕生成失败");
-      }
-    }
-  },
+  ): Promise<LessonSubtitleTaskProgress> =>
+    pollOfflineTask(`/courses/subtitle-tasks/${taskId}`, "字幕生成失败", onProgress),
   // 转换课节：复用原文字幕/歌词（或先识别）后翻译成目标语言，后台任务执行
   convert: async (
     lessonId: string,
@@ -1230,33 +1256,8 @@ export const lessonApi = {
   waitConvertTask: async (
     taskId: string,
     onProgress?: (task: LessonConvertTask) => void
-  ): Promise<LessonConvertTask> => {
-    const startedAt = Date.now();
-    let lastChangeAt = startedAt;
-    let lastSignature = "";
-    for (;;) {
-      await new Promise((resolve) => setTimeout(resolve, 1500));
-      const response = await api.get(`/offline-tasks/${taskId}`);
-      const task: LessonConvertTask = response.data;
-      onProgress?.(task);
-      if (task.status === "completed") return task;
-      if (task.status === "failed" || task.status === "canceled") {
-        throw new Error(task.error || task.message || "课节转换失败");
-      }
-      // 后端重启或 worker 卡死时任务会一直停在 pending/processing，别无限转圈
-      const signature = `${task.status}|${task.done}|${task.message}`;
-      if (signature !== lastSignature) {
-        lastSignature = signature;
-        lastChangeAt = Date.now();
-      }
-      if (Date.now() - lastChangeAt > 10 * 60 * 1000) {
-        throw new Error("转换任务长时间没有进展，可能已中断，请到「离线任务」页确认");
-      }
-      if (Date.now() - startedAt > 6 * 60 * 60 * 1000) {
-        throw new Error("转换任务超时，请到「离线任务」页确认");
-      }
-    }
-  },
+  ): Promise<LessonConvertTask> =>
+    pollOfflineTask(`/offline-tasks/${taskId}`, "课节转换失败", onProgress),
 };
 
 // ==================== 解读 API（按课节） ====================

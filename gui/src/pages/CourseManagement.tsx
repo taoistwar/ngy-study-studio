@@ -24,7 +24,8 @@ import {
   PlusOutlined,
 } from "@ant-design/icons";
 import type { ColumnsType, TableProps } from "antd/es/table";
-import { LANGUAGE_OPTIONS, courseApi, fileApi, type Course, type Folder } from "@/services/api";
+import { courseApi, fileApi, type Course, type Folder } from "@/services/api";
+import { courseLanguageOptions, languageLabel, useLanguages } from "@/services/languages";
 
 const { Title, Text } = Typography;
 const { TextArea } = Input;
@@ -33,9 +34,6 @@ const PAGE_SIZE_OPTIONS = [20, 50, 100];
 
 type SortField = "created_at" | "name";
 type SortOrder = "asc" | "desc";
-
-const languageLabel = (value?: string | null) =>
-  LANGUAGE_OPTIONS.find((o) => o.value === value)?.label ?? value ?? "";
 
 interface FolderOption {
   value: string;
@@ -76,6 +74,7 @@ const buildFolderPathMap = (folders: Folder[]): Record<string, string> => {
 export default function CourseManagement() {
   const navigate = useNavigate();
   const [courses, setCourses] = useState<Course[]>([]);
+  const languages = useLanguages();
   const [loading, setLoading] = useState(true);
   const [keyword, setKeyword] = useState("");
   const [keywordInput, setKeywordInput] = useState("");
@@ -266,7 +265,7 @@ export default function CourseManagement() {
       dataIndex: "language",
       width: 110,
       render: (v: string | null) =>
-        v ? <Tag color="blue">{languageLabel(v)}</Tag> : <Text type="secondary">未设置</Text>,
+        v ? <Tag color="blue">{languageLabel(languages, v)}</Tag> : <Text type="secondary">未设置</Text>,
     },
     {
       title: "创建时间",
@@ -407,7 +406,7 @@ export default function CourseManagement() {
           </Form.Item>
           <Form.Item name="language" label="语言" tooltip="该课程下课节媒体的默认语言，新建课节时可单独调整">
             <Select
-              options={LANGUAGE_OPTIONS}
+              options={courseLanguageOptions(languages)}
               placeholder="选择语言（可不选）"
               allowClear
               style={{ width: 200 }}

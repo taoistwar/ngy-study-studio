@@ -19,6 +19,7 @@ class Language:
     label: str  # 界面展示
     prompt_name: str  # 翻译提示词里的语言名
     convertible: bool = False  # 能否作为课节转换的目标语言
+    course: bool = True  # 能否作为课程/课节/TTS 的语言选项
 
 
 LANGUAGES: Tuple[Language, ...] = (
@@ -30,7 +31,8 @@ LANGUAGES: Tuple[Language, ...] = (
     Language("de", "German", "德语", "德语", True),
     Language("fr", "French", "法语", "法语", True),
     Language("ru", "Russian", "俄语", "俄语"),
-    Language("es", "Spanish", "西班牙语", "西班牙语", True),
+    # 西班牙语只作为转换目标（TTS 音色暂不覆盖）
+    Language("es", "Spanish", "西班牙语", "西班牙语", True, False),
 )
 
 _BY_CODE = {lang.code: lang for lang in LANGUAGES}

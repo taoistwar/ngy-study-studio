@@ -95,7 +95,7 @@ async def list_courses(
 
 @router.post("")
 async def create_course(req: CreateCourseRequest):
-    """Create a course."""
+    """Create a course. ``language`` 是这门课的默认语言，也是其下所有课节原始版本的语言。"""
     db = get_db()
     _validate_folder(db, req.folder_id)
     c = db.add_course(
@@ -497,9 +497,10 @@ async def lesson_subtitle_task_progress(task_id: str):
 
 @router.post("/{course_id}/lessons")
 async def create_lesson(course_id: str, req: CreateLessonRequest):
-    """Create a lesson. media_file_ids required; subtitle_file_ids (video) or lyrics_file_ids (audio) optional.
+    """Create a lesson. ``media_file_ids``（课节引用的媒体文件）必填，字幕/歌词可选。
 
-    视频课节未提供字幕时，自动创建后台任务为视频生成 .srt 并关联到课节。
+    视频课节未提供字幕时，自动创建后台任务为视频生成 .srt 并关联到课节；
+    ``language`` 即原始版本的语言，缺省应取课程的默认语言。
     """
     if not req.media_file_ids:
         raise HTTPException(status_code=400, detail="请至少选择一个媒体文件(media_file_ids)")

@@ -22,19 +22,16 @@ import {
   llmApi,
   interpretationApi,
   lessonApi,
-  LANGUAGE_OPTIONS,
   type LlmProvider,
   type Lesson,
   type InterpretationSentence,
   type InterpretationItem,
 } from "@/services/api";
+import { languageLabel, useLanguages } from "@/services/languages";
 import type { FileRecord } from "@/types";
 
 const { Title, Text } = Typography;
 const { TextArea } = Input;
-
-const languageLabel = (value?: string | null) =>
-  LANGUAGE_OPTIONS.find((o) => o.value === value)?.label ?? value ?? "";
 
 /** 解析解读内容：<think>内为普通文本，后面为 markdown */
 function parseInterpretation(raw: string): { think: string; markdown: string } {
@@ -56,6 +53,7 @@ export default function Study() {
   /** 媒体元素挂载后置为 true，确保 timeupdate 在 ref 就绪后再绑定 */
   const [mediaMounted, setMediaMounted] = useState(false);
 
+  const languages = useLanguages();
   const [lesson, setLesson] = useState<Lesson | null>(null);
   const [mediaFile, setMediaFile] = useState<FileRecord | null>(null);
   /** 原始版本句子：解读固定基于它 */
@@ -135,14 +133,17 @@ export default function Study() {
   const displaySentences = versionSentences ?? sentences;
   const originalLanguage = lesson?.language ?? null;
   const versionOptions = [
-    { value: "", label: `原文${originalLanguage ? `（${languageLabel(originalLanguage)}）` : ""}` },
+    {
+      value: "",
+      label: `原文${originalLanguage ? `（${languageLabel(languages, originalLanguage)}）` : ""}`,
+    },
     ...(lesson?.versions ?? [])
       .filter(
         (v) =>
           v.language !== originalLanguage &&
           (v.subtitle_file_ids.length > 0 || v.lyrics_file_ids.length > 0)
       )
-      .map((v) => ({ value: v.language, label: languageLabel(v.language) })),
+      .map((v) => ({ value: v.language, label: languageLabel(languages, v.language) })),
   ];
 
   const indexAt = (rows: InterpretationSentence[]) => {

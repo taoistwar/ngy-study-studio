@@ -14,16 +14,14 @@ import {
 } from "antd";
 import { ArrowLeftOutlined, CustomerServiceOutlined, CheckCircleOutlined, CloseCircleOutlined, FolderOutlined, FolderOpenOutlined } from "@ant-design/icons";
 import { fileApi, ttsApi, type Folder, type TTSVoice, type TTSTaskProgress } from "@/services/api";
+import { languageLabel, useLanguages } from "@/services/languages";
 import type { FileRecord } from "@/types";
 
 const { Title, Text } = Typography;
 
-// 语言用代码；Auto 是 TTS 模型自己的语言探测哨兵值，原样透传
-const LANGUAGE_OPTIONS = [
-  { value: "zh", label: "中文" },
-  { value: "en", label: "English" },
-  { value: "Auto", label: "自动检测" },
-];
+// TTS 模型支持的语言代码（Auto 是模型自己的语言探测哨兵值，原样透传），
+// 展示文案由 /api/languages 提供
+const TTS_LANGUAGE_CODES = ["zh", "en"];
 
 // 语速倍率范围，与后端 api/tts/model.py 的 SPEED_MIN/SPEED_MAX 保持一致
 const SPEED_MIN = 0.5;
@@ -55,6 +53,14 @@ function buildFolderTreeData(folderList: Folder[]): FolderTreeNode[] {
 export default function DubFromFile() {
   const { fileId } = useParams<{ fileId: string }>();
   const navigate = useNavigate();
+  const languages = useLanguages();
+  const languageOptions = [
+    ...TTS_LANGUAGE_CODES.map((code) => ({
+      value: code,
+      label: languageLabel(languages, code) || code,
+    })),
+    { value: "Auto", label: "自动检测" },
+  ];
   const [file, setFile] = useState<FileRecord | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -233,7 +239,7 @@ export default function DubFromFile() {
           <Select
             value={language}
             onChange={setLanguage}
-            options={LANGUAGE_OPTIONS}
+            options={languageOptions}
             className="w-full max-w-xs"
           />
         </div>
