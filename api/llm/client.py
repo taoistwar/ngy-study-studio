@@ -1,11 +1,13 @@
 """
 OpenAI-compatible chat completion client.
 Uses provider base_url + /chat/completions and Bearer api_key.
+
+限流口径：RPM 配在提供方上（provider + base_url），同一提供方下的所有模型共享配额；
+模型对象里的 rpm 字段已废弃，不再读取。
 """
 
-import json
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 import httpx
 
@@ -15,27 +17,23 @@ from api.telemetry import get_tracer
 logger = logging.getLogger(__name__)
 
 
-def model_rpm(provider: Any, model_id: str, models: Optional[List[dict]] = None) -> int:
-    """读取模型上配置的 RPM；未配置或非法时返回 0（表示不限）。"""
-    if models is None:
-        try:
-            models = json.loads(getattr(provider, "models_json", "") or "[]")
-        except (TypeError, ValueError):
-            return 0
-    if not isinstance(models, list):
+def provider_rpm(provider: Any) -> int:
+    """读取提供方上配置的 RPM；未配置或非法时返回 0（表示不限）。"""
+    try:
+        return max(int(getattr(provider, "rpm", 0) or 0), 0)
+    except (TypeError, ValueError):
         return 0
-    for item in models:
-        if isinstance(item, dict) and item.get("id") == model_id:
-            try:
-                return max(int(item.get("rpm") or 0), 0)
-            except (TypeError, ValueError):
-                return 0
-    return 0
 
 
-def rate_limit_key(provider: Any, model_id: str) -> str:
-    """限流口径：同一提供方账户下的同一个模型共享配额。"""
-    return f"{getattr(provider, 'id', '') or ''}:{model_id}"
+def rate_limit_key(provider: Any) -> str:
+    """限流口径：同一提供方的同一个 base_url 共享每分钟请求配额。
+
+    base_url 参与 key，是为了让「改过地址的提供方」和旧配额隔离开，避免新旧端点
+    共享窗口；同一 provider 下的模型则共用一份配额（模型多不代表配额多）。
+    """
+    provider_id = getattr(provider, "id", "") or ""
+    base_url = (getattr(provider, "base_url", "") or "").strip().rstrip("/")
+    return f"{provider_id}:{base_url}"
 
 
 def chat_with_provider(
@@ -47,7 +45,7 @@ def chat_with_provider(
     temperature: float = 0.7,
     timeout: float = 60.0,
 ) -> str:
-    """按 provider 记录调用模型，并自动套用该模型配置的 RPM 限制。"""
+    """按 provider 记录调用模型，并自动套用该提供方的 RPM 限制。"""
     return chat_completion(
         base_url=provider.base_url,
         api_key=provider.api_key,
@@ -56,8 +54,8 @@ def chat_with_provider(
         max_tokens=max_tokens,
         temperature=temperature,
         timeout=timeout,
-        rpm=model_rpm(provider, model_id),
-        rpm_key=rate_limit_key(provider, model_id),
+        rpm=provider_rpm(provider),
+        rpm_key=rate_limit_key(provider),
     )
 
 

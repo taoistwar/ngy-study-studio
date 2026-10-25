@@ -141,7 +141,7 @@ export default function LessonConvertModal({
           showIcon
           className="mb-3"
           message="未配置大模型提供方"
-          description="转换需要调用大模型翻译，请先到「大模型管理」页添加提供方并选择模型。"
+          description="转换需要调用大模型翻译，请先到「提供方管理」页添加提供方，再到「模型管理」页添加模型。"
         />
       )}
       <Form layout="vertical">

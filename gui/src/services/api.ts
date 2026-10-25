@@ -828,7 +828,7 @@ export const ttsApi = {
   },
 };
 
-// ==================== 大模型管理 API ====================
+// ==================== 大模型提供方 / 模型 API ====================
 
 export interface LlmModelItem {
   id: string;
@@ -838,8 +838,13 @@ export interface LlmModelItem {
   cost?: Record<string, number>;
   contextWindow?: number;
   maxTokens?: number;
-  /** 每分钟最多请求次数，0 或留空表示不限 */
-  rpm?: number;
+}
+
+/** 模型管理页用的行：模型 + 所属提供方 */
+export interface LlmModelRow extends LlmModelItem {
+  provider_id: string;
+  provider_name: string;
+  base_url: string;
 }
 
 export interface LlmProvider {
@@ -848,8 +853,21 @@ export interface LlmProvider {
   base_url: string;
   api_key: string;
   api_type: string;
+  /** 提供方级限流：该提供方 + base_url 每分钟最多请求次数，0 表示不限 */
+  rpm: number;
   models: LlmModelItem[];
   created_at: string;
+}
+
+/** 新增/更新模型时的请求体 */
+export interface LlmModelPayload {
+  provider_id: string;
+  id: string;
+  name?: string;
+  input?: string[];
+  reasoning?: boolean;
+  contextWindow?: number;
+  maxTokens?: number;
 }
 
 export const llmApi = {
@@ -868,13 +886,15 @@ export const llmApi = {
     base_url: string;
     api_key: string;
     api_type?: string;
-    models: LlmModelItem[] | Record<string, unknown>[];
+    rpm?: number;
+    models?: LlmModelItem[] | Record<string, unknown>[];
   }): Promise<LlmProvider> => {
     const response = await api.post("/llm/providers", {
       name: params.name,
       base_url: params.base_url,
       api_key: params.api_key,
       api_type: params.api_type ?? "openai-completions",
+      rpm: params.rpm ?? 0,
       models: params.models ?? [],
     });
     return response.data;
@@ -887,6 +907,7 @@ export const llmApi = {
       base_url: string;
       api_key: string;
       api_type: string;
+      rpm: number;
       models: LlmModelItem[] | Record<string, unknown>[];
     }>
   ): Promise<LlmProvider> => {
@@ -896,6 +917,30 @@ export const llmApi = {
 
   deleteProvider: async (providerId: string): Promise<{ success: boolean }> => {
     const response = await api.delete(`/llm/providers/${providerId}`);
+    return response.data;
+  },
+
+  /** 列出所有提供方下的模型（可按提供方过滤） */
+  listAllModels: async (providerId?: string): Promise<{ models: LlmModelRow[] }> => {
+    const response = await api.get("/llm/models", {
+      params: providerId ? { provider_id: providerId } : undefined,
+    });
+    return response.data;
+  },
+
+  createModel: async (params: LlmModelPayload): Promise<LlmModelRow> => {
+    const response = await api.post("/llm/models", params);
+    return response.data;
+  },
+
+  updateModel: async (params: LlmModelPayload): Promise<LlmModelRow> => {
+    const response = await api.put("/llm/models", params);
+    return response.data;
+  },
+
+  /** 模型 id 可能含 "/"，因此走 body 传参 */
+  deleteModel: async (params: { provider_id: string; id: string }): Promise<{ success: boolean }> => {
+    const response = await api.delete("/llm/models", { data: params });
     return response.data;
   },
 

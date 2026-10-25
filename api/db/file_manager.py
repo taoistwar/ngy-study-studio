@@ -130,6 +130,8 @@ class LlmProviderRecord:
     api_type: str
     models_json: str  # JSON array of model objects
     created_at: str = ""
+    # 提供方级限流：同一 provider + base_url 共享的每分钟请求上限，0 表示不限
+    rpm: int = 0
 
 
 @dataclass
@@ -385,7 +387,7 @@ class DatabaseManager:
         """)
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_tts_voice_preview_voice ON tts_voice_preview_files(voice_id)")
 
-        # LLM providers (OpenAI-compatible)
+        # LLM providers (OpenAI-compatible)；rpm 为提供方级限流（provider + base_url）
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS llm_providers (
                 id TEXT PRIMARY KEY,
@@ -394,7 +396,8 @@ class DatabaseManager:
                 api_key TEXT NOT NULL,
                 api_type TEXT NOT NULL,
                 models_json TEXT NOT NULL,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                rpm INTEGER NOT NULL DEFAULT 0
             )
         """)
 
@@ -495,6 +498,9 @@ class DatabaseManager:
 
         # Migrate interpretation from session-based to course-based (merge items+qa, drop sessions)
         self._migrate_interpretation_to_course(conn)
+
+        # 大模型限流口径由「按模型」改为「按 provider + base_url」：给 llm_providers 补 rpm 列
+        self._migrate_llm_provider_rpm(conn)
 
         # Add prompt_sent column to interpretation_items (legacy; no-op if table already migrated)
         cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='interpretation_items'")
@@ -770,6 +776,20 @@ class DatabaseManager:
             )
             next_order[key] = order + 1
         logger.info("Added sort_order column to course_chapters, backfilled %d rows", len(rows))
+
+    def _migrate_llm_provider_rpm(self, conn: sqlite3.Connection):
+        """Add rpm column to llm_providers for provider-level rate limiting.
+
+        Key is provider + base_url, so one provider shares a single quota across all its models.
+        Legacy per-model "rpm" values inside models_json are no longer read (left as-is).
+        """
+        cursor = conn.cursor()
+        cursor.execute("PRAGMA table_info(llm_providers)")
+        columns = {row[1] for row in cursor.fetchall()}
+        if "rpm" in columns:
+            return
+        cursor.execute("ALTER TABLE llm_providers ADD COLUMN rpm INTEGER NOT NULL DEFAULT 0")
+        logger.info("Added rpm column to llm_providers")
 
     def _migrate_lesson_language_versions(self, conn: sqlite3.Connection):
         """Create lesson_language_versions and backfill existing subtitles/lyrics once.
@@ -2739,7 +2759,8 @@ class DatabaseManager:
         conn = self._get_conn()
         cursor = conn.cursor()
         cursor.execute(
-            "SELECT id, name, base_url, api_key, api_type, models_json, created_at FROM llm_providers ORDER BY created_at"
+            """SELECT id, name, base_url, api_key, api_type, models_json, created_at, rpm
+               FROM llm_providers ORDER BY created_at"""
         )
         rows = cursor.fetchall()
         conn.close()
@@ -2752,6 +2773,7 @@ class DatabaseManager:
                 api_type=r["api_type"],
                 models_json=r["models_json"],
                 created_at=r["created_at"] or "",
+                rpm=r["rpm"] or 0,
             )
             for r in rows
         ]
@@ -2761,7 +2783,8 @@ class DatabaseManager:
         conn = self._get_conn()
         cursor = conn.cursor()
         cursor.execute(
-            "SELECT id, name, base_url, api_key, api_type, models_json, created_at FROM llm_providers WHERE id = ?",
+            """SELECT id, name, base_url, api_key, api_type, models_json, created_at, rpm
+               FROM llm_providers WHERE id = ?""",
             (provider_id,),
         )
         row = cursor.fetchone()
@@ -2776,6 +2799,7 @@ class DatabaseManager:
             api_type=row["api_type"],
             models_json=row["models_json"],
             created_at=row["created_at"] or "",
+            rpm=row["rpm"] or 0,
         )
 
     def add_llm_provider(
@@ -2785,6 +2809,7 @@ class DatabaseManager:
         api_key: str,
         api_type: str,
         models_json: str,
+        rpm: int = 0,
     ) -> LlmProviderRecord:
         """Add an LLM provider. id is generated."""
         uid = str(uuid.uuid4())
@@ -2792,9 +2817,9 @@ class DatabaseManager:
         conn = self._get_conn()
         cursor = conn.cursor()
         cursor.execute(
-            """INSERT INTO llm_providers (id, name, base_url, api_key, api_type, models_json, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (uid, name, base_url, api_key, api_type, models_json, created),
+            """INSERT INTO llm_providers (id, name, base_url, api_key, api_type, models_json, created_at, rpm)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (uid, name, base_url, api_key, api_type, models_json, created, rpm),
         )
         conn.commit()
         conn.close()
@@ -2806,6 +2831,7 @@ class DatabaseManager:
             api_type=api_type,
             models_json=models_json,
             created_at=created,
+            rpm=rpm,
         )
 
     def update_llm_provider(
@@ -2816,12 +2842,14 @@ class DatabaseManager:
         api_key: Optional[str] = None,
         api_type: Optional[str] = None,
         models_json: Optional[str] = None,
+        rpm: Optional[int] = None,
     ) -> bool:
         """Update an LLM provider. Returns True if updated."""
         conn = self._get_conn()
         cursor = conn.cursor()
         cursor.execute(
-            "SELECT id, name, base_url, api_key, api_type, models_json FROM llm_providers WHERE id = ?", (provider_id,)
+            "SELECT id, name, base_url, api_key, api_type, models_json, rpm FROM llm_providers WHERE id = ?",
+            (provider_id,),
         )
         row = cursor.fetchone()
         if not row:
@@ -2832,10 +2860,11 @@ class DatabaseManager:
         api_key = api_key if api_key is not None else row["api_key"]
         api_type = api_type if api_type is not None else row["api_type"]
         models_json = models_json if models_json is not None else row["models_json"]
+        rpm = rpm if rpm is not None else (row["rpm"] or 0)
         cursor.execute(
-            """UPDATE llm_providers SET name = ?, base_url = ?, api_key = ?, api_type = ?, models_json = ?
-               WHERE id = ?""",
-            (name, base_url, api_key, api_type, models_json, provider_id),
+            """UPDATE llm_providers SET name = ?, base_url = ?, api_key = ?, api_type = ?,
+               models_json = ?, rpm = ? WHERE id = ?""",
+            (name, base_url, api_key, api_type, models_json, rpm, provider_id),
         )
         conn.commit()
         conn.close()
