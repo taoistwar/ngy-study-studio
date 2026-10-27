@@ -58,6 +58,9 @@ export default function TtsRecordDetail() {
   const [editDraft, setEditDraft] = useState("");
   const [saving, setSaving] = useState(false);
 
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
+
   const refresh = useCallback(
     async (silent: boolean = false) => {
       if (!recordId) return;
@@ -173,6 +176,10 @@ export default function TtsRecordDetail() {
   const hasUnfinished = record.segments.some((s) => s.status !== "success");
   const canSubmit = hasUnfinished && !hasActiveSegment;
   const canCompose = allSuccess && !record.result_file_id;
+
+  const segmentCount = record.segments.length;
+  const maxPage = Math.max(1, Math.ceil(segmentCount / pageSize));
+  const currentPage = Math.min(page, maxPage);
 
   const columns: ColumnsType<TtsRecordSegment> = [
     {
@@ -415,7 +422,22 @@ export default function TtsRecordDetail() {
           columns={columns}
           dataSource={record.segments}
           scroll={{ x: 900 }}
-          pagination={record.segments.length > 10 ? { pageSize: 10, showSizeChanger: false } : false}
+          pagination={
+            segmentCount > 10
+              ? {
+                  current: currentPage,
+                  pageSize,
+                  total: segmentCount,
+                  showSizeChanger: true,
+                  pageSizeOptions: [10, 20, 50, 100],
+                  showTotal: (value) => `共 ${value} 段`,
+                  onChange: (nextPage, nextPageSize) => {
+                    setPage(nextPageSize !== pageSize ? 1 : nextPage);
+                    setPageSize(nextPageSize);
+                  },
+                }
+              : { pageSize, hideOnSinglePage: true, showSizeChanger: false }
+          }
         />
       </Card>
 
