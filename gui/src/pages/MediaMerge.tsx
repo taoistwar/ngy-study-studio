@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Button, Card, Table, message, Progress, Modal, Input, Select, Checkbox, Space, Tag, Tooltip, Badge } from 'antd'
-import { HolderOutlined, DeleteOutlined, PlusOutlined, PlayCircleOutlined, StopOutlined, SearchOutlined, FileOutlined, FolderOpenOutlined, RightOutlined } from '@ant-design/icons'
+import { ArrowUpOutlined, ArrowDownOutlined, DeleteOutlined, PlusOutlined, PlayCircleOutlined, StopOutlined, SearchOutlined, FileOutlined, FolderOpenOutlined, RightOutlined } from '@ant-design/icons'
 import { fileApi, mergeApi, MergeRequest } from '../services/api'
 import type { FileRecord } from '../types'
 
@@ -29,8 +29,6 @@ export default function MediaMerge() {
   const [filesPage, setFilesPage] = useState(1)
   const [filesLoading, setFilesLoading] = useState(false)
   const [selectedFiles, setSelectedFiles] = useState<SelectedFile[]>([])
-  // 拖动排序时记录被拖动的行下标（null 表示当前没有拖动）
-  const [dragIndex, setDragIndex] = useState<number | null>(null)
   const [loading, setLoading] = useState(false)
   const [mergeTask, setMergeTask] = useState<MergeTask | null>(null)
   const [isMerging, setIsMerging] = useState(false)
@@ -194,13 +192,23 @@ export default function MediaMerge() {
     setSelectedFiles(newFiles.map((f, i) => ({ ...f, order: i })))
   }
 
-  // 拖动排序：把 from 位置的文件插到 to 位置，重新编号
-  const handleReorderFiles = (from: number, to: number) => {
-    if (from === to || from < 0 || to < 0) return
-    if (from >= selectedFiles.length || to >= selectedFiles.length) return
+  // 上移文件
+  const handleMoveUp = (index: number) => {
+    if (index === 0) return
     const newFiles = [...selectedFiles]
-    const [moved] = newFiles.splice(from, 1)
-    newFiles.splice(to, 0, moved)
+    const temp = newFiles[index]
+    newFiles[index] = newFiles[index - 1]
+    newFiles[index - 1] = temp
+    setSelectedFiles(newFiles.map((f, i) => ({ ...f, order: i })))
+  }
+
+  // 下移文件
+  const handleMoveDown = (index: number) => {
+    if (index === selectedFiles.length - 1) return
+    const newFiles = [...selectedFiles]
+    const temp = newFiles[index]
+    newFiles[index] = newFiles[index + 1]
+    newFiles[index + 1] = temp
     setSelectedFiles(newFiles.map((f, i) => ({ ...f, order: i })))
   }
 
@@ -480,20 +488,11 @@ export default function MediaMerge() {
 
   const selectedColumns = [
     {
-      title: (
-        <Tooltip title="拖动行可调整顺序">
-          <span>顺序</span>
-        </Tooltip>
-      ),
+      title: '顺序',
       dataIndex: 'order',
       key: 'order',
-      width: 72,
-      render: (order: number) => (
-        <span className="inline-flex items-center gap-1 text-gray-500">
-          <HolderOutlined />
-          {order + 1}
-        </span>
-      )
+      width: 60,
+      render: (order: number) => order + 1
     },
     {
       title: '文件名',
@@ -526,16 +525,34 @@ export default function MediaMerge() {
     {
       title: '操作',
       key: 'action',
-      width: 70,
+      width: 130,
       render: (_: unknown, _record: SelectedFile, index: number) => (
-        <Tooltip title="移除">
-          <Button 
-            size="small" 
-            danger
-            icon={<DeleteOutlined />}
-            onClick={() => handleRemoveFile(index)}
-          />
-        </Tooltip>
+        <Space>
+          <Tooltip title="上移">
+            <Button 
+              size="small" 
+              icon={<ArrowUpOutlined />}
+              onClick={() => handleMoveUp(index)}
+              disabled={index === 0}
+            />
+          </Tooltip>
+          <Tooltip title="下移">
+            <Button 
+              size="small" 
+              icon={<ArrowDownOutlined />}
+              onClick={() => handleMoveDown(index)}
+              disabled={index === selectedFiles.length - 1}
+            />
+          </Tooltip>
+          <Tooltip title="移除">
+            <Button 
+              size="small" 
+              danger
+              icon={<DeleteOutlined />}
+              onClick={() => handleRemoveFile(index)}
+            />
+          </Tooltip>
+        </Space>
       )
     }
   ]
@@ -701,25 +718,6 @@ export default function MediaMerge() {
               scroll={{ y: 250 }}
               pagination={false}
               locale={{ emptyText: '请从左侧添加文件' }}
-              // 原生 HTML5 拖拽排序：拖动行到目标行位置插入，顺序即合并顺序
-              onRow={(_record, index) => {
-                const rowIndex = index ?? -1
-                return {
-                  draggable: true,
-                  style: {
-                    cursor: 'move',
-                    opacity: dragIndex === rowIndex ? 0.4 : 1,
-                  },
-                  onDragStart: () => setDragIndex(rowIndex),
-                  onDragOver: (e) => e.preventDefault(),
-                  onDrop: (e) => {
-                    e.preventDefault()
-                    if (dragIndex !== null) handleReorderFiles(dragIndex, rowIndex)
-                    setDragIndex(null)
-                  },
-                  onDragEnd: () => setDragIndex(null),
-                }
-              }}
             />
           </Card>
 
