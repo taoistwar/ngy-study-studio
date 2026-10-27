@@ -44,6 +44,7 @@ const KEY_TO_PATH: Record<string, string> = {
   'asr-files': '/files',
   '/voices': '/voices',
   '/voice-preview': '/voice-preview',
+  '/tts-records': '/tts-records',
   'tts-files': '/files',
   '/courses': '/courses',
   '/interpretation': '/interpretation',
@@ -67,16 +68,17 @@ const menuItems: MenuProps['items'] = [
     children: [
       { key: '/courses', icon: <BookOutlined />, label: '课程' },
       { key: '/interpretation', icon: <BulbOutlined />, label: '解读' },
-      {
-        key: 'llm',
-        icon: <RobotOutlined />,
-        label: '大模型',
-        children: [
-          { key: '/llm/providers', icon: <ApiOutlined />, label: '提供方管理' },
-          { key: '/llm/models', icon: <RobotOutlined />, label: '模型管理' },
-        ],
-      },
+
       { key: 'study-files', icon: <FolderOutlined />, label: '文件管理' },
+    ],
+  },
+  {
+    key: 'llm',
+    icon: <RobotOutlined />,
+    label: '大模型',
+    children: [
+      { key: '/llm/providers', icon: <ApiOutlined />, label: '提供方管理' },
+      { key: '/llm/models', icon: <RobotOutlined />, label: '模型管理' },
     ],
   },
   {
@@ -103,6 +105,7 @@ const menuItems: MenuProps['items'] = [
           { key: '/voices', icon: <TeamOutlined />, label: '音色管理' },
           { key: '/voice-preview', icon: <PlayCircleOutlined />, label: '音色预览' },
           { key: '/offline-tts', icon: <AudioOutlined />, label: '离线合成' },
+          { key: '/tts-records', icon: <HistoryOutlined />, label: '合成记录' },
         ],
       },
       { key: 'audio-merge', icon: <MergeCellsOutlined />, label: '媒体合并' },
@@ -124,24 +127,24 @@ const MENU_TREE = menuItems as MenuNode[]
 
 /** 菜单 key -> 中文名，用于面包屑 */
 const MENU_LABELS: Record<string, string> = {}
-;(function collectLabels(nodes: MenuNode[]) {
-  nodes.forEach((node) => {
-    const key = String(node.key)
-    if (typeof node.label === 'string') MENU_LABELS[key] = node.label
-    if (node.children) collectLabels(node.children)
-  })
-})(MENU_TREE)
+  ; (function collectLabels(nodes: MenuNode[]) {
+    nodes.forEach((node) => {
+      const key = String(node.key)
+      if (typeof node.label === 'string') MENU_LABELS[key] = node.label
+      if (node.children) collectLabels(node.children)
+    })
+  })(MENU_TREE)
 
 /** Path -> 菜单中真实存在的 key（同一路径有多个入口时取菜单树里第一个） */
 const PATH_TO_KEY: Record<string, string> = {}
-;(function collectPathKeys(nodes: MenuNode[]) {
-  nodes.forEach((node) => {
-    const key = String(node.key)
-    const path = KEY_TO_PATH[key]
-    if (path && !node.children && PATH_TO_KEY[path] == null) PATH_TO_KEY[path] = key
-    if (node.children) collectPathKeys(node.children)
-  })
-})(MENU_TREE)
+  ; (function collectPathKeys(nodes: MenuNode[]) {
+    nodes.forEach((node) => {
+      const key = String(node.key)
+      const path = KEY_TO_PATH[key]
+      if (path && !node.children && PATH_TO_KEY[path] == null) PATH_TO_KEY[path] = key
+      if (node.children) collectPathKeys(node.children)
+    })
+  })(MENU_TREE)
 
 // /files 有多个入口，统一高亮「媒体处理 > 文件管理」
 PATH_TO_KEY['/files'] = 'audio-files'
@@ -163,6 +166,7 @@ function findKeyPath(nodes: MenuNode[], target: string, trail: string[] = []): s
 
 function resolveSelectedKey(pathname: string): string {
   if (PATH_TO_KEY[pathname]) return PATH_TO_KEY[pathname]
+  if (pathname.startsWith('/tts-records')) return PATH_TO_KEY['/tts-records']
   if (pathname.startsWith('/files')) return PATH_TO_KEY['/files']
   if (pathname.startsWith('/merge')) return PATH_TO_KEY['/merge']
   if (pathname.startsWith('/courses') || pathname.startsWith('/study')) {
@@ -191,6 +195,7 @@ const PAGE_META: Array<{ match: string; title: string; subtitle?: string }> = [
   { match: '/voices', title: '音色管理', subtitle: '音色与参考音频' },
   { match: '/voice-preview', title: '音色预览', subtitle: '试听合成效果' },
   { match: '/offline-tts', title: '离线合成', subtitle: '文本转语音' },
+  { match: '/tts-records', title: '合成记录', subtitle: '合成任务进度与片段编辑' },
   { match: '/offline-tasks', title: '离线任务', subtitle: '排队、进度与日志' },
   { match: '/help', title: '帮助中心', subtitle: '使用说明与常见问题' },
   { match: '/about', title: '关于', subtitle: '作者与项目信息' },

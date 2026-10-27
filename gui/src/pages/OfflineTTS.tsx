@@ -27,9 +27,15 @@ import {
   FileOutlined,
 } from "@ant-design/icons";
 import type { ColumnsType } from "antd/es/table";
-import { ttsApi, fileApi, type Folder, type TTSVoice, type TTSTaskProgress } from "@/services/api";
+import {
+  ttsApi,
+  ttsRecordApi,
+  fileApi,
+  type Folder,
+  type TTSVoice,
+  type TTSTaskProgress,
+} from "@/services/api";
 import { languageLabel, useLanguages } from "@/services/languages";
-import TtsSegmentList, { type TtsSegmentItem } from "@/components/tts/TtsSegmentList";
 import type { FileRecord } from "@/types";
 
 const { Title, Paragraph, Text } = Typography;
@@ -74,9 +80,6 @@ interface StoredTTSState {
   folderId: string | null;
   parentId: string | null;
   parentFile: FileRecord | null;
-  /** 长文本分段合成：分段文本与各段音频（多分钟的任务，刷新后仍能继续拼接） */
-  segments?: TtsSegmentItem[];
-  segmentsStale?: boolean;
 }
 
 function loadStoredState(): Partial<StoredTTSState> | null {
@@ -129,11 +132,9 @@ export default function OfflineTTS() {
   const [result, setResult] = useState<FileRecord | null>(null);
   const [error, setError] = useState<string>("");
   const [taskProgress, setTaskProgress] = useState<TTSTaskProgress | null>(null);
-
-  // 长文本分段合成：文本会被后端按 ~100 字切段，页面逐段列出并逐段合成/试听
-  const [segments, setSegments] = useState<TtsSegmentItem[]>([]);
-  const [segmentsStale, setSegmentsStale] = useState(false);
-  const [composing, setComposing] = useState(false);
+  // 单句合成提交后留在本页（便于连续提交多篇），用这个状态给出「查看进度」入口
+  const [submitting, setSubmitting] = useState(false);
+  const [submittedRecord, setSubmittedRecord] = useState<{ id: string; total: number } | null>(null);
 
   const [folderModalVisible, setFolderModalVisible] = useState(false);
   const [parentModalVisible, setParentModalVisible] = useState(false);
@@ -190,8 +191,6 @@ export default function OfflineTTS() {
     if (stored.folderId != null) setFolderId(stored.folderId);
     if (stored.parentId != null) setParentId(stored.parentId);
     if (stored.parentFile != null) setParentFile(stored.parentFile);
-    if (stored.segments != null) setSegments(stored.segments);
-    if (stored.segmentsStale != null) setSegmentsStale(stored.segmentsStale);
   }, []);
 
   // 有结果或错误时写入 sessionStorage，便于回退后恢复
@@ -209,8 +208,6 @@ export default function OfflineTTS() {
         folderId,
         parentId,
         parentFile,
-        segments,
-        segmentsStale,
       });
     } else if (status === "error") {
       saveStoredState({
@@ -225,8 +222,6 @@ export default function OfflineTTS() {
         folderId,
         parentId,
         parentFile,
-        segments,
-        segmentsStale,
       });
     }
   }, [
@@ -241,8 +236,6 @@ export default function OfflineTTS() {
     folderId,
     parentId,
     parentFile,
-    segments,
-    segmentsStale,
   ]);
 
   useEffect(() => {
@@ -437,66 +430,10 @@ export default function OfflineTTS() {
     },
   ];
 
-  const patchSegment = (index: number, patch: Partial<TtsSegmentItem>) => {
-    setSegments((prev) => prev.map((s) => (s.index === index ? { ...s, ...patch } : s)));
-  };
-
-  /** 合成单个片段；batch 传入时把「第几段/共几段」与总体进度透出到页面进度条 */
-  const generateOneSegment = async (
-    index: number,
-    segText: string,
-    batch?: { total: number; startedAt: number }
-  ): Promise<FileRecord> => {
-    patchSegment(index, { status: "loading", error: undefined, progress: 0, message: "等待开始…", elapsed: 0 });
-    try {
-      const file = await ttsApi.generate(
-        {
-          text: segText,
-          voice_id: voiceId,
-          language,
-          speed,
-          folder_id: folderId || undefined,
-          segment_index: index,
-        },
-        (p) => {
-          patchSegment(index, { progress: p.progress, message: p.message, elapsed: p.elapsed });
-          if (batch) {
-            setTaskProgress({
-              ...p,
-              total: batch.total,
-              done: index,
-              progress: ((index + p.progress / 100) / batch.total) * 100,
-              message: `正在合成第 ${index + 1}/${batch.total} 段…`,
-              elapsed: Math.round((Date.now() - batch.startedAt) / 1000),
-            });
-          }
-        }
-      );
-      patchSegment(index, { status: "success", file, progress: 100, message: "已完成" });
-      return file;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "片段合成失败";
-      patchSegment(index, { status: "error", error: msg, message: undefined });
-      throw new Error(`第 ${index + 1} 段合成失败：${msg}`);
-    }
-  };
-
-  /** 把各段音频按顺序拼成整段（手工触发） */
-  const composeSegments = async (fileIds: string[]): Promise<FileRecord> => {
-    setComposing(true);
-    try {
-      const fileRecord = await ttsApi.compose({
-        file_ids: fileIds,
-        folder_id: folderId || undefined,
-        parent_id: linkAsChild ? parentId || undefined : undefined,
-      });
-      setSegmentsStale(false);
-      return fileRecord;
-    } finally {
-      setComposing(false);
-    }
-  };
-
+  /**
+   * 提交离线合成：后端创建「合成记录」并按 ~100 字拆成片段任务排队执行。
+   * 页面不等待合成完成，直接跳到记录详情，刷新/重启后仍能继续看进度。
+   */
   const handleGenerate = async () => {
     const trimmed = text.trim();
     if (!trimmed) {
@@ -510,70 +447,30 @@ export default function OfflineTTS() {
       return;
     }
 
-    setStatus("loading");
-    setResult(null);
+    setSubmitting(true);
     setError("");
-    setTaskProgress(null);
-    setSegments([]);
-    setSegmentsStale(false);
-
+    setSubmittedRecord(null);
     try {
-      // 先按后端的同一套规则取回分段，页面下方列出每段文本，逐段合成后即可试听
-      const split = await ttsApi.splitText(trimmed);
-      const items: TtsSegmentItem[] = split.chunks.map((c) => ({
-        index: c.index,
-        text: c.text,
-        chars: c.chars,
-        status: "pending",
-        file: null,
-      }));
-      setSegments(items);
-
-      const batch = { total: items.length, startedAt: Date.now() };
-      const fileIds: string[] = [];
-      for (const seg of items) {
-        const file = await generateOneSegment(seg.index, seg.text, batch);
-        fileIds.push(file.id);
-      }
-
-      // 全部片段完成后自动拼成整段，保持「点一次得到整段音频」的旧行为
-      setTaskProgress(null);
-      const fileRecord = await composeSegments(fileIds);
-      setResult(fileRecord);
-      setStatus("success");
+      const record = await ttsRecordApi.create({
+        text: trimmed,
+        voice_id: voiceId,
+        language,
+        speed,
+        folder_id: folderId || undefined,
+        parent_id: linkAsChild ? parentId || undefined : undefined,
+        link_as_child: linkAsChild,
+      });
+      setSubmittedRecord({ id: record.id, total: record.total });
+      setText("");
+      setStatus("idle");
+      message.success(`已提交合成任务（共 ${record.total} 段），片段会排队合成`);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "语音合成失败";
+      const msg = err instanceof Error ? err.message : "提交合成任务失败";
       setError(msg);
       setStatus("error");
-    }
-  };
-
-  /** 单段重新生成：该段音频更新后，整段音频作废，等用户手工重新合成 */
-  const handleRegenerateSegment = async (index: number) => {
-    const seg = segments.find((s) => s.index === index);
-    if (!seg) return;
-    try {
-      await generateOneSegment(index, seg.text);
-      setSegmentsStale(true);
-      message.success(`第 ${index + 1} 段已重新生成，可点「合成整段音频」更新整段`);
-    } catch (err) {
-      message.error(err instanceof Error ? err.message : "片段合成失败");
-    }
-  };
-
-  const handleComposeAll = async () => {
-    const fileIds = segments.map((s) => s.file?.id).filter((id): id is string => !!id);
-    if (fileIds.length === 0 || fileIds.length !== segments.length) {
-      message.error("还有片段未合成，无法合成整段音频");
-      return;
-    }
-    try {
-      const fileRecord = await composeSegments(fileIds);
-      setResult(fileRecord);
-      setStatus("success");
-      message.success("已重新合成整段音频");
-    } catch (err) {
-      message.error(err instanceof Error ? err.message : "合成整段音频失败");
+      message.error(msg);
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -582,8 +479,6 @@ export default function OfflineTTS() {
     setStatus("idle");
     setResult(null);
     setError("");
-    setSegments([]);
-    setSegmentsStale(false);
     setTaskProgress(null);
   };
 
@@ -824,23 +719,46 @@ export default function OfflineTTS() {
                   )}
                 </div>
 
-                <div className="flex gap-2 mt-4">
+                <div className="flex flex-wrap items-center gap-2 mt-4">
                   <Button
                     type="primary"
                     size="large"
                     icon={<CustomerServiceOutlined />}
-                    loading={status === "loading"}
+                    loading={submitting}
                     onClick={handleGenerate}
-                    disabled={status === "loading"}
+                    disabled={submitting}
                   >
                     生成语音
                   </Button>
-                  {(status === "success" || status === "error") && (
-                    <Button size="large" onClick={handleReset}>
-                      重新生成
-                    </Button>
-                  )}
+                  <Button size="large" onClick={() => navigate("/tts-records")}>
+                    合成记录
+                  </Button>
                 </div>
+                <div className="text-gray-400 text-xs mt-2">
+                  提交后按约 100 字拆成多个片段任务排队合成。可在「合成记录」页查看进度、重做单段或重新拼接，
+                  刷新页面或重启服务都不会丢。
+                </div>
+                {status === "error" && error && (
+                  <Alert type="error" showIcon message={error} className="mt-3" />
+                )}
+                {submittedRecord && (
+                  <Alert
+                    type="success"
+                    showIcon
+                    className="mt-3"
+                    message={`已提交合成任务（共 ${submittedRecord.total} 段）`}
+                    description="片段会按顺序排队合成，全部完成后自动拼成整段音频。可以继续提交下一篇，任务会排队执行。"
+                    action={
+                      <Button
+                        size="small"
+                        type="primary"
+                        onClick={() => navigate(`/tts-records/${submittedRecord.id}`)}
+                      >
+                        查看进度
+                      </Button>
+                    }
+                  />
+                )}
               </Card>
             ),
           },
@@ -950,6 +868,8 @@ export default function OfflineTTS() {
         ]}
       />
 
+      {/* 单句合成已改为「合成记录 + 片段任务」，进度在合成记录页看，这里只展示配音结果 */}
+      {activeTab === "dub" && (
       <Card title="生成结果">
         <Spin spinning={status === "loading"} tip="正在合成语音，请稍候...">
           <div className="min-h-[200px]">
@@ -988,15 +908,6 @@ export default function OfflineTTS() {
                   showIcon
                   className="mb-4"
                 />
-                {segmentsStale && (
-                  <Alert
-                    message="片段已重新生成，当前整段音频是旧的"
-                    description="请在下方「文本分段」里点「合成整段音频」更新。"
-                    type="warning"
-                    showIcon
-                    className="mb-4"
-                  />
-                )}
                 <div className="mb-4">
                   <Text strong className="block mb-2">
                     生成文件: {result.original_filename}
@@ -1054,17 +965,6 @@ export default function OfflineTTS() {
           </div>
         </Spin>
       </Card>
-
-      {segments.length > 0 && (
-        <TtsSegmentList
-          segments={segments}
-          stale={segmentsStale}
-          composing={composing}
-          busy={status === "loading"}
-          onRegenerate={handleRegenerateSegment}
-          onCompose={handleComposeAll}
-          streamUrl={fileApi.getStreamUrl}
-        />
       )}
 
       <Modal

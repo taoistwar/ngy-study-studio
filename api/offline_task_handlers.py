@@ -60,6 +60,13 @@ def _handle_tts_generate(state: dict, payload: dict) -> None:
     )
 
 
+def _handle_tts_synthesis_segment(state: dict, payload: dict) -> None:
+    """合成离线合成记录中的一个片段，并把进度写回记录。"""
+    from api.router.tts import _run_synthesis_segment_job
+
+    _run_synthesis_segment_job(state, payload)
+
+
 def _handle_tts_dub(state: dict, payload: dict) -> None:
     from api.router.tts import _run_dub_job
 
@@ -200,6 +207,7 @@ HANDLERS: Dict[str, Callable[[dict, dict], None]] = {
     "asr_offline": _handle_asr_offline,
     "asr_realtime": _handle_asr_realtime,
     "tts_generate": _handle_tts_generate,
+    "tts_synthesis_segment": _handle_tts_synthesis_segment,
     "tts_dub": _handle_tts_dub,
     "tts_preview": _handle_tts_preview,
     "lesson_subtitle": _handle_lesson_subtitle,

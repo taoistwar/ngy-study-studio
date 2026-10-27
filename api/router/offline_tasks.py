@@ -21,6 +21,7 @@ TASK_TYPE_LABELS = {
     "asr_offline": "离线识别",
     "asr_realtime": "录音识别",
     "tts_generate": "离线合成",
+    "tts_synthesis_segment": "合成片段",
     "tts_dub": "配音合成",
     "tts_preview": "音色预览生成",
     "lesson_subtitle": "课节字幕生成",

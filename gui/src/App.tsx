@@ -7,6 +7,8 @@ import ChildFileDetail from './pages/ChildFileDetail'
 import HelpCenter from './pages/HelpCenter'
 import OfflineASR from './pages/OfflineASR'
 import OfflineTTS from './pages/OfflineTTS'
+import TtsRecords from './pages/TtsRecords'
+import TtsRecordDetail from './pages/TtsRecordDetail'
 import OfflineTasks from './pages/OfflineTasks'
 import Realtime from './pages/Realtime'
 import StreamingAsr from './pages/StreamingAsr'
@@ -41,6 +43,8 @@ export default function App() {
         <Route path="/offline" element={<OfflineASR />} />
         <Route path="/offline-tasks" element={<OfflineTasks />} />
         <Route path="/offline-tts" element={<OfflineTTS />} />
+        <Route path="/tts-records" element={<TtsRecords />} />
+        <Route path="/tts-records/:recordId" element={<TtsRecordDetail />} />
         <Route path="/voices" element={<VoiceManagement />} />
         <Route path="/voice-preview" element={<VoicePreview />} />
         <Route path="/llm" element={<Navigate to="/llm/providers" replace />} />

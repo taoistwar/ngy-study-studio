@@ -53,6 +53,7 @@ const TYPE_OPTIONS = [
   { value: "asr_offline", label: "离线识别" },
   { value: "asr_realtime", label: "录音识别" },
   { value: "tts_generate", label: "离线合成" },
+  { value: "tts_synthesis_segment", label: "合成片段" },
   { value: "tts_dub", label: "配音合成" },
   { value: "tts_preview", label: "音色预览生成" },
   { value: "lesson_subtitle", label: "课节字幕生成" },
