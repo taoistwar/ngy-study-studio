@@ -12,7 +12,7 @@ from pydantic import BaseModel
 from api.db.file_manager import get_db
 from api.languages import to_tts_name
 from api.offline_task_manager import TaskCancelled, enqueue_task, wake_worker
-from api.tts.dub import concat_wav_files
+from api.tts.dub import concat_wav_files, mix_timeline_files
 from api.tts.model import split_text_for_tts
 
 from .common import _is_synth_segment, _resolve_speed, _save_tts_audio
@@ -50,13 +50,24 @@ class TTSSynthesisUpdateRequest(BaseModel):
 _compose_lock = threading.Lock()
 
 
+def _is_dub_record(record: dict) -> bool:
+    """配音记录：片段是字幕/歌词的一行，整段音频按起始时间混音而不是首尾拼接。"""
+    return (record.get("kind") or "text") == "dub"
+
+
+def _segment_unit(record: dict) -> str:
+    """片段计量单位：配音按行，文本合成按段。"""
+    return "行" if _is_dub_record(record) else "段"
+
+
 def _enqueue_record_segment(db, record: dict, position: int, priority: int = 0) -> dict:
     """为记录的第 position 段提交一个离线合成任务，并把 task_id 写回片段。"""
     segments = list(record["segments"])
     segment = dict(segments[position])
     # 任务标题带上合成记录名称，离线任务页才能看出片段属于哪条记录
     record_title = " ".join((record.get("title") or "").split())[:20]
-    label = f"合成片段 {position + 1}/{len(segments)}"
+    prefix = "配音片段" if _is_dub_record(record) else "合成片段"
+    label = f"{prefix} {position + 1}/{len(segments)}"
     if record_title:
         label = f"{record_title} · {label}"
     task = enqueue_task(
@@ -92,27 +103,46 @@ def _update_record_segment(record_id: str, position: int, **patch) -> Optional[d
 
 
 def _compose_record_audio(db, record: dict) -> dict:
-    """把记录里所有已合成的片段按顺序拼成整段音频，并把片段登记为其子文件。"""
+    """把记录里所有已合成的片段合成整段音频，并把片段登记为其子文件。
+
+    文本合成记录按顺序首尾拼接；字幕/歌词配音记录按每行起始时间混到同一条时间轴上。
+    """
+    unit = _segment_unit(record)
     segments = sorted(record["segments"], key=lambda s: s.get("index") or 0)
-    paths = []
+    pieces = []
     for seg in segments:
         file_id = seg.get("file_id")
         file_record = db.get_file(file_id) if file_id else None
         position = (seg.get("index") or 0) + 1
         if not file_record:
-            raise HTTPException(status_code=400, detail=f"第 {position} 段音频不存在，无法拼接")
+            raise HTTPException(status_code=400, detail=f"第 {position} {unit}音频不存在，无法拼接")
         full_path = db.get_full_file_path(file_record.file_path)
         if not full_path.exists():
-            raise HTTPException(status_code=400, detail=f"第 {position} 段音频文件已丢失，无法拼接")
-        paths.append(full_path)
+            raise HTTPException(status_code=400, detail=f"第 {position} {unit}音频文件已丢失，无法拼接")
+        pieces.append((seg, full_path))
 
-    wav_bytes, _ = concat_wav_files(paths)
+    if _is_dub_record(record):
+        wav_bytes, _ = mix_timeline_files(
+            [(float(seg.get("start") or 0.0), path) for seg, path in pieces]
+        )
+    else:
+        wav_bytes, _ = concat_wav_files([path for _seg, path in pieces])
     safe_title = re.sub(r'[\\/:*?"<>|\s]+', "_", record.get("title") or "").strip("_")[:24]
     filename = (
         f"{safe_title}_{uuid.uuid4().hex[:6]}.wav"
         if safe_title
         else f"tts_{uuid.uuid4().hex[:12]}.wav"
     )
+    metadata = {
+        "tts_voice_id": record.get("voice_id"),
+        "tts_speed": record.get("speed"),
+        "tts_record_id": record["id"],
+        "tts_record_kind": record.get("kind") or "text",
+        "tts_composed_from": [s.get("file_id") for s in segments],
+        "tts_segment_count": len(pieces),
+    }
+    if _is_dub_record(record):
+        metadata["dubbing_source_file_id"] = record.get("source_file_id")
     composed = _save_tts_audio(
         db,
         wav_bytes,
@@ -120,13 +150,7 @@ def _compose_record_audio(db, record: dict) -> dict:
         file_category="child" if (record.get("link_as_child") and record.get("parent_id")) else "raw",
         folder_id=record.get("folder_id"),
         ref_id=record.get("parent_id") if record.get("link_as_child") else None,
-        metadata={
-            "tts_voice_id": record.get("voice_id"),
-            "tts_speed": record.get("speed"),
-            "tts_record_id": record["id"],
-            "tts_composed_from": [s.get("file_id") for s in segments],
-            "tts_segment_count": len(paths),
-        },
+        metadata=metadata,
     )
     for seg in segments:
         file_record = db.get_file(seg.get("file_id")) if seg.get("file_id") else None
@@ -190,6 +214,7 @@ def _refresh_record_summary(record_id: str, auto_compose: bool = False) -> Optio
         return None
 
     segments = record["segments"]
+    unit = _segment_unit(record)
     total = len(segments)
     done = sum(1 for s in segments if s.get("status") == "success")
     unfinished = [s for s in segments if s.get("status") in ("pending", "processing")]
@@ -209,7 +234,7 @@ def _refresh_record_summary(record_id: str, auto_compose: bool = False) -> Optio
                 composed_record = _compose_record_once(record_id)
                 fields["result_file_id"] = composed_record.get("result_file_id")
                 fields["status"] = "completed"
-                fields["message"] = f"已合成 {total} 段并拼接成整段音频"
+                fields["message"] = f"已合成 {total} {unit}并拼接成整段音频"
                 fields["error"] = None
             except HTTPException as e:
                 logger.warning("Compose synthesis record failed: %s", e.detail)
@@ -224,19 +249,19 @@ def _refresh_record_summary(record_id: str, auto_compose: bool = False) -> Optio
         else:
             fields["status"] = "completed"
             fields["message"] = (
-                f"已合成 {total} 段"
+                f"已合成 {total} {unit}"
                 if record.get("result_file_id")
-                else f"已合成 {total} 段，可拼接整段音频"
+                else f"已合成 {total} {unit}，可拼接整段音频"
             )
             fields["error"] = None
     elif queued:
         fields["status"] = "processing"
-        tail = f"，另有 {len(waiting)} 段待提交" if waiting else ""
-        fields["message"] = f"已完成 {done}/{total} 段，剩余 {len(queued)} 段等待合成{tail}"
+        tail = f"，另有 {len(waiting)} {unit}待提交" if waiting else ""
+        fields["message"] = f"已完成 {done}/{total} {unit}，剩余 {len(queued)} {unit}等待合成{tail}"
         fields["error"] = None
     elif waiting:
         fields["status"] = "pending"
-        fields["message"] = f"已完成 {done}/{total} 段，还有 {len(waiting)} 段待提交合成"
+        fields["message"] = f"已完成 {done}/{total} {unit}，还有 {len(waiting)} {unit}待提交合成"
         fields["error"] = None
     elif failed:
         if record.get("status") == "canceled":
@@ -245,9 +270,10 @@ def _refresh_record_summary(record_id: str, auto_compose: bool = False) -> Optio
             fields["error"] = None
         else:
             fields["status"] = "partial" if done else "failed"
-            fields["message"] = f"已完成 {done}/{total} 段，{len(failed)} 段未完成"
+            fields["message"] = f"已完成 {done}/{total} {unit}，{len(failed)} {unit}未完成"
             fields["error"] = "；".join(
-                f"第 {(s.get('index') or 0) + 1} 段：{s.get('error') or '已取消'}" for s in failed[:5]
+                f"第 {(s.get('index') or 0) + 1} {unit}：{s.get('error') or '已取消'}"
+                for s in failed[:5]
             )
     else:
         fields["status"] = "pending"
@@ -410,6 +436,7 @@ async def update_synthesis_record(record_id: str, req: TTSSynthesisUpdateRequest
         fields["title"] = req.title.strip() or record["title"]
 
     if req.segments:
+        unit = _segment_unit(record)
         segments = list(record["segments"])
         text_changed = False
         for item in req.segments:
@@ -417,7 +444,7 @@ async def update_synthesis_record(record_id: str, req: TTSSynthesisUpdateRequest
                 raise HTTPException(status_code=400, detail=f"片段序号超出范围: {item.index}")
             new_text = (item.text or "").strip()
             if not new_text:
-                raise HTTPException(status_code=400, detail=f"第 {item.index + 1} 段文本不能为空")
+                raise HTTPException(status_code=400, detail=f"第 {item.index + 1} {unit}文本不能为空")
             segment = dict(segments[item.index])
             if new_text != segment.get("text"):
                 text_changed = True

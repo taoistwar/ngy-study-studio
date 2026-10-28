@@ -67,21 +67,6 @@ def _handle_tts_synthesis_segment(state: dict, payload: dict) -> None:
     _run_synthesis_segment_job(state, payload)
 
 
-def _handle_tts_dub(state: dict, payload: dict) -> None:
-    from api.router.tts import _run_dub_job
-
-    _run_dub_job(
-        state,
-        [tuple(x) for x in payload.get("lines") or []],
-        payload["voice_id"],
-        to_tts_name(payload.get("language")),
-        float(payload.get("speed") or 1.0),
-        payload["output_filename"],
-        payload["source_file_id"],
-        payload.get("folder_id"),
-    )
-
-
 def _handle_tts_preview(state: dict, payload: dict) -> None:
     from api.router.tts import _run_preview_job
 
@@ -208,7 +193,6 @@ HANDLERS: Dict[str, Callable[[dict, dict], None]] = {
     "asr_realtime": _handle_asr_realtime,
     "tts_generate": _handle_tts_generate,
     "tts_synthesis_segment": _handle_tts_synthesis_segment,
-    "tts_dub": _handle_tts_dub,
     "tts_preview": _handle_tts_preview,
     "lesson_subtitle": _handle_lesson_subtitle,
     "lesson_convert": _handle_lesson_convert,

@@ -43,6 +43,14 @@ const POLL_INTERVAL_MS = 2000;
 const isSegmentActive = (segment: TtsRecordSegment) =>
   segment.status === "pending" || segment.status === "processing";
 
+/** 配音片段在源字幕/歌词里的起始时间 → mm:ss.S */
+const formatStart = (seconds?: number | null) => {
+  if (seconds == null) return "-";
+  const mins = Math.floor(seconds / 60);
+  const secs = seconds % 60;
+  return `${mins}:${secs.toFixed(1).padStart(4, "0")}`;
+};
+
 export default function TtsRecordDetail() {
   const { recordId } = useParams<{ recordId: string }>();
   const navigate = useNavigate();
@@ -144,7 +152,7 @@ export default function TtsRecordDetail() {
       });
       setRecord(detail);
       setEditTarget(null);
-      message.success(`第 ${editTarget.index + 1} 段已保存，需要重新提交合成`);
+      message.success("片段已保存，需要重新提交合成");
     } catch (error) {
       message.error((error as Error).message);
     } finally {
@@ -172,6 +180,8 @@ export default function TtsRecordDetail() {
   }
 
   const statusMeta = RECORD_STATUS_META[record.status] ?? { label: record.status, color: "default" };
+  const isDub = record.kind === "dub";
+  const unit = isDub ? "行" : "段";
   const allSuccess = record.segments.length > 0 && record.segments.every((s) => s.status === "success");
   const hasUnfinished = record.segments.some((s) => s.status !== "success");
   const canSubmit = hasUnfinished && !hasActiveSegment;
@@ -187,8 +197,23 @@ export default function TtsRecordDetail() {
       dataIndex: "index",
       key: "index",
       width: 84,
-      render: (_value, segment) => <Tag color="blue">第 {segment.index + 1} 段</Tag>,
+      render: (_value, segment) => (
+        <Tag color="blue">
+          第 {segment.index + 1} {unit}
+        </Tag>
+      ),
     },
+    ...(isDub
+      ? [
+          {
+            title: "时间轴",
+            dataIndex: "start",
+            key: "start",
+            width: 90,
+            render: (_value: unknown, segment: TtsRecordSegment) => formatStart(segment.start),
+          } as ColumnsType<TtsRecordSegment>[number],
+        ]
+      : []),
     {
       title: "状态",
       dataIndex: "status",
@@ -259,7 +284,7 @@ export default function TtsRecordDetail() {
               runAction(
                 `segment-${segment.index}`,
                 () => ttsRecordApi.regenerateSegment(record.id, segment.index),
-                `第 ${segment.index + 1} 段已重新提交合成`
+                `第 ${segment.index + 1} ${unit}已重新提交合成`
               )
             }
           >
@@ -280,6 +305,7 @@ export default function TtsRecordDetail() {
           {record.title || "合成记录"}
         </Title>
         <Tag color={statusMeta.color}>{statusMeta.label}</Tag>
+        <Tag color={isDub ? "purple" : "blue"}>{isDub ? "字幕/歌词配音" : "单句合成"}</Tag>
         <Button icon={<EditOutlined />} onClick={openTitleEditor}>
           改标题
         </Button>
@@ -305,7 +331,7 @@ export default function TtsRecordDetail() {
             }
           />
           <Text type="secondary" className="text-sm">
-            已完成 {record.done}/{record.total} 段 · {record.message}
+            已完成 {record.done}/{record.total} {unit} · {record.message}
           </Text>
         </div>
 
@@ -313,7 +339,25 @@ export default function TtsRecordDetail() {
           <Descriptions.Item label="音色">{record.voice_name || record.voice_id || "-"}</Descriptions.Item>
           <Descriptions.Item label="语言">{record.language || "-"}</Descriptions.Item>
           <Descriptions.Item label="语速">{Number(record.speed ?? 1).toFixed(2)}x</Descriptions.Item>
-          <Descriptions.Item label="片段数">{record.total} 段</Descriptions.Item>
+          <Descriptions.Item label={isDub ? "配音行数" : "片段数"}>
+            {record.total} {unit}
+          </Descriptions.Item>
+          {isDub && (
+            <Descriptions.Item label="源文件">
+              {record.source_file_id ? (
+                <Button
+                  type="link"
+                  size="small"
+                  className="!p-0"
+                  onClick={() => navigate(`/files/${record.source_file_id}`)}
+                >
+                  查看字幕/歌词文件
+                </Button>
+              ) : (
+                "-"
+              )}
+            </Descriptions.Item>
+          )}
           <Descriptions.Item label="创建时间">
             {record.created_at ? new Date(record.created_at).toLocaleString() : "-"}
           </Descriptions.Item>
@@ -340,9 +384,15 @@ export default function TtsRecordDetail() {
               type="primary"
               icon={<SoundOutlined />}
               loading={actionKey === "compose"}
-              onClick={() => runAction("compose", () => ttsRecordApi.compose(record.id), "已拼接成整段音频")}
+              onClick={() =>
+                runAction(
+                  "compose",
+                  () => ttsRecordApi.compose(record.id),
+                  isDub ? "已按时间轴生成配音音频" : "已拼接成整段音频"
+                )
+              }
             >
-              拼接整段音频
+              {isDub ? "生成配音音频" : "拼接整段音频"}
             </Button>
           )}
           {isActive && (
@@ -377,7 +427,7 @@ export default function TtsRecordDetail() {
         </Space>
       </Card>
 
-      <Card title="整段音频" className="mb-4">
+      <Card title={isDub ? "整段配音音频" : "整段音频"} className="mb-4">
         {record.result_file_id ? (
           <div>
             <audio controls src={fileApi.getStreamUrl(record.result_file_id)} className="w-full max-w-xl" />
@@ -408,14 +458,16 @@ export default function TtsRecordDetail() {
             image={Empty.PRESENTED_IMAGE_SIMPLE}
             description={
               allSuccess
-                ? "片段已全部合成，点上方「拼接整段音频」生成整段音频"
-                : "全部片段合成完成后会自动拼接成整段音频"
+                ? `片段已全部合成，点上方「${isDub ? "生成配音音频" : "拼接整段音频"}」生成整段音频`
+                : isDub
+                  ? "全部行合成完成后会自动按时间轴混成整段配音"
+                  : "全部片段合成完成后会自动拼接成整段音频"
             }
           />
         )}
       </Card>
 
-      <Card title={`片段（${record.done}/${record.total} 已合成）`}>
+      <Card title={`${isDub ? "配音行" : "片段"}（${record.done}/${record.total} 已合成）`}>
         <Table<TtsRecordSegment>
           rowKey="index"
           size="small"
@@ -459,7 +511,7 @@ export default function TtsRecordDetail() {
       </Modal>
 
       <Modal
-        title={editTarget ? `编辑第 ${editTarget.index + 1} 段文本` : "编辑片段文本"}
+        title={editTarget ? `编辑第 ${editTarget.index + 1} ${unit}文本` : "编辑片段文本"}
         open={!!editTarget}
         onOk={saveSegmentText}
         onCancel={() => setEditTarget(null)}

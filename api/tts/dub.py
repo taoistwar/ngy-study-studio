@@ -111,6 +111,25 @@ def mix_timeline(
     return out.read(), target_sr
 
 
+def mix_timeline_files(
+    segments: Sequence[Tuple[float, "Path | str"]],
+    target_sr: int = None,
+) -> Tuple[bytes, int]:
+    """Mix wav files onto a timeline by start time.
+
+    配音记录的各行音频已各自落盘，拼接整段时按 (起始秒, 文件路径) 直接混音，
+    每行仍按自己的起始时间对齐，不受前面各行实际语速影响。
+    """
+    items = []
+    for start_sec, path in segments:
+        wav_path = Path(path)
+        if not wav_path.exists():
+            raise FileNotFoundError(f"音频文件不存在: {wav_path}")
+        sr = int(sf.info(str(wav_path)).samplerate)
+        items.append((float(start_sec), wav_path.read_bytes(), sr))
+    return mix_timeline(items, target_sr)
+
+
 def concat_wav_files(paths: Sequence[Path | str]) -> Tuple[bytes, int]:
     """
     把多个 wav 文件按给定顺序首尾拼接成一条音频。

@@ -1,6 +1,5 @@
 """TTS 路由共享逻辑：语速校验、GPU 排队、保存音频、单段合成。"""
 
-import logging
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -18,8 +17,6 @@ from api.tts.model import (
     generate_speech_design,
     inference_busy,
 )
-
-logger = logging.getLogger(__name__)
 
 
 def _resolve_speed(speed: Optional[float]) -> float:

@@ -106,11 +106,14 @@ export default function TtsRecords() {
       ellipsis: true,
       render: (_value: string, record) => (
         <div className="min-w-0">
-          <Text strong className="block truncate">
-            {record.title || "（无标题）"}
-          </Text>
+          <div className="flex items-center gap-2 min-w-0">
+            {record.kind === "dub" && <Tag color="purple">字幕/歌词配音</Tag>}
+            <Text strong className="truncate">
+              {record.title || "（无标题）"}
+            </Text>
+          </div>
           <Text type="secondary" className="text-xs block truncate">
-            {record.text.slice(0, 80)}
+            {record.text.replace(/\s+/g, " ").slice(0, 80)}
           </Text>
         </div>
       ),
@@ -146,7 +149,7 @@ export default function TtsRecords() {
             status={record.status === "failed" ? "exception" : record.status === "completed" ? "success" : "active"}
           />
           <Text type="secondary" className="text-xs">
-            {record.done}/{record.total} 段 · {record.message}
+            {record.done}/{record.total} {record.kind === "dub" ? "行" : "段"} · {record.message}
           </Text>
         </div>
       ),
@@ -235,8 +238,9 @@ export default function TtsRecords() {
     <div>
       <Title level={3}>合成记录</Title>
       <Paragraph className="text-gray-500">
-        每次「生成语音」都会创建一条记录，并按约 100 字拆成多个片段任务排队合成。刷新页面或重启服务后，
-        记录与片段进度都还在，可在这里继续查看、重做单段、重新提交或拼接整段音频。
+        每次「生成语音」或「字幕/歌词配音」都会创建一条记录并拆成多个片段任务排队合成
+        （单句文本按约 100 字拆段，配音按字幕/歌词的每一行拆段）。刷新页面或重启服务后，
+        记录与片段进度都还在，可在这里继续查看、重做单段、重新提交或生成整段音频。
       </Paragraph>
 
       <Card>

@@ -10,10 +10,10 @@ import {
   Spin,
   Modal,
   Tree,
-  Progress,
+  message,
 } from "antd";
-import { ArrowLeftOutlined, CustomerServiceOutlined, CheckCircleOutlined, CloseCircleOutlined, FolderOutlined, FolderOpenOutlined } from "@ant-design/icons";
-import { fileApi, ttsApi, type Folder, type TTSVoice, type TTSTaskProgress } from "@/services/api";
+import { ArrowLeftOutlined, CustomerServiceOutlined, CloseCircleOutlined, FolderOutlined, FolderOpenOutlined } from "@ant-design/icons";
+import { fileApi, ttsApi, ttsRecordApi, type Folder, type TTSVoice } from "@/services/api";
 import { languageLabel, useLanguages } from "@/services/languages";
 import type { FileRecord } from "@/types";
 
@@ -27,13 +27,6 @@ const TTS_LANGUAGE_CODES = ["zh", "en"];
 const SPEED_MIN = 0.5;
 const SPEED_MAX = 2.0;
 const SPEED_STEP = 0.05;
-
-function formatDuration(seconds: number | null) {
-  if (!seconds) return "-";
-  const mins = Math.floor(seconds / 60);
-  const secs = Math.floor(seconds % 60);
-  return `${mins}:${secs.toString().padStart(2, "0")}`;
-}
 
 type FolderTreeNode = { key: string; title: ReactNode; children?: FolderTreeNode[] };
 
@@ -74,9 +67,7 @@ export default function DubFromFile() {
   const [folderTreeExpandedKeys, setFolderTreeExpandedKeys] = useState<string[]>(["root"]);
   const [selectedFolderId, setSelectedFolderId] = useState<string | null>(null);
   const [dubbing, setDubbing] = useState(false);
-  const [result, setResult] = useState<FileRecord | null>(null);
   const [dubError, setDubError] = useState("");
-  const [dubProgress, setDubProgress] = useState<TTSTaskProgress | null>(null);
 
   useEffect(() => {
     if (!fileId) return;
@@ -159,23 +150,21 @@ export default function DubFromFile() {
     }
     setDubbing(true);
     setDubError("");
-    setResult(null);
-    setDubProgress(null);
     try {
-      const fileRecord = await ttsApi.dub(
-        {
-          subtitle_file_id: isSrt ? fileId : undefined,
-          lyrics_file_id: isLrc ? fileId : undefined,
-          voice_id: voiceId,
-          language,
-          speed,
-          folder_id: folderId || undefined,
-        },
-        setDubProgress
-      );
-      setResult(fileRecord);
+      // 与离线合成一致：先建配音记录 + 每行一个片段任务，再进记录详情看进度
+      const record = await ttsRecordApi.createDub({
+        subtitle_file_id: isSrt ? fileId : undefined,
+        lyrics_file_id: isLrc ? fileId : undefined,
+        title: `${(file.original_filename ?? "字幕").replace(/\.[^.]+$/, "")} 配音`,
+        voice_id: voiceId,
+        language,
+        speed,
+        folder_id: folderId || undefined,
+      });
+      message.success(`已提交配音任务（共 ${record.total} 行），各行会排队合成`);
+      navigate(`/tts-records/${record.id}`);
     } catch (err) {
-      setDubError(err instanceof Error ? err.message : "配音合成失败");
+      setDubError(err instanceof Error ? err.message : "提交配音任务失败");
     } finally {
       setDubbing(false);
     }
@@ -286,16 +275,6 @@ export default function DubFromFile() {
             生成配音
           </Button>
         </div>
-        {dubbing && dubProgress && (
-          <div className="mt-3 max-w-md">
-            <div className="mb-1 text-gray-600 text-sm">{dubProgress.message}</div>
-            <Progress percent={Math.round(dubProgress.progress)} status="active" size="small" />
-            <div className="text-gray-400 text-xs mt-1">
-              已用时 {Math.round(dubProgress.elapsed)} 秒
-              {dubProgress.total > 1 && ` · 已完成 ${dubProgress.done}/${dubProgress.total} 行`}
-            </div>
-          </div>
-        )}
         {dubError && (
           <Alert
             message={dubError}
@@ -306,53 +285,6 @@ export default function DubFromFile() {
           />
         )}
       </Card>
-
-      {result && (
-        <Card title="生成结果">
-          <Alert
-            message="合成完成"
-            type="success"
-            icon={<CheckCircleOutlined />}
-            showIcon
-            className="mb-4"
-          />
-          <div className="mb-4">
-            <Text strong className="block mb-2">
-              生成文件: {result.original_filename}
-            </Text>
-            {result.duration != null && (
-              <Text type="secondary" className="block mb-2">
-                时长: {formatDuration(result.duration)}
-              </Text>
-            )}
-          </div>
-          <div className="mb-4">
-            <audio
-              controls
-              src={fileApi.getStreamUrl(result.id)}
-              className="w-full max-w-md"
-            />
-          </div>
-          <div className="flex gap-2 flex-wrap">
-            <Button
-              type="primary"
-              onClick={() => navigate(`/files/${result.id}`)}
-            >
-              查看文件详情
-            </Button>
-            <Button onClick={() => navigate("/files")}>
-              返回文件管理
-            </Button>
-            <Button
-              onClick={() => {
-                window.open(fileApi.getStreamUrl(result.id) + "?download=true", "_blank");
-              }}
-            >
-              下载
-            </Button>
-          </div>
-        </Card>
-      )}
 
       <Modal
         title="选择保存文件夹"

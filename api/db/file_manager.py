@@ -497,6 +497,8 @@ class DatabaseManager:
                 folder_id TEXT,
                 parent_id TEXT,
                 link_as_child INTEGER NOT NULL DEFAULT 0,
+                kind TEXT NOT NULL DEFAULT 'text',
+                source_file_id TEXT,
                 status TEXT NOT NULL DEFAULT 'pending',
                 total INTEGER NOT NULL DEFAULT 0,
                 done INTEGER NOT NULL DEFAULT 0,
@@ -515,6 +517,9 @@ class DatabaseManager:
         cursor.execute(
             "CREATE INDEX IF NOT EXISTS idx_tts_records_created ON tts_synthesis_records(created_at)"
         )
+
+        # 记录类型（单句合成 / 字幕歌词配音）与配音源文件：老库补列，默认按单句合成处理
+        self._migrate_tts_record_kind(conn)
 
         # 课程系统：courses（课程/一门课）、course_chapters（章节）、course_lessons（课节）
         # 含旧表改名迁移（course_sets/course_directories/courses -> 新三表，保留数据）
@@ -809,6 +814,23 @@ class DatabaseManager:
             )
             next_order[key] = order + 1
         logger.info("Added sort_order column to course_chapters, backfilled %d rows", len(rows))
+
+    def _migrate_tts_record_kind(self, conn: sqlite3.Connection):
+        """合成记录补 kind / source_file_id：区分单句文本合成与字幕歌词配音。
+
+        老记录没有类型信息，一律按单句文本合成（``text``）处理，拼接方式不变。
+        """
+        cursor = conn.cursor()
+        cursor.execute("PRAGMA table_info(tts_synthesis_records)")
+        columns = {row[1] for row in cursor.fetchall()}
+        if "kind" not in columns:
+            cursor.execute(
+                "ALTER TABLE tts_synthesis_records ADD COLUMN kind TEXT NOT NULL DEFAULT 'text'"
+            )
+            logger.info("Added kind column to tts_synthesis_records")
+        if "source_file_id" not in columns:
+            cursor.execute("ALTER TABLE tts_synthesis_records ADD COLUMN source_file_id TEXT")
+            logger.info("Added source_file_id column to tts_synthesis_records")
 
     def _migrate_llm_provider_rpm(self, conn: sqlite3.Connection):
         """Add rpm column to llm_providers for provider-level rate limiting.
@@ -2297,6 +2319,8 @@ class DatabaseManager:
             "folder_id": row["folder_id"],
             "parent_id": row["parent_id"],
             "link_as_child": bool(row["link_as_child"]),
+            "kind": row["kind"] or "text",
+            "source_file_id": row["source_file_id"],
             "status": row["status"],
             "total": int(row["total"] or 0),
             "done": int(row["done"] or 0),
@@ -2321,6 +2345,8 @@ class DatabaseManager:
         folder_id: Optional[str] = None,
         parent_id: Optional[str] = None,
         link_as_child: bool = False,
+        kind: str = "text",
+        source_file_id: Optional[str] = None,
     ) -> dict:
         """Create a synthesis record; segments hold the per-chunk text and task ids."""
         record_id = uuid.uuid4().hex[:12]
@@ -2330,9 +2356,9 @@ class DatabaseManager:
         cursor.execute(
             """INSERT INTO tts_synthesis_records
                (id, title, text, voice_id, voice_name, language, speed, folder_id,
-                parent_id, link_as_child, status, total, done, progress, message,
-                result_file_id, segments, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, 0, 0, ?, NULL, ?, ?, ?)""",
+                parent_id, link_as_child, kind, source_file_id, status, total, done,
+                progress, message, result_file_id, segments, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, 0, 0, ?, NULL, ?, ?, ?)""",
             (
                 record_id,
                 title or "",
@@ -2344,6 +2370,8 @@ class DatabaseManager:
                 folder_id,
                 parent_id,
                 1 if link_as_child else 0,
+                kind or "text",
+                source_file_id,
                 len(segments),
                 "等待提交合成任务",
                 json.dumps(segments or [], ensure_ascii=False),

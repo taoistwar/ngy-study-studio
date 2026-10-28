@@ -1,22 +1,8 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
-import {
-  Alert,
-  Button,
-  Card,
-  Progress,
-  Select,
-  Slider,
-  Spin,
-  Typography,
-} from "antd";
-import {
-  CheckCircleOutlined,
-  CloseCircleOutlined,
-  CustomerServiceOutlined,
-  FileOutlined,
-} from "@ant-design/icons";
-import { fileApi, ttsApi, type TTSVoice, type TTSTaskProgress } from "@/services/api";
+import { Alert, Button, Card, Input, Modal, Select, Slider, Typography, message } from "antd";
+import { CustomerServiceOutlined, FileOutlined } from "@ant-design/icons";
+import { ttsRecordApi, type TTSVoice } from "@/services/api";
 import FilePickerModal from "@/components/tts/FilePickerModal";
 import FolderSelect from "@/components/tts/FolderSelect";
 import {
@@ -31,24 +17,16 @@ import type { FileRecord } from "@/types";
 
 const { Paragraph, Text } = Typography;
 
-type Status = "idle" | "loading" | "success" | "error";
-
 const isSubtitleOrLyrics = (record: FileRecord) => {
   const name = (record.original_filename || "").toLowerCase();
   return name.endsWith(".srt") || name.endsWith(".lrc");
 };
 
-const formatDuration = (seconds: number | null) => {
-  if (!seconds) return "-";
-  const mins = Math.floor(seconds / 60);
-  const secs = Math.floor(seconds % 60);
-  return `${mins}:${secs.toString().padStart(2, "0")}`;
-};
-
-const formatElapsed = (seconds: number) => {
-  const mins = Math.floor(seconds / 60);
-  const secs = Math.round(seconds % 60);
-  return mins > 0 ? `${mins} 分 ${secs} 秒` : `${secs} 秒`;
+/** 去掉扩展名的文件名，用作配音记录的默认名称 */
+const defaultTitle = (record: FileRecord) => {
+  const name = record.original_filename || "";
+  const stem = name.replace(/\.[^.]+$/, "");
+  return `${stem || "字幕"} 配音`;
 };
 
 interface DubTtsCardProps {
@@ -63,7 +41,7 @@ interface DubTtsCardProps {
   onFolderChange: (folderId: string | null) => void;
 }
 
-/** 字幕/歌词配音：按每行起始时间对齐生成一条配音音频 */
+/** 字幕/歌词配音：和单句 TTS 一样提交「合成记录 + 每行一个片段任务」，进度在合成记录页看 */
 export default function DubTtsCard({
   voices,
   voiceId,
@@ -80,53 +58,67 @@ export default function DubTtsCard({
 
   const [dubFile, setDubFile] = useState<FileRecord | null>(null);
   const [filePickerOpen, setFilePickerOpen] = useState(false);
-  const [status, setStatus] = useState<Status>("idle");
-  const [result, setResult] = useState<FileRecord | null>(null);
+  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
-  const [taskProgress, setTaskProgress] = useState<TTSTaskProgress | null>(null);
+  // 提交后留在本页便于继续配音下一篇，用这个状态给出「查看进度」入口
+  const [submittedRecord, setSubmittedRecord] = useState<{ id: string; total: number } | null>(null);
+  const [titleModalVisible, setTitleModalVisible] = useState(false);
+  const [recordTitle, setRecordTitle] = useState("");
 
-  const handleSubmit = async () => {
+  /** 点击「生成配音」先校验文件，通过后打开名称输入弹窗（默认用源文件名） */
+  const handleOpenTitleModal = () => {
     if (!dubFile) {
       setError("请选择字幕文件 (.srt) 或歌词文件 (.lrc)");
-      setStatus("error");
       return;
     }
-    const name = (dubFile.original_filename || "").toLowerCase();
-    if (!name.endsWith(".srt") && !name.endsWith(".lrc")) {
+    if (!isSubtitleOrLyrics(dubFile)) {
       setError("请选择 .srt 字幕文件或 .lrc 歌词文件");
-      setStatus("error");
       return;
     }
-    setStatus("loading");
-    setResult(null);
     setError("");
-    setTaskProgress(null);
-    try {
-      const fileRecord = await ttsApi.dub(
-        {
-          subtitle_file_id: name.endsWith(".srt") ? dubFile.id : undefined,
-          lyrics_file_id: name.endsWith(".lrc") ? dubFile.id : undefined,
-          voice_id: voiceId,
-          language,
-          speed,
-          folder_id: folderId || undefined,
-        },
-        setTaskProgress
-      );
-      setResult(fileRecord);
-      setStatus("success");
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "配音合成失败";
-      setError(msg);
-      setStatus("error");
-    }
+    setRecordTitle(defaultTitle(dubFile));
+    setTitleModalVisible(true);
   };
 
-  const handleReset = () => {
-    setStatus("idle");
-    setResult(null);
+  const handleConfirmTitle = () => {
+    const title = recordTitle.trim();
+    if (!title) {
+      message.warning("请输入配音记录名称");
+      return;
+    }
+    setTitleModalVisible(false);
+    void handleSubmit(title);
+  };
+
+  /**
+   * 提交配音：后端把字幕/歌词按行拆成片段任务排队合成，
+   * 全部完成后按每行起始时间混成整段配音音频。
+   */
+  const handleSubmit = async (title: string) => {
+    if (!dubFile) return;
+    const name = (dubFile.original_filename || "").toLowerCase();
+    setSubmitting(true);
     setError("");
-    setTaskProgress(null);
+    setSubmittedRecord(null);
+    try {
+      const record = await ttsRecordApi.createDub({
+        subtitle_file_id: name.endsWith(".srt") ? dubFile.id : undefined,
+        lyrics_file_id: name.endsWith(".lrc") ? dubFile.id : undefined,
+        title,
+        voice_id: voiceId,
+        language,
+        speed,
+        folder_id: folderId || undefined,
+      });
+      setSubmittedRecord({ id: record.id, total: record.total });
+      message.success(`已提交配音任务（共 ${record.total} 行），各行会排队合成`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "提交配音任务失败";
+      setError(msg);
+      message.error(msg);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -186,100 +178,67 @@ export default function DubTtsCard({
           <FolderSelect value={folderId} onChange={onFolderChange} />
         </div>
 
-        <div className="flex gap-2 mt-4">
+        <div className="flex flex-wrap items-center gap-2 mt-4">
           <Button
             type="primary"
             size="large"
             icon={<CustomerServiceOutlined />}
-            loading={status === "loading"}
-            onClick={handleSubmit}
-            disabled={status === "loading" || !dubFile}
+            loading={submitting}
+            onClick={handleOpenTitleModal}
+            disabled={submitting || !dubFile}
           >
             生成配音
           </Button>
-          {(status === "success" || status === "error") && (
-            <Button size="large" onClick={handleReset}>
-              重新生成
-            </Button>
-          )}
+          <Button size="large" onClick={() => navigate("/tts-records")}>
+            合成记录
+          </Button>
         </div>
+        <div className="text-gray-400 text-xs mt-2">
+          每行拆成一个片段任务排队合成，全部完成后按起始时间自动混成整段配音。
+          可在「合成记录」页查看进度、重做单行，刷新页面或重启服务都不会丢。
+        </div>
+        {error && <Alert type="error" showIcon message={error} className="mt-3" />}
+        {submittedRecord && (
+          <Alert
+            type="success"
+            showIcon
+            className="mt-3"
+            message={`已提交配音任务（共 ${submittedRecord.total} 行）`}
+            description="各行会按顺序排队合成，全部完成后自动按时间轴混成整段配音音频。可以继续提交下一篇，任务会排队执行。"
+            action={
+              <Button size="small" type="primary" onClick={() => navigate(`/tts-records/${submittedRecord.id}`)}>
+                查看进度
+              </Button>
+            }
+          />
+        )}
       </Card>
 
-      <Card title="生成结果">
-        <Spin spinning={status === "loading"} tip="正在合成语音，请稍候...">
-          <div className="min-h-[200px]">
-            {status === "idle" && !result && !error && (
-              <div className="text-center text-gray-400 py-12">生成结果将在此显示</div>
-            )}
-
-            {status === "loading" && (
-              <div className="text-center text-gray-400 py-12">
-                {taskProgress ? (
-                  <div className="max-w-md mx-auto text-left">
-                    <div className="mb-2 text-gray-600">{taskProgress.message}</div>
-                    <Progress percent={Math.round(taskProgress.progress)} status="active" size="small" />
-                    <div className="text-xs mt-2">
-                      已用时 {formatElapsed(taskProgress.elapsed)}
-                      {taskProgress.total > 1 && ` · 已完成 ${taskProgress.done}/${taskProgress.total}`}
-                      ；长文本或整篇字幕单次可能十几分钟，可先离开本页，完成后回来查看结果
-                    </div>
-                  </div>
-                ) : (
-                  "正在合成语音..."
-                )}
-              </div>
-            )}
-
-            {status === "success" && result && (
-              <div>
-                <Alert
-                  message="合成完成"
-                  type="success"
-                  icon={<CheckCircleOutlined />}
-                  showIcon
-                  className="mb-4"
-                />
-                <div className="mb-4">
-                  <Text strong className="block mb-2">
-                    生成文件: {result.original_filename}
-                  </Text>
-                  {result.duration != null && (
-                    <Text type="secondary" className="block mb-2">
-                      时长: {formatDuration(result.duration)}
-                    </Text>
-                  )}
-                </div>
-                <div className="mb-4">
-                  <audio controls src={fileApi.getStreamUrl(result.id)} className="w-full max-w-md" />
-                </div>
-                <div className="flex gap-2 flex-wrap">
-                  <Button type="primary" onClick={() => navigate(`/files/${result.id}`)}>
-                    查看文件详情
-                  </Button>
-                  <Button
-                    onClick={() => {
-                      window.open(fileApi.getStreamUrl(result.id) + "?download=true", "_blank");
-                    }}
-                  >
-                    下载
-                  </Button>
-                </div>
-              </div>
-            )}
-
-            {status === "error" && error && (
-              <Alert
-                message="合成失败"
-                description={error}
-                type="error"
-                icon={<CloseCircleOutlined />}
-                showIcon
-                className="mb-4"
-              />
-            )}
+      <Modal
+        title="给这条配音起个名称"
+        open={titleModalVisible}
+        onCancel={() => setTitleModalVisible(false)}
+        onOk={handleConfirmTitle}
+        okText="开始生成"
+        cancelText="取消"
+        confirmLoading={submitting}
+        width={420}
+      >
+        <div className="py-2">
+          <Input
+            value={recordTitle}
+            onChange={(event) => setRecordTitle(event.target.value)}
+            onPressEnter={handleConfirmTitle}
+            placeholder="例如：第一集 配音"
+            maxLength={100}
+            showCount
+            autoFocus
+          />
+          <div className="text-gray-400 text-xs mt-2">
+            名称用于在「合成记录」里区分这条配音，之后也可以修改。
           </div>
-        </Spin>
-      </Card>
+        </div>
+      </Modal>
 
       <FilePickerModal
         open={filePickerOpen}
