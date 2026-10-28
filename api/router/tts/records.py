@@ -234,7 +234,11 @@ def _refresh_record_summary(record_id: str, auto_compose: bool = False) -> Optio
                 composed_record = _compose_record_once(record_id)
                 fields["result_file_id"] = composed_record.get("result_file_id")
                 fields["status"] = "completed"
-                fields["message"] = f"已合成 {total} {unit}并拼接成整段音频"
+                fields["message"] = (
+                    f"已合成 {total} {unit}并按时间轴生成整段配音"
+                    if _is_dub_record(record)
+                    else f"已合成 {total} {unit}并拼接成整段音频"
+                )
                 fields["error"] = None
             except HTTPException as e:
                 logger.warning("Compose synthesis record failed: %s", e.detail)
@@ -248,11 +252,12 @@ def _refresh_record_summary(record_id: str, auto_compose: bool = False) -> Optio
                 fields["error"] = f"拼接音频失败: {e}"
         else:
             fields["status"] = "completed"
-            fields["message"] = (
-                f"已合成 {total} {unit}"
-                if record.get("result_file_id")
-                else f"已合成 {total} {unit}，可拼接整段音频"
-            )
+            if record.get("result_file_id"):
+                fields["message"] = f"已合成 {total} {unit}"
+            elif _is_dub_record(record):
+                fields["message"] = f"已合成 {total} {unit}，可按时间轴生成整段配音"
+            else:
+                fields["message"] = f"已合成 {total} {unit}，可拼接整段音频"
             fields["error"] = None
     elif queued:
         fields["status"] = "processing"
@@ -539,7 +544,7 @@ async def compose_synthesis_record(record_id: str):
         raise HTTPException(status_code=404, detail="合成记录不存在")
     record = _sync_record_segments(db, record)
     if any(s.get("status") != "success" for s in record["segments"]):
-        raise HTTPException(status_code=400, detail="还有片段未合成，无法拼接整段音频")
+        raise HTTPException(status_code=400, detail="还有片段未合成，无法生成整段音频")
 
     try:
         _compose_record_once(record_id)
