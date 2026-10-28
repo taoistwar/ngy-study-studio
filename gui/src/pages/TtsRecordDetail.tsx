@@ -427,6 +427,28 @@ export default function TtsRecordDetail() {
         </Space>
       </Card>
 
+      <Card
+        title={isDub ? "输入文本（字幕/歌词原文）" : "输入文本"}
+        className="mb-4"
+        extra={
+          <Text type="secondary" className="text-xs">
+            {record.text.length} 字
+          </Text>
+        }
+      >
+        {record.text ? (
+          <Paragraph
+            className="!mb-0 whitespace-pre-wrap"
+            style={{ maxHeight: 320, overflow: "auto" }}
+            copyable={{ text: record.text, tooltips: ["复制全文", "已复制"] }}
+          >
+            {record.text}
+          </Paragraph>
+        ) : (
+          <Text type="secondary">（无文本）</Text>
+        )}
+      </Card>
+
       <Card title={isDub ? "整段配音音频" : "整段音频"} className="mb-4">
         {record.result_file_id ? (
           <div>
