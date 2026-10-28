@@ -37,6 +37,12 @@ export default function FolderSelect({ value, onChange }: FolderSelectProps) {
     fileApi.getFolderTree().then((res) => setFolders(res.folders)).catch(() => {});
   }, [open, value]);
 
+  // 已经有默认目录时提前拉一次目录树，按钮上才能显示目录名而不是 id
+  useEffect(() => {
+    if (!value || folders.length > 0) return;
+    fileApi.getFolderTree().then((res) => setFolders(res.folders)).catch(() => {});
+  }, [value, folders.length]);
+
   const treeData: FolderTreeNode[] = [
     {
       key: "root",
