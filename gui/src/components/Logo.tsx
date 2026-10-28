@@ -7,7 +7,7 @@ type LogoProps = {
 }
 
 /**
- * 品牌标识：渐变圆角方块 + 学士帽，对应「Study 学习」主题。
+ * 品牌标识：渐变圆角方块 + 摊开的书 + 播放键，对应「学习 + 音视频」。
  * 渐变 id 用 useId 生成，避免同页多处渲染时冲突。
  */
 export default function Logo({ size = 36, className }: LogoProps) {
@@ -49,19 +49,31 @@ export default function Logo({ size = 36, className }: LogoProps) {
         strokeOpacity="0.16"
       />
 
-      {/* 学士帽 */}
-      <g transform="translate(-1.8 -0.87) scale(1.09)">
-        <path d="M20 9.9 33.2 16 20 22.1 6.8 16z" fill="#ffffff" />
-        <path
-          d="M13.2 19.4v4.3c0 2.7 3.1 4.6 6.8 4.6s6.8-1.9 6.8-4.6v-4.3"
-          fill="none"
-          stroke="#ffffff"
-          strokeWidth="2"
-          strokeLinecap="round"
-        />
-        <path d="M31.6 17.4v5.4" stroke="#ffffff" strokeWidth="2.6" strokeLinecap="round" />
-        <circle cx="31.6" cy="24.2" r="1.7" fill="#ffffff" />
+      {/* 摊开的书 */}
+      <g transform="translate(4.4 4.4) scale(1.3)" fill="#ffffff">
+        <path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z" />
+        <path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z" />
       </g>
+
+      {/* 书脊 */}
+      <rect
+        x="19.35"
+        y="14"
+        width="1.3"
+        height="17.2"
+        rx="0.65"
+        fill={`url(#${gradientId})`}
+        opacity="0.9"
+      />
+
+      {/* 右页播放键 */}
+      <path
+        d="M24.7 17.8v6.4l5.4-3.2z"
+        fill={`url(#${gradientId})`}
+        stroke={`url(#${gradientId})`}
+        strokeWidth="1.2"
+        strokeLinejoin="round"
+      />
     </svg>
   )
 }
