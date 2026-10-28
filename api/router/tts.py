@@ -553,10 +553,14 @@ def _enqueue_record_segment(db, record: dict, position: int, priority: int = 0) 
     """为记录的第 position 段提交一个离线合成任务，并把 task_id 写回片段。"""
     segments = list(record["segments"])
     segment = dict(segments[position])
-    label = " ".join((segment.get("text") or "").split())[:16]
+    # 任务标题带上合成记录名称，离线任务页才能看出片段属于哪条记录
+    record_title = " ".join((record.get("title") or "").split())[:20]
+    label = f"合成片段 {position + 1}/{len(segments)}"
+    if record_title:
+        label = f"{record_title} · {label}"
     task = enqueue_task(
         "tts_synthesis_segment",
-        f"合成片段 {position + 1}/{len(segments)} · {label}",
+        label,
         payload={
             "record_id": record["id"],
             "segment_index": position,
@@ -798,6 +802,11 @@ async def create_synthesis_record(req: TTSSynthesisCreateRequest):
     text = (req.text or "").strip()
     if not text:
         raise HTTPException(status_code=400, detail="文本不能为空")
+    title = (req.title or "").strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="请输入合成记录名称")
+    if len(title) > 100:
+        raise HTTPException(status_code=400, detail="名称不能超过 100 字")
     if not req.voice_id:
         raise HTTPException(status_code=400, detail="请选择音色")
     if req.link_as_child and not req.parent_id:
@@ -814,7 +823,6 @@ async def create_synthesis_record(req: TTSSynthesisCreateRequest):
     if not chunks:
         raise HTTPException(status_code=400, detail="文本不能为空")
 
-    title = (req.title or "").strip() or " ".join(text.split())[:30]
     segments = [
         {
             "index": i,

@@ -135,6 +135,9 @@ export default function OfflineTTS() {
   // 单句合成提交后留在本页（便于连续提交多篇），用这个状态给出「查看进度」入口
   const [submitting, setSubmitting] = useState(false);
   const [submittedRecord, setSubmittedRecord] = useState<{ id: string; total: number } | null>(null);
+  // 生成语音前必须让用户给这条合成记录起个名称，避免用正文当标题难以区分
+  const [titleModalVisible, setTitleModalVisible] = useState(false);
+  const [recordTitle, setRecordTitle] = useState("");
 
   const [folderModalVisible, setFolderModalVisible] = useState(false);
   const [parentModalVisible, setParentModalVisible] = useState(false);
@@ -430,11 +433,39 @@ export default function OfflineTTS() {
     },
   ];
 
+  /** 点击「生成语音」先做参数校验，通过后打开名称输入弹窗。 */
+  const handleOpenTitleModal = () => {
+    const trimmed = text.trim();
+    if (!trimmed) {
+      setError("请输入要合成的文本");
+      setStatus("error");
+      return;
+    }
+    if (linkAsChild && !parentId) {
+      setError("已勾选「关联为子文件」，请先选择父文件");
+      setStatus("error");
+      return;
+    }
+    setRecordTitle("");
+    setTitleModalVisible(true);
+  };
+
+  /** 名称必填：为空时保持弹窗打开并提示，确认后再真正提交。 */
+  const handleConfirmTitle = () => {
+    const title = recordTitle.trim();
+    if (!title) {
+      message.warning("请输入合成记录名称");
+      return;
+    }
+    setTitleModalVisible(false);
+    void handleGenerate(title);
+  };
+
   /**
    * 提交离线合成：后端创建「合成记录」并按 ~100 字拆成片段任务排队执行。
    * 页面不等待合成完成，直接跳到记录详情，刷新/重启后仍能继续看进度。
    */
-  const handleGenerate = async () => {
+  const handleGenerate = async (title: string) => {
     const trimmed = text.trim();
     if (!trimmed) {
       setError("请输入要合成的文本");
@@ -453,6 +484,7 @@ export default function OfflineTTS() {
     try {
       const record = await ttsRecordApi.create({
         text: trimmed,
+        title,
         voice_id: voiceId,
         language,
         speed,
@@ -462,6 +494,7 @@ export default function OfflineTTS() {
       });
       setSubmittedRecord({ id: record.id, total: record.total });
       setText("");
+      setRecordTitle("");
       setStatus("idle");
       message.success(`已提交合成任务（共 ${record.total} 段），片段会排队合成`);
     } catch (err) {
@@ -725,7 +758,7 @@ export default function OfflineTTS() {
                     size="large"
                     icon={<CustomerServiceOutlined />}
                     loading={submitting}
-                    onClick={handleGenerate}
+                    onClick={handleOpenTitleModal}
                     disabled={submitting}
                   >
                     生成语音
@@ -966,6 +999,32 @@ export default function OfflineTTS() {
         </Spin>
       </Card>
       )}
+
+      <Modal
+        title="给这条语音起个名称"
+        open={titleModalVisible}
+        onCancel={() => setTitleModalVisible(false)}
+        onOk={handleConfirmTitle}
+        okText="开始生成"
+        cancelText="取消"
+        confirmLoading={submitting}
+        width={420}
+      >
+        <div className="py-2">
+          <Input
+            value={recordTitle}
+            onChange={(e) => setRecordTitle(e.target.value)}
+            onPressEnter={handleConfirmTitle}
+            placeholder="例如：第一章 导论"
+            maxLength={100}
+            showCount
+            autoFocus
+          />
+          <div className="text-gray-400 text-xs mt-2">
+            名称用于在「合成记录」里区分这条语音，之后也可以修改。
+          </div>
+        </div>
+      </Modal>
 
       <Modal
         title="选择保存文件夹"
