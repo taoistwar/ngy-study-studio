@@ -1934,13 +1934,22 @@ export interface OfflineTaskSettingsResponse {
 
 export const offlineTaskApi = {
   list: async (params?: {
-    status?: string;
+    /** 单个状态或状态数组，数组会拼成逗号分隔的 status 参数 */
+    status?: string | string[];
     type?: string;
     search?: string;
     page?: number;
     page_size?: number;
   }): Promise<OfflineTaskListResponse> => {
-    const response = await api.get("/offline-tasks", { params });
+    const { status, ...rest } = params ?? {};
+    const statusParam = Array.isArray(status)
+      ? status.length
+        ? status.join(",")
+        : undefined
+      : status;
+    const response = await api.get("/offline-tasks", {
+      params: { ...rest, status: statusParam },
+    });
     return response.data;
   },
   getSettings: async (): Promise<OfflineTaskSettingsResponse> => {

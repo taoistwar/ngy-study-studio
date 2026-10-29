@@ -50,6 +50,17 @@ class UpdateTaskRequest(BaseModel):
     priority: Optional[int] = None
 
 
+def _parse_statuses(raw: Optional[str]) -> Optional[List[str]]:
+    """Parse comma separated statuses; invalid values raise 400."""
+    if not raw or not raw.strip():
+        return None
+    statuses = [item.strip() for item in raw.split(",") if item.strip()]
+    invalid = [item for item in statuses if item not in STATUS_VALUES]
+    if invalid:
+        raise HTTPException(status_code=400, detail=f"无效的任务状态：{'、'.join(invalid)}")
+    return statuses or None
+
+
 def _summary(task: dict) -> dict:
     """List response: keep task-specific state but drop potentially huge result."""
     state = task.get("state") or {}
@@ -82,15 +93,14 @@ async def list_offline_tasks(
     page: int = 1,
     page_size: int = 20,
 ):
-    """List offline tasks, newest first. Supports status/type/keyword filters."""
-    if status and status not in STATUS_VALUES:
-        raise HTTPException(status_code=400, detail="无效的任务状态")
+    """List offline tasks, newest first. Supports multiple statuses/type/keyword filters."""
+    statuses = _parse_statuses(status)
     db = get_db()
     page = max(page, 1)
     page_size = min(max(page_size, 1), 200)
-    total = db.count_offline_tasks(status=status, task_type=type, search=search)
+    total = db.count_offline_tasks(statuses=statuses, task_type=type, search=search)
     tasks = db.list_offline_tasks(
-        status=status,
+        statuses=statuses,
         task_type=type,
         search=search,
         limit=page_size,

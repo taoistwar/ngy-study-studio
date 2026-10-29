@@ -127,7 +127,7 @@ export default function OfflineTasks() {
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
-  const [statusFilter, setStatusFilter] = useState<string | undefined>();
+  const [statusFilters, setStatusFilters] = useState<string[]>([]);
   const [typeFilter, setTypeFilter] = useState<string | undefined>();
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(false);
@@ -146,7 +146,7 @@ export default function OfflineTasks() {
         const response = await offlineTaskApi.list({
           page,
           page_size: pageSize,
-          status: statusFilter,
+          status: statusFilters,
           type: typeFilter,
           search: search || undefined,
         });
@@ -158,7 +158,7 @@ export default function OfflineTasks() {
         if (!silent) setLoading(false);
       }
     },
-    [page, pageSize, statusFilter, typeFilter, search]
+    [page, pageSize, statusFilters, typeFilter, search]
   );
 
   const refreshWorker = useCallback(async () => {
@@ -624,12 +624,14 @@ export default function OfflineTasks() {
             }}
           />
           <Select
+            mode="multiple"
             allowClear
             placeholder="全部状态"
-            style={{ width: 140 }}
-            value={statusFilter}
-            onChange={(value) => {
-              setStatusFilter(value);
+            style={{ width: 220 }}
+            maxTagCount="responsive"
+            value={statusFilters}
+            onChange={(value: string[]) => {
+              setStatusFilters(value);
               setPage(1);
             }}
             options={Object.entries(STATUS_META).map(([value, meta]) => ({

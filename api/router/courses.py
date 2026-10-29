@@ -631,11 +631,17 @@ def _resolve_translate_model(db, provider_id: Optional[str], model_id: Optional[
 
 def _find_active_convert_task(db, lesson_id: str) -> Optional[dict]:
     """找该课节正在排队/执行的转换任务，避免同一课节并发转换。"""
-    for status in ("pending", "processing"):
-        for task in db.list_offline_tasks(status=status, task_type="lesson_convert"):
-            if (task.get("payload") or {}).get("lesson_id") == lesson_id:
-                return task
-    return None
+    matches = [
+        task
+        for task in db.list_offline_tasks(
+            statuses=["pending", "processing"], task_type="lesson_convert"
+        )
+        if (task.get("payload") or {}).get("lesson_id") == lesson_id
+    ]
+    if not matches:
+        return None
+    # 排队中的任务优先返回，便于同语言重复提交时复用同一个 task_id
+    return next((task for task in matches if task.get("status") == "pending"), matches[0])
 
 
 def _read_source_cues(db, file_id: str) -> List[dict]:

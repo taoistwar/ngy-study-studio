@@ -4168,15 +4168,16 @@ class DatabaseManager:
 
     @staticmethod
     def _offline_task_where(
-        status: Optional[str] = None,
+        statuses: Optional[List[str]] = None,
         task_type: Optional[str] = None,
         search: Optional[str] = None,
     ) -> Tuple[str, list]:
         conditions: List[str] = []
         params: list = []
-        if status:
-            conditions.append("status = ?")
-            params.append(status)
+        if statuses:
+            placeholders = ", ".join("?" for _ in statuses)
+            conditions.append(f"status IN ({placeholders})")
+            params.extend(statuses)
         if task_type:
             conditions.append("type = ?")
             params.append(task_type)
@@ -4189,13 +4190,13 @@ class DatabaseManager:
 
     def list_offline_tasks(
         self,
-        status: Optional[str] = None,
+        statuses: Optional[List[str]] = None,
         task_type: Optional[str] = None,
         search: Optional[str] = None,
         limit: Optional[int] = None,
         offset: Optional[int] = None,
     ) -> List[dict]:
-        where, params = self._offline_task_where(status, task_type, search)
+        where, params = self._offline_task_where(statuses, task_type, search)
         sql = f"SELECT * FROM offline_tasks {where} ORDER BY created_at DESC, id DESC"
         if limit is not None:
             sql += " LIMIT ? OFFSET ?"
@@ -4209,11 +4210,11 @@ class DatabaseManager:
 
     def count_offline_tasks(
         self,
-        status: Optional[str] = None,
+        statuses: Optional[List[str]] = None,
         task_type: Optional[str] = None,
         search: Optional[str] = None,
     ) -> int:
-        where, params = self._offline_task_where(status, task_type, search)
+        where, params = self._offline_task_where(statuses, task_type, search)
         conn = self._get_conn()
         cursor = conn.cursor()
         cursor.execute(f"SELECT COUNT(*) FROM offline_tasks {where}", params)
