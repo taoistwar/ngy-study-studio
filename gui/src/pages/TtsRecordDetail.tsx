@@ -19,6 +19,7 @@ import {
 } from "antd";
 import {
   ArrowLeftOutlined,
+  CopyOutlined,
   DeleteOutlined,
   DownloadOutlined,
   EditOutlined,
@@ -176,6 +177,16 @@ export default function TtsRecordDetail() {
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
     message.success("输入文本已下载");
+  };
+
+  const copyText = async () => {
+    if (!record?.text) return;
+    try {
+      await navigator.clipboard.writeText(record.text);
+      message.success("已复制全文");
+    } catch {
+      message.error("复制失败，请手动选择文本复制");
+    }
   };
 
   if (loading && !record) {
@@ -453,6 +464,9 @@ export default function TtsRecordDetail() {
             <Text type="secondary" className="text-xs">
               {record.text.length} 字
             </Text>
+            <Button size="small" icon={<CopyOutlined />} disabled={!record.text} onClick={copyText}>
+              复制文本
+            </Button>
             <Button size="small" icon={<DownloadOutlined />} disabled={!record.text} onClick={downloadText}>
               下载文本
             </Button>
@@ -463,7 +477,6 @@ export default function TtsRecordDetail() {
           <Paragraph
             className="!mb-0 whitespace-pre-wrap"
             style={{ maxHeight: 320, overflow: "auto" }}
-            copyable={{ text: record.text, tooltips: ["复制全文", "已复制"] }}
           >
             {record.text}
           </Paragraph>
