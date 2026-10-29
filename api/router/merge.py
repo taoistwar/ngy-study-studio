@@ -18,8 +18,10 @@ from pydantic import BaseModel, Field
 from api.media_merger.core import MediaMerger, MergeOptions
 from api.media_merger.file_manager import FileManager, MediaFile
 from api.media_merger.exceptions import MergeError, CancelledError, UnsupportedFormatError
+from api.media_merger.replace_audio import replace_audio_track
 from api.db.file_manager import get_db
 from api.telemetry import get_tracer, record_exception
+from api.utils import format_duration
 
 router = APIRouter(prefix="/api/merge", tags=["merge"])
 
@@ -68,6 +70,12 @@ class FileInfo(BaseModel):
     type: str  # audio 或 video
     size: int
     duration: Optional[float] = None
+
+
+class ReplaceAudioRequest(BaseModel):
+    """替换视频音轨请求"""
+    video_file_id: str = Field(..., description="要替换音轨的视频文件 ID")
+    audio_file_id: str = Field(..., description="提供新音轨的音频文件 ID")
 
 
 # ============== Helper Functions ==============
@@ -413,4 +421,60 @@ async def validate_files(file_ids: List[str]):
         "message": "; ".join(errors) if errors else "验证通过",
         "files": files,
         "errors": errors
+    }
+
+
+# ============== 替换视频音轨 ==============
+
+@router.post("/replace-audio")
+def replace_audio(request: ReplaceAudioRequest):
+    """
+    把视频文件的音轨替换为指定音频，生成一个新的视频文件
+
+    - 视频画面直接流复制，不重新编码
+    - 输出容器沿用原视频扩展名，音频按容器重新编码
+    - 时长以视频为准：音频不足补静音，超出部分被截断
+    - 原视频保持不变，新文件归类为 convert
+
+    （同步函数：ffmpeg 会在 FastAPI 线程池里跑，不阻塞事件循环）
+    """
+    db = get_db()
+
+    video = db.get_file(request.video_file_id)
+    if not video:
+        raise HTTPException(status_code=404, detail="视频文件不存在")
+    if video.file_type != "video":
+        raise HTTPException(status_code=400, detail="只能替换视频文件的音轨")
+
+    audio = db.get_file(request.audio_file_id)
+    if not audio:
+        raise HTTPException(status_code=404, detail="音频文件不存在")
+    if audio.file_type != "audio":
+        raise HTTPException(status_code=400, detail="请选择音频文件作为新音轨")
+
+    video_path = db.get_full_file_path(video.file_path)
+    audio_path = db.get_full_file_path(audio.file_path)
+    ext = Path(video.original_filename).suffix.lower() or ".mp4"
+    stem = Path(video.original_filename).stem or video.id
+
+    with tempfile.TemporaryDirectory(prefix="replace_audio_") as temp_dir:
+        temp_output = Path(temp_dir) / f"{video.id}{ext}"
+        error = replace_audio_track(str(video_path), str(audio_path), str(temp_output))
+        if error:
+            raise HTTPException(status_code=400, detail=f"替换音频失败：{error}")
+
+        new_file = db.add_file(
+            source_path=str(temp_output),
+            original_filename=f"{stem}_替换音频{ext}",
+            file_type="video",
+            file_category="convert",
+            ref_id=video.id,
+            folder_id=video.folder_id,
+        )
+
+    return {
+        "success": True,
+        "message": f"音频替换完成，时长 {format_duration(new_file.duration)}",
+        "new_file_id": new_file.id,
+        "original_filename": new_file.original_filename,
     }

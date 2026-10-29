@@ -39,6 +39,7 @@ import {
   DragOutlined,
   TranslationOutlined,
   CustomerServiceOutlined,
+  SoundOutlined,
   FolderOutlined,
   EditOutlined,
 } from "@ant-design/icons";
@@ -46,6 +47,7 @@ import type { ColumnsType } from "antd/es/table";
 import { fileApi, historyApi, asrApi, type ASRTaskProgress, type Folder } from "@/services/api";
 import type { FileRecord, ASRHistory } from "@/types";
 import Waveform from "@/components/Waveform";
+import ReplaceAudioModal from "@/components/files/ReplaceAudioModal";
 import { formatTime } from "@/utils/audio";
 
 const { Text } = Typography;
@@ -80,6 +82,7 @@ export default function FileDetail() {
   const [splitModalVisible, setSplitModalVisible] = useState(false);
   const [convertModalVisible, setConvertModalVisible] = useState(false);
   const [trimModalVisible, setTrimModalVisible] = useState(false);
+  const [replaceAudioModalVisible, setReplaceAudioModalVisible] = useState(false);
   const [splitDuration, setSplitDuration] = useState(300);
   const [splitSnapSearchSec, setSplitSnapSearchSec] = useState(2.5);
   const [targetFormat, setTargetFormat] = useState("MP3");
@@ -751,6 +754,11 @@ export default function FileDetail() {
             <Button icon={<SwapOutlined />} onClick={openConvertModal}>
               转换
             </Button>
+            {isVideoFile(file.mime_type, file.file_type) && (
+              <Button icon={<SoundOutlined />} onClick={() => setReplaceAudioModalVisible(true)}>
+                替换音频
+              </Button>
+            )}
             <Button icon={<DragOutlined />} onClick={openMoveModal}>
               移动到
             </Button>
@@ -1416,6 +1424,16 @@ export default function FileDetail() {
           defaultExpandAll
         />
       </Modal>
+
+      <ReplaceAudioModal
+        open={replaceAudioModalVisible}
+        video={file}
+        onCancel={() => setReplaceAudioModalVisible(false)}
+        onReplaced={(newFileId) => {
+          setReplaceAudioModalVisible(false);
+          navigate(`/files/${newFileId}`);
+        }}
+      />
 
       <Modal
         title="编辑描述"

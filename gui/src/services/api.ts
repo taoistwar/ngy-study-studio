@@ -1810,6 +1810,13 @@ export interface MergeValidationResult {
   errors: string[];
 }
 
+export interface ReplaceAudioResult {
+  success: boolean;
+  message: string;
+  new_file_id: string;
+  original_filename: string;
+}
+
 export interface SupportedFormats {
   audio: {
     extensions: string[];
@@ -1860,6 +1867,15 @@ export const mergeApi = {
     } catch (error) {
       handleApiError(error);
     }
+  },
+
+  // 把视频文件的音轨替换为指定音频，生成新视频文件
+  replaceAudio: async (videoFileId: string, audioFileId: string): Promise<ReplaceAudioResult> => {
+    const response = await api.post(`/merge/replace-audio`, {
+      video_file_id: videoFileId,
+      audio_file_id: audioFileId,
+    });
+    return response.data;
   },
 
   // 验证文件是否可以合并
