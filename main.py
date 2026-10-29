@@ -271,6 +271,25 @@ async def get_media_info_api(file_id: str):
 
 
 if __name__ == "__main__":
+    import argparse
+
     import uvicorn
 
-    uvicorn.run(app, host="0.0.0.0", port=7860)
+    parser = argparse.ArgumentParser(description="Study Studio 后端服务")
+    parser.add_argument(
+        "--reload",
+        action="store_true",
+        help="监听 .py 改动自动重载，仅用于开发调试",
+    )
+    args = parser.parse_args()
+
+    if args.reload:
+        # watchfiles 会对 logs/、data/ 的写入也打 INFO（离线任务 worker 持续写库时刷屏），
+        # 关掉它自己的日志；真正的重载提示仍由 uvicorn 的 "Reloading..." 输出。
+        logging.getLogger("watchfiles").setLevel(logging.WARNING)
+        # reload 模式必须传导入字符串，uvicorn 才能在子进程里重建 app；
+        # 默认只监听当前目录下的 *.py（.venv、__pycache__ 已由 uvicorn 排除），
+        # 因此 data/ 里的 SQLite 写入和 logs/ 日志不会触发重载。
+        uvicorn.run("main:app", host="0.0.0.0", port=7860, reload=True)
+    else:
+        uvicorn.run(app, host="0.0.0.0", port=7860)

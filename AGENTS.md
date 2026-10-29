@@ -26,6 +26,7 @@ Study Studio 是本地的多媒体学习应用：音频/视频做语音识别 �
 
 ```bash
 uv run python main.py          # 后端 http://localhost:7860
+uv run python main.py --reload # 开发用：改 .py 自动重载（日志/数据库写入不会触发）
 cd gui && npm run dev          # 前端 http://localhost:3011
 cd gui && npm run build        # 前端校验：tsc + vite build + electron tsc
 ```
