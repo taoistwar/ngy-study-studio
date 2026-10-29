@@ -20,6 +20,7 @@ import {
 import {
   ArrowLeftOutlined,
   DeleteOutlined,
+  DownloadOutlined,
   EditOutlined,
   FolderOpenOutlined,
   ReloadOutlined,
@@ -50,6 +51,9 @@ const formatStart = (seconds?: number | null) => {
   const secs = seconds % 60;
   return `${mins}:${secs.toFixed(1).padStart(4, "0")}`;
 };
+
+/** 标题里的非法文件名字符替换成下划线 */
+const toSafeFileName = (name: string) => name.replace(/[\\/:*?"<>|\r\n]/g, "_").trim() || "输入文本";
 
 export default function TtsRecordDetail() {
   const { recordId } = useParams<{ recordId: string }>();
@@ -158,6 +162,20 @@ export default function TtsRecordDetail() {
     } finally {
       setSaving(false);
     }
+  };
+
+  const downloadText = () => {
+    if (!record?.text) return;
+    const blob = new Blob([record.text], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${toSafeFileName(record.title || "输入文本")}.txt`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    message.success("输入文本已下载");
   };
 
   if (loading && !record) {
@@ -431,9 +449,14 @@ export default function TtsRecordDetail() {
         title={isDub ? "输入文本（字幕/歌词原文）" : "输入文本"}
         className="mb-4"
         extra={
-          <Text type="secondary" className="text-xs">
-            {record.text.length} 字
-          </Text>
+          <Space size={8}>
+            <Text type="secondary" className="text-xs">
+              {record.text.length} 字
+            </Text>
+            <Button size="small" icon={<DownloadOutlined />} disabled={!record.text} onClick={downloadText}>
+              下载文本
+            </Button>
+          </Space>
         }
       >
         {record.text ? (
