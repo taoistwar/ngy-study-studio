@@ -483,6 +483,17 @@ class DatabaseManager:
             "INSERT OR IGNORE INTO offline_task_settings (id, settings) VALUES (1, '{}')"
         )
 
+        # 全局配置（单行）：GPU 模型驻留策略等应用级开关，见 api/app_settings.py
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS app_settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                settings TEXT NOT NULL
+            )
+        """)
+        cursor.execute(
+            "INSERT OR IGNORE INTO app_settings (id, settings) VALUES (1, '{}')"
+        )
+
         # 离线合成记录：一次「生成语音」= 一条记录 + N 个片段任务（每段一个离线任务），
         # 记录与片段状态都落库，刷新页面、重启服务后仍可继续查看与续跑。
         cursor.execute("""
@@ -4427,6 +4438,32 @@ class DatabaseManager:
         cursor = conn.cursor()
         cursor.execute(
             "UPDATE offline_task_settings SET settings = ? WHERE id = 1",
+            (json.dumps(settings, ensure_ascii=False),),
+        )
+        conn.commit()
+        conn.close()
+        return settings
+
+    def get_app_settings(self) -> dict:
+        """全局配置（单行 JSON）；缺失或损坏时返回空字典，由调用方套默认值。"""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute("SELECT settings FROM app_settings WHERE id = 1")
+        row = cursor.fetchone()
+        conn.close()
+        if not row or not row[0]:
+            return {}
+        try:
+            data = json.loads(row[0])
+            return data if isinstance(data, dict) else {}
+        except (TypeError, json.JSONDecodeError):
+            return {}
+
+    def save_app_settings(self, settings: dict) -> dict:
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "UPDATE app_settings SET settings = ? WHERE id = 1",
             (json.dumps(settings, ensure_ascii=False),),
         )
         conn.commit()

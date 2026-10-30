@@ -22,6 +22,7 @@ import {
   CustomerServiceOutlined,
   ScheduleOutlined,
   AppstoreOutlined,
+  SettingOutlined,
   MenuFoldOutlined,
   MenuUnfoldOutlined,
 } from '@ant-design/icons'
@@ -55,6 +56,7 @@ const KEY_TO_PATH: Record<string, string> = {
   'audio-files': '/files',
   'video-merge': '/merge',
   'video-files': '/files',
+  '/settings': '/settings',
   '/help': '/help',
   '/about': '/about',
 }
@@ -113,6 +115,7 @@ const menuItems: MenuProps['items'] = [
       { key: 'audio-files', icon: <FolderOutlined />, label: '文件管理' },
     ],
   },
+  { key: '/settings', icon: <SettingOutlined />, label: '全局配置' },
   { key: '/help', icon: <QuestionCircleOutlined />, label: '帮助中心' },
   { key: '/about', icon: <UserOutlined />, label: '关于' },
 ]
@@ -197,6 +200,7 @@ const PAGE_META: Array<{ match: string; title: string; subtitle?: string }> = [
   { match: '/offline-tts', title: '离线合成', subtitle: '文本转语音' },
   { match: '/tts-records', title: '合成记录', subtitle: '合成任务进度与片段编辑' },
   { match: '/offline-tasks', title: '离线任务', subtitle: '排队、进度与日志' },
+  { match: '/settings', title: '全局配置', subtitle: 'GPU 显存策略与应用级开关' },
   { match: '/help', title: '帮助中心', subtitle: '使用说明与常见问题' },
   { match: '/about', title: '关于', subtitle: '作者与项目信息' },
 ]

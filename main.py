@@ -32,7 +32,7 @@ warnings.filterwarnings("ignore", message=".*__audioread_load.*Deprecated")
 
 # Import REST API routers
 from api.db.file_manager import FILES_DIR, get_db  # noqa: E402
-from api.router import asr_router, courses_router, files_router, help_router, history_router, interpretation_router, languages_router, llm_router, merge_router, offline_tasks_router, tts_router  # noqa: E402
+from api.router import asr_router, courses_router, files_router, help_router, history_router, interpretation_router, languages_router, llm_router, merge_router, offline_tasks_router, settings_router, tts_router  # noqa: E402
 from api.utils import CHUNK_SIZE, get_mime_type  # noqa: E402
 
 
@@ -64,12 +64,18 @@ async def lifespan(app: FastAPI):
         raise
     # 流式识别引擎不做启动预热：显存可能被 TTS / 离线识别占用，预热会失败并白占显存，
     # 改为首个流式会话（WebSocket start）到来时才懒加载（见 api/asr/streaming.py）。
+    # GPU 驻留策略：默认启动不加载模型；空闲 N 分钟（全局配置，默认 5）自动卸载释放显存。
+    from api.gpu_idle import start_idle_watcher, stop_idle_watcher, warmup_on_startup
+
+    warmup_on_startup()
+    start_idle_watcher()
     # 离线任务 worker：统一消费识别/合成/预览等长任务
     from api.offline_task_manager import start_worker, stop_worker
 
     start_worker()
     logger.info("Offline task worker scheduled")
     yield
+    stop_idle_watcher()
     stop_worker()
     shutdown_telemetry()
     logger.info("Shutting down ASR Service...")
@@ -149,6 +155,7 @@ app.include_router(history_router)
 app.include_router(help_router)
 app.include_router(merge_router)
 app.include_router(offline_tasks_router)
+app.include_router(settings_router)
 app.include_router(tts_router)
 app.include_router(interpretation_router)
 app.include_router(llm_router)

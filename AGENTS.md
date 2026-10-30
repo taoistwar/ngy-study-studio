@@ -43,11 +43,14 @@ main.py                    FastAPI app、lifespan、CORS、静态挂载、/media
 api/
 ├── config.py              唯一 .env 加载点；MODELS_DIR
 ├── telemetry.py           日志初始化 + OpenTelemetry tracing（本地 JSONL 导出、跨线程 Link）
-├── router/                HTTP 层，10 个 APIRouter，统一 /api/<模块> 前缀
+├── router/                HTTP 层，11 个 APIRouter，统一 /api/<模块> 前缀
 ├── db/file_manager.py     数据层巨石文件：dataclass 领域记录 + 建表 + 全部 SQL
+├── app_settings.py        全局配置（app_settings 单行表，进程内缓存）
 ├── asr/                   ASR 引擎（__init__.py 同步、streaming.py vLLM 流式）
 ├── tts/                   合成与配音
 ├── llm/client.py          OpenAI 兼容客户端
+├── gpu.py                 GPU 互斥锁 GPU_LOCK + 最近使用时间
+├── gpu_idle.py            GPU 模型驻留策略：空闲卸载、启动按需预热
 ├── offline_task_manager.py  后台任务队列（SQLite 持久化，支持优先级/暂停）
 ├── offline_task_handlers.py 任务类型 → handler 注册表
 ├── media_merger/          音视频合并
@@ -55,7 +58,7 @@ api/
 gui/src/
 ├── App.tsx                唯一路由表（无集中路由常量）
 ├── services/api.ts        唯一请求层，按域导出 fileApi / asrApi / ttsApi / courseApi ...
-├── pages/                 22 个页面（PascalCase 单文件）
+├── pages/                 26 个页面（PascalCase 单文件）
 ├── components/            Layout、AudioPlayer、course/、tts/
 ├── stores/index.ts        zustand：useAppStore / useFileStore / useHistoryStore
 └── types/index.ts         前端类型集中处

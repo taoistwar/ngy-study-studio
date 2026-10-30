@@ -62,6 +62,19 @@ def release_tts_models() -> None:
         logger.info(f"已释放 TTS 模型显存（{', '.join(held)}），下次合成会重新加载")
 
 
+def loaded_tts_models() -> List[str]:
+    """当前驻留显存的 TTS 模型（中文名，供空闲回收与界面展示）。"""
+    return [
+        label
+        for label, model in (
+            ("语音合成（预置音色）", _tts_model),
+            ("语音合成（音色克隆）", _tts_base_model),
+            ("语音合成（音色设计）", _tts_design_model),
+        )
+        if model is not None
+    ]
+
+
 def apply_speed_to_wav(wav_bytes: bytes, speed: float) -> bytes:
     """
     调整语速：ffmpeg 的 atempo 滤镜做时长伸缩，音高不变（适合语音）。

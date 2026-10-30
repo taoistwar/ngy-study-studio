@@ -12,6 +12,7 @@ from .languages import router as languages_router
 from .llm import router as llm_router
 from .merge import router as merge_router
 from .offline_tasks import router as offline_tasks_router
+from .settings import router as settings_router
 from .tts import router as tts_router
 
 __all__ = [
@@ -25,5 +26,6 @@ __all__ = [
     "llm_router",
     "merge_router",
     "offline_tasks_router",
+    "settings_router",
     "tts_router",
 ]

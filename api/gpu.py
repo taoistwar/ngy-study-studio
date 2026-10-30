@@ -7,6 +7,9 @@
 因此约定：
 1. 所有「加载模型 / 跑推理」的入口都先持有 `GPU_LOCK`（可重入，同线程嵌套没问题）；
 2. 加载某一侧模型前，先释放另一侧模型（见 `release_tts_models` / `release_asr_model`）。
+
+`GPU_LOCK` 顺带记录最近一次加锁时间，`api/gpu_idle.py` 据此判断「多久没有 GPU 任务」，
+到期把模型全部卸载，把显存让出来（下次推理按需重新加载）。
 """
 
 import gc
@@ -17,8 +20,60 @@ from typing import Iterator
 
 from api.telemetry import get_tracer
 
+
+class GpuLock:
+    """GPU 互斥锁 + 最近使用时间（空闲回收的判断依据）。
+
+    对外接口与 `threading.RLock` 一致（`with` / `acquire` / `release`），额外提供
+    `idle_seconds()` 与 `is_busy()`。加锁与释放都会刷新使用时间：一次推理的起止
+    都算「刚用过」，空闲时长从最后一次 GPU 操作结束算起。
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._meta_lock = threading.Lock()
+        self._last_activity = time.monotonic()
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        got = self._lock.acquire(True, timeout) if blocking else self._lock.acquire(False)
+        if got:
+            self._touch()
+        return got
+
+    def release(self) -> None:
+        self._touch()
+        self._lock.release()
+
+    def _touch(self) -> None:
+        with self._meta_lock:
+            self._last_activity = time.monotonic()
+
+    def __enter__(self) -> "GpuLock":
+        self.acquire()
+        return self
+
+    def __exit__(self, *_exc_info) -> None:
+        self.release()
+
+    def idle_seconds(self) -> float:
+        """距最近一次加锁/释放过去了多少秒。"""
+        with self._meta_lock:
+            return time.monotonic() - self._last_activity
+
+    def is_busy(self) -> bool:
+        """是否有线程正持有锁；探测本身不刷新空闲计时。
+
+        RLock 没有 locked()，用一次非阻塞 acquire 试探；同线程持锁会重入，
+        那正是「本线程在干活」的情况，对排队与空闲回收判断来说等同于不忙。
+        """
+        if self._lock.acquire(False):
+            self._lock.release()
+            return False
+        return True
+
+
 # ASR 与 TTS 共用的显存互斥锁：同一时刻只有一方能加载模型或推理
-GPU_LOCK = threading.RLock()
+GPU_LOCK = GpuLock()
 
 
 @contextmanager
@@ -51,12 +106,12 @@ def gpu_guard(name: str, **attributes) -> Iterator[None]:
 
 def gpu_busy() -> bool:
     """当前是否有模型加载或推理在执行（供排队任务提示用，避免看起来像卡死）。"""
-    # RLock 没有 locked()，用一次非阻塞 acquire 试探；同线程持锁时会重入，
-    # 那正是「本线程在干活」的情况，对排队判断来说等同于不忙。
-    if GPU_LOCK.acquire(blocking=False):
-        GPU_LOCK.release()
-        return False
-    return True
+    return GPU_LOCK.is_busy()
+
+
+def gpu_idle_seconds() -> float:
+    """距最近一次 GPU 操作过去了多少秒（空闲回收判断用）。"""
+    return GPU_LOCK.idle_seconds()
 
 
 def free_cuda_cache() -> None:

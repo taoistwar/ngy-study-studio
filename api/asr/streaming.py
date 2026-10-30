@@ -151,17 +151,28 @@ class StreamingEngine:
         except Exception:
             pass
 
-    def release(self) -> None:
-        """释放引擎显存；调用方需保证没有活跃解码（会话侧由解码锁串行化）。"""
+    def release(self, only_if_idle: bool = False) -> bool:
+        """释放引擎显存；调用方需保证没有活跃解码（会话侧由解码锁串行化）。
+
+        only_if_idle=True（空闲回收用）时，先确认没有进行中的会话再释放：
+        会话状态挂在引擎实例上，释放后那条会话就断了。判定放在 _load_lock 内，
+        避免「刚判断完就有新会话用上即将被释放的引擎」。
+
+        Returns:
+            本次是否真的释放了显存。
+        """
         with self._load_lock:
+            if only_if_idle and sessions.active_count() > 0:
+                return False
             if self._model is None:
-                return
+                return False
             with GPU_LOCK:
                 model = self._model
                 self._model = None
                 del model
                 free_cuda_cache()
                 logger.info("已释放流式识别引擎显存")
+                return True
 
     def start_state(self, language: Optional[str], chunk_size_sec: float):
         with GPU_LOCK:
@@ -246,6 +257,11 @@ class StreamingSessionManager:
         """丢弃会话（未正常 stop，不落库）。"""
         with self._lock:
             self._sessions.pop(session.session_id, None)
+
+    def active_count(self) -> int:
+        """当前未结束的会话数：有会话时不释放引擎，否则进行中的会话会断。"""
+        with self._lock:
+            return len(self._sessions)
 
     def sweep(self) -> None:
         now = time.time()

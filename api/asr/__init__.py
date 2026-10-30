@@ -185,6 +185,12 @@ class ASRModel:
             free_cuda_cache()
             logger.info("已释放显存（ASR 模型 + 强制对齐），下次识别会重新加载")
 
+    @classmethod
+    def is_loaded(cls) -> bool:
+        """模型是否已驻留显存（供空闲回收与界面展示判断）。"""
+        instance = cls._instance
+        return instance is not None and instance._model is not None
+
     # 模型路径配置 - 由 .env 的 MODELS_DIR 指定，未配置时回退到项目内 data/models
     _BASE_MODEL_DIR = str(MODELS_DIR)
 

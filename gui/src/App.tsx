@@ -24,6 +24,7 @@ import CourseManagement from './pages/CourseManagement'
 import CourseDetail from './pages/CourseDetail'
 import TranslateLyrics from './pages/TranslateLyrics'
 import DubFromFile from './pages/DubFromFile'
+import Settings from './pages/Settings'
 import About from './pages/About'
 
 export default function App() {
@@ -55,6 +56,7 @@ export default function App() {
         <Route path="/realtime" element={<Realtime />} />
         <Route path="/streaming" element={<StreamingAsr />} />
         <Route path="/history" element={<History />} />
+        <Route path="/settings" element={<Settings />} />
         <Route path="/about" element={<About />} />
       </Route>
     </Routes>
