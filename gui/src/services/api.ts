@@ -1906,6 +1906,10 @@ export interface OfflineTask {
   done: number;
   error?: string | null;
   state?: { [key: string]: unknown };
+  /** 任务参数，仅详情接口返回 */
+  payload?: { [key: string]: unknown };
+  /** handler 写入的执行结果，仅详情接口返回 */
+  result?: { [key: string]: unknown } | null;
   cancel_requested?: boolean;
   created_at: string;
   updated_at: string;
@@ -1986,6 +1990,11 @@ export const offlineTaskApi = {
   },
   getWorker: async (): Promise<OfflineTaskWorkerStatus> => {
     const response = await api.get("/offline-tasks/worker");
+    return response.data;
+  },
+  /** 单个任务详情：比列表多 payload / result，用于排查失败原因 */
+  get: async (taskId: string): Promise<OfflineTask> => {
+    const response = await api.get(`/offline-tasks/${taskId}`);
     return response.data;
   },
   updatePriority: async (taskId: string, priority: number): Promise<OfflineTask> => {
