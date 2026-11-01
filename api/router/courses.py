@@ -732,8 +732,13 @@ def _translate_cues(
         if callable(check_cancelled):
             check_cancelled()
         batch = cues[i : i + batch_size]
+        # 大模型调用自带 RPM 限流 + 失败重试，重试等待期间也响应取消
         out = translate.translate_lines(
-            provider, model_id, lang_code, [c["text"] for c in batch]
+            provider,
+            model_id,
+            lang_code,
+            [c["text"] for c in batch],
+            cancel_check=check_cancelled,
         )
         for j in range(len(batch)):
             translated[i + j] = (out[j] if j < len(out) else "").strip()

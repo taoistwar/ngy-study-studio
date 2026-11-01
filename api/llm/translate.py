@@ -6,7 +6,7 @@
 """
 
 import re
-from typing import List
+from typing import Callable, List, Optional
 
 from api.languages import prompt_name
 from api.llm.client import chat_with_provider
@@ -16,7 +16,11 @@ TRANSLATE_BATCH_SIZE = 12
 
 
 def translate_lines(
-    provider, model_id: str, lang_code: str, line_texts: List[str]
+    provider,
+    model_id: str,
+    lang_code: str,
+    line_texts: List[str],
+    cancel_check: Optional[Callable[[], None]] = None,
 ) -> List[str]:
     """Translate a batch of subtitle/lyrics lines, padded/truncated to input length."""
     lang_label = prompt_name(lang_code)
@@ -33,6 +37,7 @@ def translate_lines(
         max_tokens=4096,
         temperature=0.3,
         timeout=300.0,
+        cancel_check=cancel_check,
     )
     # 去除大模型可能返回的 <think>...</think> 块
     result = re.sub(r"<think>.*?</think>", "", result, flags=re.DOTALL)
