@@ -185,9 +185,11 @@ export default function OfflineTasks() {
       title: "任务",
       dataIndex: "title",
       render: (value: string, record) => {
-        // 失败时直接把错误摘要顶到列表上，不用展开才看得到原因
+        // 失败时直接把错误摘要顶到列表上，不用展开才看得到原因；
+        // 摘要先截断，避免无空格的长 URL 把整张表撑变形
         const failedWithError = record.status === "failed" && Boolean(record.error);
-        const subtitle = failedWithError ? record.error : record.message;
+        const subtitle = (failedWithError ? record.error : record.message) ?? "";
+        const shortSubtitle = subtitle.length > 120 ? `${subtitle.slice(0, 120)}…` : subtitle;
         return (
           <div className="min-w-0">
             <div className="truncate font-medium" title={value}>
@@ -195,9 +197,9 @@ export default function OfflineTasks() {
             </div>
             <div
               className={`text-xs truncate ${failedWithError ? "text-red-500" : "text-gray-500"}`}
-              title={subtitle ?? ""}
+              title={subtitle}
             >
-              {subtitle}
+              {shortSubtitle}
             </div>
           </div>
         );
@@ -206,7 +208,7 @@ export default function OfflineTasks() {
     {
       title: "进度",
       dataIndex: "progress",
-      width: 180,
+      width: 150,
       render: (value: number, record) => (
         <div>
           <Progress
@@ -249,7 +251,7 @@ export default function OfflineTasks() {
     {
       title: "操作",
       key: "actions",
-      width: 260,
+      width: 220,
       render: (_value, record) => {
         const busy = actionKey?.endsWith(record.id) || actionKey === record.id;
         return (
@@ -410,7 +412,8 @@ export default function OfflineTasks() {
           columns={columns}
           dataSource={tasks}
           loading={loading}
-          scroll={{ x: 1100 }}
+          tableLayout="fixed"
+          scroll={{ x: 1080 }}
           pagination={{
             current: page,
             pageSize,
