@@ -296,8 +296,8 @@ export default function Study() {
   return (
     <div className="flex flex-col min-h-[calc(100vh-8rem)] space-y-4">
       <div className="flex justify-between items-center flex-shrink-0">
-        <Button icon={<ArrowLeftOutlined />} onClick={() => navigate("/interpretation")}>
-          返回解读
+        <Button icon={<ArrowLeftOutlined />} onClick={() => navigate(`/courses/${lesson.course_id}`)}>
+          返回课程
         </Button>
         <Title level={5} className="!mb-0">学习模式</Title>
       </div>
