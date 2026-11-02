@@ -41,6 +41,9 @@ function formatTime(value?: string | null): string {
 interface TaskMessageLogEntry {
   at: string;
   message: string;
+  /** 所属处理阶段（recognize / translate / dub），用于分组 */
+  stage?: string;
+  stage_label?: string;
 }
 
 /** 执行记录来自任务 state.message_log，只在详情接口返回。 */
@@ -53,6 +56,27 @@ function readMessageLog(state?: { [key: string]: unknown }): TaskMessageLogEntry
       item !== null &&
       typeof (item as TaskMessageLogEntry).message === "string"
   );
+}
+
+interface StageGroup {
+  key: string;
+  label: string;
+  entries: TaskMessageLogEntry[];
+}
+
+/** 按处理阶段分组（语音识别 / 字幕翻译 / 语音生成），保持发生顺序。 */
+function groupByStage(entries: TaskMessageLogEntry[]): StageGroup[] {
+  const groups: StageGroup[] = [];
+  entries.forEach((entry) => {
+    const key = entry.stage || "";
+    let group = groups.find((item) => item.key === key);
+    if (!group) {
+      group = { key, label: entry.stage_label || "任务状态", entries: [] };
+      groups.push(group);
+    }
+    group.entries.push(entry);
+  });
+  return groups;
 }
 
 /** 两个时间点之间的耗时，用于展示排队等待与执行耗时。 */
@@ -134,6 +158,7 @@ export default function TaskDetailDrawer({ task, open, onClose }: TaskDetailDraw
 
   const messageLog =
     detail && task && detail.id === task.id ? readMessageLog(detail.state) : [];
+  const stageGroups = groupByStage(messageLog);
   const payloadEntries = Object.entries(view?.payload ?? {}).filter(([key]) => !isTraceField(key));
   const rawResultErrors = view?.result?.errors;
   const resultErrors = Array.isArray(rawResultErrors)
@@ -209,16 +234,26 @@ export default function TaskDetailDrawer({ task, open, onClose }: TaskDetailDraw
               <div className="mb-1 flex items-center justify-between">
                 <span className="font-medium">执行记录</span>
                 <Text type="secondary" className="text-xs">
-                  最近 {messageLog.length} 条
+                  共 {messageLog.length} 条
                 </Text>
               </div>
-              <div className="mb-3 max-h-56 overflow-auto rounded border border-gray-100 px-2 py-1">
-                {[...messageLog].reverse().map((entry, index) => (
-                  <div key={`${entry.at}-${index}`} className="flex gap-2 py-0.5 text-xs">
-                    <Text type="secondary" className="shrink-0 tabular-nums">
-                      {dayjs(entry.at).format("MM-DD HH:mm:ss")}
-                    </Text>
-                    <span className="break-all">{entry.message}</span>
+              <div className="mb-3 max-h-72 overflow-auto rounded border border-gray-100 px-2 py-1">
+                {stageGroups.map((group) => (
+                  <div key={group.key || "other"} className="py-1">
+                    <div className="text-xs font-medium text-gray-600 mb-1">
+                      {group.label}
+                      <Text type="secondary" className="text-xs ml-2">
+                        {group.entries.length} 条
+                      </Text>
+                    </div>
+                    {group.entries.map((entry, index) => (
+                      <div key={`${entry.at}-${index}`} className="flex gap-2 py-0.5 pl-2 text-xs">
+                        <Text type="secondary" className="shrink-0 tabular-nums">
+                          {dayjs(entry.at).format("HH:mm:ss")}
+                        </Text>
+                        <span className="break-all">{entry.message}</span>
+                      </div>
+                    ))}
                   </div>
                 ))}
               </div>

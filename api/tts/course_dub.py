@@ -136,7 +136,7 @@ def build_dub_audio(
             raise RuntimeError("媒体没有可用的音轨")
 
         if callable(on_progress):
-            on_progress(f"正在区分说话人（{len(items)} 句）…")
+            on_progress(f"语音生成 说话人分离（{len(items)} 句）…")
         embeddings: List[Optional[np.ndarray]] = []
         suspects: List[str] = []
         for index, (cue, _text) in enumerate(items, start=1):
@@ -186,9 +186,10 @@ def build_dub_audio(
                 logger.warning("第 %d 句配音失败（说话人 %d）：%s", index, label, exc)
                 continue
             segments.append((float(cue["start"]), wav_bytes, wav_sr))
-            if callable(on_progress):
+            # 每 5 句报一次进度：581 句的任务不至于刷出几百条执行记录
+            if callable(on_progress) and (index % 5 == 0 or index == total):
                 on_progress(
-                    f"正在合成配音 第 {index}/{total} 句…（{len(set(labels))} 位说话人）"
+                    f"语音生成 第 {index}/{total} 句（{len(set(labels))} 位说话人）…"
                 )
 
         if not segments:

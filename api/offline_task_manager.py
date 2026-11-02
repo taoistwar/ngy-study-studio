@@ -32,8 +32,9 @@ class TaskCancelled(Exception):
 
 
 # 保留最近多少条状态文案：任务结束后 message 会被最终文案覆盖，
-# 留下执行记录才能回看卡在哪一步（如「正在翻译 … 60/581 句」）
-MESSAGE_LOG_LIMIT = 20
+# 留下执行记录才能回看卡在哪一步。课节转换按分片记录，字幕+配音合计约 150 条，
+# 这里留足够余量；列表接口会剔除这段数据，只有详情接口返回。
+MESSAGE_LOG_LIMIT = 200
 
 
 class TaskState(dict):
@@ -43,6 +44,8 @@ class TaskState(dict):
         super().__init__()
         self._task_id = task_id
         self._last_save = 0.0
+        # 当前处理阶段（如「字幕翻译」），只用于给执行记录分组，不落库
+        self._stage = {"key": "", "label": ""}
         for key, value in initial.items():
             dict.__setitem__(self, key, value)
 
@@ -52,6 +55,11 @@ class TaskState(dict):
             self._record_message(value)
         self.save(force=key in ("status", "result", "error"))
 
+    def set_stage(self, key: str, label: str) -> None:
+        """切换处理阶段，之后的状态文案都会归到这个阶段下。"""
+        self._stage = {"key": key, "label": label}
+        self.save()
+
     def _record_message(self, message: str) -> None:
         """把状态文案追加到执行记录，随 state 一起落库。"""
         log = dict.get(self, "message_log")
@@ -59,7 +67,12 @@ class TaskState(dict):
             log = []
         if log and isinstance(log[-1], dict) and log[-1].get("message") == message:
             return
-        entry = {"at": datetime.now(timezone.utc).isoformat(), "message": message}
+        entry = {
+            "at": datetime.now(timezone.utc).isoformat(),
+            "message": message,
+            "stage": self._stage.get("key", ""),
+            "stage_label": self._stage.get("label", ""),
+        }
         dict.__setitem__(self, "message_log", [*log, entry][-MESSAGE_LOG_LIMIT:])
 
     def save(self, force: bool = False) -> None:
@@ -103,6 +116,12 @@ class ChildState(dict):
             checker()
 
     raise_if_cancelled = check_cancelled
+
+    def set_stage(self, key: str, label: str) -> None:
+        """子任务的阶段归到父任务，保证执行记录的分组是连续的。"""
+        setter = getattr(self._parent, "set_stage", None)
+        if callable(setter):
+            setter(key, label)
 
 
 def _parse_dt(raw: Optional[str]) -> Optional[datetime]:

@@ -456,6 +456,7 @@ def _run_convert_job(state: dict, payload: dict) -> None:
                 source_id = _pick_source_file(db, original_ids, media.id)
                 cues = _read_source_cues(db, source_id) if source_id else []
                 if not cues:
+                    state.set_stage("recognize", "语音识别")
                     state["message"] = f"正在识别{label}…（{media.original_filename}）"
                     cues, original_id = _recognize_media(state, media, is_video)
                     _check_cancelled(state)
@@ -465,11 +466,20 @@ def _run_convert_job(state: dict, payload: dict) -> None:
                     errors.append(f"{media.original_filename}: 没有可翻译的字幕/歌词内容")
                     continue
 
-                state["message"] = f"正在翻译{label}…（{media.original_filename}）"
+                state.set_stage("translate", "字幕翻译")
+                state["message"] = f"开始翻译{label}…（{media.original_filename}）"
                 name = media.original_filename
+                batch_size = translate.TRANSLATE_BATCH_SIZE
+                total_batches = max((len(cues) + batch_size - 1) // batch_size, 1)
 
                 def _on_batch(done: int, total: int, _label=label, _name=name) -> None:
-                    state["message"] = f"正在翻译{_label} {done}/{total} 句…（{_name}）"
+                    # 按分片报进度：每批（默认 12 句）一条记录，便于回看翻译过程
+                    batch_no = min((done + batch_size - 1) // batch_size, total_batches)
+                    start = max(done - batch_size + 1, 1)
+                    state["message"] = (
+                        f"字幕翻译 分片 {batch_no}/{total_batches}"
+                        f"（第 {start}-{done}/{total} 句）…（{_label}｜{_name}）"
+                    )
 
                 translated = _translate_cues(
                     provider,
@@ -490,8 +500,9 @@ def _run_convert_job(state: dict, payload: dict) -> None:
                 converted["subtitle" if is_video else "lyrics"].append(record.id)
 
                 if dubbed:
+                    state.set_stage("dub", "语音生成")
                     state["message"] = (
-                        f"正在生成配音{label}…（{media.original_filename}）"
+                        f"开始生成配音{label}…（{media.original_filename}）"
                     )
                     dub_ids, dub_findings = _build_media_dub(
                         state,
