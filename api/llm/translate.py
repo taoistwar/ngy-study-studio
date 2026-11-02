@@ -11,8 +11,37 @@ from typing import Callable, List, Optional
 from api.languages import prompt_name
 from api.llm.client import chat_with_provider
 
-# 一批送多少句给大模型：太多容易漏行，太少调用次数多、更慢
+# 一批送多少句给大模型：一次多带几句能明显减少请求次数，太多又容易漏行，
+# 所以句数与字数都设上限，先到先切
+BATCH_MAX_LINES = 50
+BATCH_MAX_CHARS = 1500
+# 旧口径的固定句数分批，保留给仍按固定大小循环的调用方
 TRANSLATE_BATCH_SIZE = 12
+
+
+def plan_batches(
+    items: List[dict],
+    max_lines: int = BATCH_MAX_LINES,
+    max_chars: int = BATCH_MAX_CHARS,
+) -> List[tuple]:
+    """按「句数 + 字数」把带 ``text`` 的句子切成批，返回 [(起始下标, 这一批), ...]。
+
+    一批对应一次大模型请求：581 句按 12 句一批要 49 次，按这条规则只要十来次。
+    """
+    batches: List[tuple] = []
+    start = 0
+    chars = 0
+    for index, item in enumerate(items):
+        length = len(item.get("text") or "")
+        size = index - start
+        if size >= max_lines or (size and chars + length > max_chars):
+            batches.append((start, items[start:index]))
+            start = index
+            chars = 0
+        chars += length
+    if start < len(items):
+        batches.append((start, items[start:]))
+    return batches
 
 
 def translate_lines(

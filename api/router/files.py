@@ -350,8 +350,7 @@ def _load_lyrics_or_subtitle_content(db, file_id: str):
     return file, lines, fmt, content
 
 
-# 翻译提示词与批处理在 api/llm/translate.py，与课节语言版本共用
-TRANSLATE_BATCH_SIZE = translate.TRANSLATE_BATCH_SIZE
+# 翻译提示词与切批规则在 api/llm/translate.py，与课节语言版本共用
 
 
 def _write_lrc_from_lines(lines: List[dict], output_path: Path) -> None:
@@ -452,8 +451,8 @@ async def translate_file(file_id: str, req: TranslateRequest):
     for lang in req.target_languages:
         lines_target_only = []
         lines_bilingual = []  # 仅当 req.bilingual 时使用
-        for i in range(0, len(lines), TRANSLATE_BATCH_SIZE):
-            batch = lines[i : i + TRANSLATE_BATCH_SIZE]
+        # 一批字幕一次请求：按句数 + 字数切批，句数多时请求次数成倍减少
+        for _start, batch in translate.plan_batches(lines):
             line_texts = [b["text"] for b in batch]
             out_texts = translate.translate_lines(provider, req.model_id, lang, line_texts)
             for j, orig in enumerate(batch):

@@ -9,6 +9,7 @@ from typing import Callable, List, Optional
 
 from api.llm import translate
 from api.llm.client import RateLimitedError
+from api.llm.translate import plan_batches
 
 logger = logging.getLogger(__name__)
 
@@ -19,10 +20,6 @@ MAX_EMPTY_TRANSLATION_RATIO = 0.3
 LIMIT_MAX_SLEEPS = 3
 LIMIT_SLEEP_SECONDS = 60.0
 
-# 一批送多少句：一次请求多送几句能明显减少请求次数（581 句从 49 次降到十几次），
-# 但送太多模型容易漏行，所以句数和字数都要设上限，先到先切
-BATCH_MAX_LINES = 50
-BATCH_MAX_CHARS = 1500
 # 一批里空译文超过这个比例就把这批对半拆开再翻一次，兜住长批次的漏行
 BATCH_EMPTY_SPLIT_RATIO = 0.2
 BATCH_SPLIT_MIN_LINES = 10
@@ -91,28 +88,6 @@ def translation_usable(translated: List[str]) -> bool:
     if not translated:
         return False
     return _empty_ratio(translated) <= MAX_EMPTY_TRANSLATION_RATIO
-
-
-def plan_batches(cues: List[dict]) -> List[tuple]:
-    """按「句数 + 字数」把 cues 切批，返回 [(起始下标, 这一批的 cues), ...]。
-
-    一批对应一次大模型请求：句子多送一些能减少请求次数，太长又会漏行，
-    所以句数、字数两个上限任意一个到了就切。
-    """
-    batches: List[tuple] = []
-    start = 0
-    chars = 0
-    for index, cue in enumerate(cues):
-        length = len(cue.get("text") or "")
-        size = index - start
-        if size >= BATCH_MAX_LINES or (size and chars + length > BATCH_MAX_CHARS):
-            batches.append((start, cues[start:index]))
-            start = index
-            chars = 0
-        chars += length
-    if start < len(cues):
-        batches.append((start, cues[start:]))
-    return batches
 
 
 def _empty_ratio(texts: List[str]) -> float:
