@@ -383,11 +383,17 @@ export default function Study() {
 
   return (
     <div className="flex flex-col min-h-[calc(100vh-8rem)] space-y-4">
-      <div className="flex justify-between items-center flex-shrink-0">
+      <div className="flex items-center gap-4 flex-shrink-0">
         <Button icon={<ArrowLeftOutlined />} onClick={() => navigate(`/courses/${lesson.course_id}`)}>
           {t("study.backToCourse")}
         </Button>
-        <Title level={5} className="!mb-0">
+        <span
+          className="flex-1 truncate text-center text-[15px] font-medium"
+          title={lesson.course_name || undefined}
+        >
+          {lesson.course_name || ""}
+        </span>
+        <Title level={5} className="!mb-0 flex-shrink-0">
           {t("study.modeTitle")}
         </Title>
       </div>

@@ -1292,6 +1292,8 @@ export interface Lesson {
   /** 媒体（视频/音频）语言 */
   language?: string | null;
   created_at: string;
+  /** 所属课程名称（课节详情接口返回，用于学习模式顶部展示） */
+  course_name?: string;
   chapter_path?: { id: string; name: string }[];
   /** 新建视频课节且未选字幕时，后端自动创建的字幕生成任务 */
   subtitle_task_id?: string;

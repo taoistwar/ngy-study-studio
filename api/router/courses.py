@@ -520,13 +520,15 @@ async def create_lesson(course_id: str, req: CreateLessonRequest):
 
 @router.get("/lessons/{lesson_id}")
 async def get_lesson(lesson_id: str):
-    """Get one lesson with chapter path (breadcrumb) and its 语言版本 list."""
+    """Get one lesson with chapter path (breadcrumb), course name and its 语言版本 list."""
     db = get_db()
     c = db.get_course_lesson(lesson_id)
     if not c:
         raise HTTPException(status_code=404, detail="课节不存在")
     path = db.get_course_chapter_path(c.chapter_id)
     out = _lesson_to_item(c, db.list_lesson_versions(lesson_id))
+    course = db.get_course(c.course_id)
+    out["course_name"] = course.name if course else ""
     out["chapter_path"] = [{"id": p.id, "name": p.name} for p in path]
     return out
 
