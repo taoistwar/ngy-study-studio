@@ -24,7 +24,8 @@ import {
   type InterpretationSentence,
   type InterpretationItem,
 } from "@/services/api";
-import { languageLabel, useLanguages } from "@/services/languages";
+import { useI18n } from "@/i18n";
+import { useLanguageName } from "@/i18n/languageName";
 import { useAuthStore } from "@/stores";
 
 const { Title, Paragraph, Text } = Typography;
@@ -68,7 +69,8 @@ function setStoredSelection(sel: StoredSelection) {
 
 export default function Interpretation() {
   const navigate = useNavigate();
-  const languages = useLanguages();
+  const { t } = useI18n();
+  const languageName = useLanguageName();
   const permissions = useAuthStore((s) => s.user?.permissions ?? []);
   const canInterpret = permissions.includes("interpret");
   const [searchParams] = useSearchParams();
@@ -110,7 +112,7 @@ export default function Interpretation() {
       });
       setCourses(res.items ?? []);
     } catch {
-      setError("加载课程失败");
+      setError(t("interp.loadCoursesFailed"));
     } finally {
       setCoursesLoading(false);
     }
@@ -127,7 +129,7 @@ export default function Interpretation() {
       });
       setLessons(res.items ?? []);
     } catch {
-      setError("加载课节列表失败");
+      setError(t("interp.loadLessonsFailed"));
     } finally {
       setLessonsLoading(false);
     }
@@ -165,7 +167,7 @@ export default function Interpretation() {
       const hasValidModel = models.some((m) => m.id === selectedModelId);
       if (!hasValidModel) setSelectedModelId(models[0]?.id ?? "");
     } catch {
-      setError("加载大模型列表失败");
+      setError(t("interp.loadProvidersFailed"));
     }
   };
 
@@ -196,7 +198,7 @@ export default function Interpretation() {
         setSelectedCourseOption(course ? { id: course.id, name: course.name } : null);
       } catch (e) {
         // 只有从 URL 明确指定课节时才提示，localStorage 里的旧课节可能已被删除
-        if (lessonIdFromUrl) setError(e instanceof Error ? e.message : "加载课节失败");
+        if (lessonIdFromUrl) setError(e instanceof Error ? e.message : t("interp.loadLessonFailed"));
       }
     })();
   }, [lessonIdFromUrl]);
@@ -229,7 +231,7 @@ export default function Interpretation() {
         setSentences(sentRes.sentences ?? []);
         setItems(itemsRes.items ?? []);
       } catch (e) {
-        setError(e instanceof Error ? e.message : "加载课节数据失败");
+        setError(e instanceof Error ? e.message : t("interp.loadLessonDataFailed"));
       } finally {
         setLoading(false);
       }
@@ -255,7 +257,9 @@ export default function Interpretation() {
   const versionOptions = [
     {
       value: "",
-      label: `原文${originalLanguage ? `（${languageLabel(languages, originalLanguage)}）` : ""}`,
+      label: originalLanguage
+        ? t("study.originalWith", { language: languageName(originalLanguage) })
+        : t("study.original"),
     },
     ...(selectedLesson?.versions ?? [])
       .filter(
@@ -263,7 +267,7 @@ export default function Interpretation() {
           v.language !== originalLanguage &&
           (v.subtitle_file_ids.length > 0 || v.lyrics_file_ids.length > 0)
       )
-      .map((v) => ({ value: v.language, label: languageLabel(languages, v.language) })),
+      .map((v) => ({ value: v.language, label: languageName(v.language) })),
   ];
 
   // 下拉选项 = 当前搜索结果 + 已选项（已选项可能不在搜索结果里，需要保留以回显名称）
@@ -279,7 +283,7 @@ export default function Interpretation() {
 
   const handleInterpretOne = async (index: number) => {
     if (!selectedLesson || !selectedProviderId || !selectedModelId) {
-      setError("请选择大模型和模型");
+      setError(t("interp.needSelection"));
       return;
     }
     setInterpretingIndex(index);
@@ -291,10 +295,13 @@ export default function Interpretation() {
         sentence_index: index,
         language: targetLanguage,
       });
-      const res = await interpretationApi.listItems(selectedLesson.id);
+      const res = await interpretationApi.listItems(
+        selectedLesson.id,
+        targetLanguage || undefined
+      );
       setItems(res.items ?? []);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "解读失败");
+      setError(e instanceof Error ? e.message : t("interp.interpretFailed"));
     } finally {
       setInterpretingIndex(null);
     }
@@ -302,7 +309,7 @@ export default function Interpretation() {
 
   const handleSequentialInterpret = async () => {
     if (!selectedLesson || !selectedProviderId || !selectedModelId || sentences.length === 0) {
-      setError("请选择大模型和模型");
+      setError(t("interp.needSelection"));
       return;
     }
     setSequentialInterpreting(true);
@@ -323,11 +330,14 @@ export default function Interpretation() {
             sentence_index: i,
             language: targetLanguage,
           });
-          const res = await interpretationApi.listItems(selectedLesson.id);
+          const res = await interpretationApi.listItems(
+            selectedLesson.id,
+            targetLanguage || undefined
+          );
           currentItems = res.items ?? [];
           setItems(currentItems);
         } catch (e) {
-          setError(e instanceof Error ? e.message : "解读失败");
+          setError(e instanceof Error ? e.message : t("interp.interpretFailed"));
           break;
         } finally {
           setInterpretingIndex(null);
@@ -348,11 +358,11 @@ export default function Interpretation() {
     );
 
   const sentenceColumns: ColumnsType<InterpretationSentence & { interpretation?: string }> = [
-    { title: "序号", dataIndex: "index", key: "index", width: 70 },
-    { title: "时间", key: "time", width: 90, render: (_, r) => `${Math.floor(r.time / 60)}:${(r.time % 60).toFixed(1)}` },
-    { title: "句子", dataIndex: "text", key: "text", ellipsis: true },
+    { title: t("interp.colIndex"), dataIndex: "index", key: "index", width: 70 },
+    { title: t("interp.colTime"), key: "time", width: 90, render: (_, r) => `${Math.floor(r.time / 60)}:${(r.time % 60).toFixed(1)}` },
+    { title: t("interp.colSentence"), dataIndex: "text", key: "text", ellipsis: true },
     {
-      title: "解读",
+      title: t("interp.colInterpretation"),
       key: "interpretation",
       render: (_, r) => {
         const it = getItemByIndex(r.index);
@@ -360,11 +370,11 @@ export default function Interpretation() {
       },
     },
     {
-      title: "操作",
+      title: t("common.actions"),
       key: "action",
       width: 120,
       render: (_, r) => {
-        if (!canInterpret) return <Text type="secondary">只读</Text>;
+        if (!canInterpret) return <Text type="secondary">{t("common.readonly")}</Text>;
         const has = !!getItemByIndex(r.index);
         return (
           <Button
@@ -374,7 +384,7 @@ export default function Interpretation() {
             disabled={!selectedProviderId || !selectedModelId}
             onClick={() => handleInterpretOne(r.index)}
           >
-            {has ? "重新解读" : "解读"}
+            {has ? t("interp.reinterpret") : t("interp.interpret")}
           </Button>
         );
       },
@@ -384,23 +394,20 @@ export default function Interpretation() {
   return (
     <div className="space-y-6">
       <div>
-        <Title level={4}>解读功能</Title>
-        <Paragraph type="secondary">
-          选择课节与语言版本后逐句解读：解读强制使用该版本的语言（中文版出中文、英语版出英文）。
-          学习模式里可以查看逐句解读、发提问。
-        </Paragraph>
+        <Title level={4}>{t("interp.title")}</Title>
+        <Paragraph type="secondary">{t("interp.desc")}</Paragraph>
       </div>
 
       {error && (
         <Alert message={error} type="error" showIcon closable onClose={() => setError("")} />
       )}
 
-      <Card title="选择课节">
+      <Card title={t("interp.selectLesson")}>
         <div className="flex flex-wrap gap-4 items-start">
           <div className="flex flex-col gap-2">
-            <Text className="text-gray-600">课程</Text>
+            <Text className="text-gray-600">{t("interp.course")}</Text>
             <Select
-              placeholder="搜索或选择课程"
+              placeholder={t("interp.coursePlaceholder")}
               allowClear
               showSearch
               filterOption={false}
@@ -420,9 +427,9 @@ export default function Interpretation() {
           </div>
           {selectedCourseId && (
             <div className="flex flex-col gap-2" style={{ width: 280 }}>
-              <Text className="text-gray-600">课节</Text>
+              <Text className="text-gray-600">{t("interp.lesson")}</Text>
               <Select
-                placeholder="输入课节名称搜索"
+                placeholder={t("interp.lessonPlaceholder")}
                 allowClear
                 showSearch
                 filterOption={false}
@@ -451,14 +458,14 @@ export default function Interpretation() {
 
       {selectedLesson && (
         <Card
-          title="逐句解读"
+          title={t("blocks.interpretation")}
           extra={
             <Button
               type="primary"
               icon={<PlayCircleOutlined />}
               onClick={() => navigate(`/study/${selectedLesson.id}`)}
             >
-              进入学习模式
+              {t("interp.enterStudy")}
             </Button>
           }
         >
@@ -467,12 +474,12 @@ export default function Interpretation() {
               className="mb-4"
               type="info"
               showIcon
-              message="当前账号只能查看解读结果"
-              description="逐句解读、顺序解读与重新生成需要系统管理员及以上权限；高级用户可以在学习模式里提问。"
+              message={t("interp.readonlyTitle")}
+              description={t("interp.readonlyDesc")}
             />
           )}
           <div className="mb-4 flex flex-wrap gap-4 items-center">
-            <span className="text-gray-600">语言版本：</span>
+            <span className="text-gray-600">{t("interp.languageVersion")}</span>
             <Select
               value={language}
               onChange={setLanguage}
@@ -481,7 +488,7 @@ export default function Interpretation() {
             />
             {canInterpret && (
               <>
-                <span className="text-gray-600">大模型：</span>
+                <span className="text-gray-600">{t("interp.provider")}</span>
                 <Select
                   value={selectedProviderId || undefined}
                   onChange={(id) => {
@@ -502,11 +509,14 @@ export default function Interpretation() {
                 {sequentialInterpreting ? (
                   <>
                     <Button onClick={() => { sequentialCancelRef.current = true; }}>
-                      取消
+                      {t("common.cancel")}
                     </Button>
                     {sequentialProgress !== null && (
                       <Text type="secondary">
-                        正在解读 {sequentialProgress + 1}/{sentences.length}
+                        {t("interp.progress", {
+                          current: sequentialProgress + 1,
+                          total: sentences.length,
+                        })}
                       </Text>
                     )}
                   </>
@@ -516,19 +526,21 @@ export default function Interpretation() {
                     onClick={handleSequentialInterpret}
                     disabled={!selectedProviderId || !selectedModelId || sentences.length === 0}
                   >
-                    顺序解读
+                    {t("interp.sequential")}
                   </Button>
                 )}
               </>
             )}
             <Tag color="blue">
-              解读语言：{languageLabel(languages, targetLanguage) || "原文"}
+              {t("interp.interpretLanguage", {
+                language: languageName(targetLanguage) || t("study.original"),
+              })}
             </Tag>
           </div>
           {loading ? (
             <Spin />
           ) : sentences.length === 0 ? (
-            <Empty description="暂无句子（请检查课节的字幕/歌词文件）" />
+            <Empty description={t("interp.noSentences")} />
           ) : (
             <Table
               rowKey="index"

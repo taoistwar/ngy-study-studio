@@ -17,16 +17,13 @@ import {
 import { ReloadOutlined, SaveOutlined, UndoOutlined } from "@ant-design/icons";
 import { promptApi, type PromptTemplate } from "@/services/api";
 import { useAuthStore } from "@/stores";
+import { useI18n } from "@/i18n";
 
 const { Title, Paragraph, Text } = Typography;
 const { TextArea } = Input;
 
-const LANGUAGES = [
-  { value: "zh", label: "中文模板" },
-  { value: "en", label: "English" },
-];
-
 export default function Prompts() {
+  const { t } = useI18n();
   const canEdit = useAuthStore((s) => s.can("edit_prompt"));
   const [templates, setTemplates] = useState<PromptTemplate[]>([]);
   const [activeKey, setActiveKey] = useState<string>("interpret");
@@ -36,9 +33,14 @@ export default function Prompts() {
   const [saving, setSaving] = useState(false);
 
   const current = useMemo(
-    () => templates.find((t) => t.key === activeKey && t.language === activeLang),
+    () => templates.find((tpl) => tpl.key === activeKey && tpl.language === activeLang),
     [templates, activeKey, activeLang]
   );
+
+  const languageOptions = [
+    { value: "zh", label: t("prompts.langZh") },
+    { value: "en", label: t("prompts.langEn") },
+  ];
 
   const load = async () => {
     setLoading(true);
@@ -46,7 +48,7 @@ export default function Prompts() {
       const res = await promptApi.list();
       setTemplates(res.templates ?? []);
     } catch (e) {
-      message.error(e instanceof Error ? e.message : "加载提示词模板失败");
+      message.error(e instanceof Error ? e.message : t("prompts.loadFailed"));
     } finally {
       setLoading(false);
     }
@@ -54,6 +56,8 @@ export default function Prompts() {
 
   useEffect(() => {
     void load();
+    // 只在挂载时加载一次；切换 tabs 不重新请求
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -71,11 +75,11 @@ export default function Prompts() {
         title: current.title,
       });
       setTemplates((prev) =>
-        prev.map((t) => (t.key === saved.key && t.language === saved.language ? saved : t))
+        prev.map((tpl) => (tpl.key === saved.key && tpl.language === saved.language ? saved : tpl))
       );
-      message.success("提示词模板已保存，下一次解读立即生效");
+      message.success(t("prompts.saved"));
     } catch (e) {
-      message.error(e instanceof Error ? e.message : "保存失败");
+      message.error(e instanceof Error ? e.message : t("common.saveFailed"));
     } finally {
       setSaving(false);
     }
@@ -84,22 +88,22 @@ export default function Prompts() {
   const handleReset = () => {
     if (!current) return;
     Modal.confirm({
-      title: "恢复内置模板？",
-      content: "当前修改会被内置文案覆盖，无法撤销。",
-      okText: "恢复",
+      title: t("prompts.resetConfirm"),
+      content: t("prompts.resetDesc"),
+      okText: t("prompts.resetOk"),
       okType: "danger",
-      cancelText: "取消",
+      cancelText: t("common.cancel"),
       onOk: async () => {
         try {
           const restored = await promptApi.reset(activeKey, activeLang);
           setTemplates((prev) =>
-            prev.map((t) =>
-              t.key === restored.key && t.language === restored.language ? restored : t
+            prev.map((tpl) =>
+              tpl.key === restored.key && tpl.language === restored.language ? restored : tpl
             )
           );
-          message.success("已恢复内置模板");
+          message.success(t("prompts.resetDone"));
         } catch (e) {
-          message.error(e instanceof Error ? e.message : "恢复失败");
+          message.error(e instanceof Error ? e.message : t("prompts.resetFailed"));
         }
       },
     });
@@ -119,7 +123,7 @@ export default function Prompts() {
           readOnly={!canEdit}
           rows={18}
           className="font-mono"
-          placeholder={loading ? "加载中…" : "在此编辑提示词模板"}
+          placeholder={loading ? t("common.loading") : t("prompts.editorPlaceholder")}
         />
         <div className="flex items-center justify-between mt-3">
           <Space>
@@ -130,50 +134,50 @@ export default function Prompts() {
               loading={saving}
               onClick={handleSave}
             >
-              保存
+              {t("common.save")}
             </Button>
             <Button
               icon={<UndoOutlined />}
               disabled={!canEdit || !dirty}
               onClick={() => setDraft(current?.content ?? "")}
             >
-              放弃修改
+              {t("prompts.discard")}
             </Button>
             <Button icon={<ReloadOutlined />} disabled={!canEdit} onClick={handleReset} danger>
-              恢复内置
+              {t("prompts.reset")}
             </Button>
           </Space>
-          {dirty && <Text type="warning">有未保存的修改</Text>}
+          {dirty && <Text type="warning">{t("prompts.unsaved")}</Text>}
         </div>
       </Col>
       <Col xs={24} lg={8}>
-        <Card size="small" title="可用占位符">
+        <Card size="small" title={t("prompts.fields")}>
           <Paragraph type="secondary" className="text-xs">
-            解读时按实际内容替换；未出现在此列表的花括号会原样保留。
+            {t("prompts.fieldsHint")}
           </Paragraph>
           <Space size={[6, 6]} wrap>
-            {(current?.placeholders ?? []).map((p) => (
+            {(current?.placeholders ?? []).map((placeholder) => (
               <Tag
-                key={p.name}
+                key={placeholder.name}
                 color="blue"
                 className={canEdit ? "cursor-pointer" : undefined}
-                onClick={() => appendPlaceholder(p.name)}
-                title={p.desc}
+                onClick={() => appendPlaceholder(placeholder.name)}
+                title={placeholder.desc}
               >
-                {`{${p.name}}`}
+                {`{${placeholder.name}}`}
               </Tag>
             ))}
           </Space>
         </Card>
-        <Card size="small" title="说明" className="mt-3">
+        <Card size="small" title={t("prompts.notes")} className="mt-3">
           <ul className="text-xs text-gray-500 pl-4 space-y-1">
-            <li>中文模板用于中文语言版本，英文模板用于其它语言版本。</li>
-            <li>系统会在模板末尾自动追加一条强制输出语言规则。</li>
-            <li>改动只影响之后新生成的解读/回答，已有内容不变。</li>
+            <li>{t("prompts.note1")}</li>
+            <li>{t("prompts.note2")}</li>
+            <li>{t("prompts.note3")}</li>
           </ul>
           {current && (
             <Text type="secondary" className="text-xs block mt-2">
-              最近更新：{new Date(current.updated_at).toLocaleString()}
+              {t("prompts.updated", { time: new Date(current.updated_at).toLocaleString() })}
               {current.updated_by ? ` · ${current.updated_by}` : ""}
             </Text>
           )}
@@ -186,21 +190,16 @@ export default function Prompts() {
     <div className="space-y-4 max-w-6xl mx-auto">
       <div>
         <Title level={3} className="!mb-1">
-          提示词模板
+          {t("prompts.title")}
         </Title>
         <Paragraph className="text-gray-500 !mb-0">
-          逐句解读与用户提问各有一套模板，中英文分开维护；
-          <Text strong>只有超级管理员可以修改</Text>。
+          {t("prompts.desc")}
+          <Text strong>{t("prompts.descStrong")}</Text>
         </Paragraph>
       </div>
 
       {!canEdit && (
-        <Alert
-          type="warning"
-          showIcon
-          message="当前账号只能查看模板"
-          description="修改提示词模板需要「超级管理员」权限。"
-        />
+        <Alert type="warning" showIcon message={t("prompts.readonlyTitle")} description={t("prompts.readonlyDesc")} />
       )}
 
       <Card loading={loading} className="shadow-card">
@@ -208,14 +207,14 @@ export default function Prompts() {
           activeKey={activeKey}
           onChange={setActiveKey}
           items={[
-            { key: "interpret", label: "逐句解读" },
-            { key: "qa", label: "用户提问" },
+            { key: "interpret", label: t("prompts.tabInterpret") },
+            { key: "qa", label: t("prompts.tabQa") },
           ]}
           tabBarExtraContent={
             <Segmented
               value={activeLang}
               onChange={(value) => setActiveLang(String(value))}
-              options={LANGUAGES}
+              options={languageOptions}
             />
           }
         />

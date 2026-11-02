@@ -4,6 +4,7 @@ import type { FileRecord, ASRHistory } from '@/types'
 import type { ThemeMode } from '@/theme/antdTheme'
 import { authApi, setUnauthorizedHandler, type AuthUser } from '@/services/api'
 import { clearAuthToken, getAuthToken, setAuthToken } from '@/services/authToken'
+import { normalizeLocale, useLocaleStore } from '@/i18n'
 
 interface AppState {
   // 当前选中的文件
@@ -85,6 +86,8 @@ interface AuthState {
   refresh: () => Promise<void>
   /** 改密后后端会换发新 token，用它同步 store */
   applySession: (token: string, user: AuthUser) => void
+  /** 资料被后端更新后（如切换界面语言）同步 store */
+  setUser: (user: AuthUser) => void
   clear: () => void
   /** 权限点判断，例如 can('ask') / can('edit_prompt') */
   can: (permission: string) => boolean
@@ -99,6 +102,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     const res = await authApi.login(username, password)
     setAuthToken(res.token)
     set({ token: res.token, user: res.user, ready: true })
+    useLocaleStore.getState().setLocale(normalizeLocale(res.user.default_language))
   },
 
   logout: async () => {
@@ -119,6 +123,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     try {
       const user = await authApi.me()
       set({ user, ready: true })
+      // 账号的默认语言是界面语言的权威来源：换设备/换账号后能自动跟上
+      useLocaleStore.getState().setLocale(normalizeLocale(user.default_language))
     } catch {
       clearAuthToken()
       set({ token: null, user: null, ready: true })
@@ -128,6 +134,12 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   applySession: (token, user) => {
     setAuthToken(token)
     set({ token, user, ready: true })
+    useLocaleStore.getState().setLocale(normalizeLocale(user.default_language))
+  },
+
+  setUser: (user) => {
+    set({ user })
+    useLocaleStore.getState().setLocale(normalizeLocale(user.default_language))
   },
 
   clear: () => {

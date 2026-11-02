@@ -3,6 +3,7 @@ import { DeleteOutlined, EditOutlined, ReloadOutlined } from "@ant-design/icons"
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { InterpretationItem } from "@/services/api";
+import { useI18n } from "@/i18n";
 
 const { Text } = Typography;
 
@@ -42,13 +43,14 @@ export function InterpretationBlock({
   onDelete: (item: InterpretationItem) => void;
   onRegenerate: (item: InterpretationItem) => void;
 }) {
+  const { t } = useI18n();
   const { think, markdown } = parseInterpretation(item.answer);
   return (
     <div className="p-3 rounded border border-blue-200 bg-blue-50/40 text-sm">
       <div className="flex justify-between items-center mb-2 gap-2 flex-wrap">
         <Space size={6}>
           <Tag color="blue" className="!mr-0">
-            逐句解读
+            {t("blocks.interpretation")}
           </Tag>
           {languageLabel && <Tag className="!mr-0">{languageLabel}</Tag>}
           {item.sentence_index != null && item.start_time != null && (
@@ -61,7 +63,7 @@ export function InterpretationBlock({
           {canEdit && (
             <>
               <Button type="link" size="small" icon={<EditOutlined />} onClick={() => onEdit(item)}>
-                修改
+                {t("common.edit")}
               </Button>
               <Button
                 type="link"
@@ -70,7 +72,7 @@ export function InterpretationBlock({
                 icon={<DeleteOutlined />}
                 onClick={() => onDelete(item)}
               >
-                删除
+                {t("common.delete")}
               </Button>
             </>
           )}
@@ -82,7 +84,7 @@ export function InterpretationBlock({
               loading={regenerating}
               onClick={() => onRegenerate(item)}
             >
-              重新生成
+              {t("interp.reinterpret")}
             </Button>
           )}
         </Space>
@@ -95,7 +97,7 @@ export function InterpretationBlock({
           items={[
             {
               key: "prompt",
-              label: "发送给大模型的提示词",
+              label: t("blocks.prompt"),
               children: (
                 <pre className="text-xs text-gray-600 whitespace-pre-wrap bg-white/70 p-2 rounded overflow-x-auto">
                   {item.question}
@@ -113,7 +115,7 @@ export function InterpretationBlock({
           items={[
             {
               key: "think",
-              label: "思考过程",
+              label: t("blocks.thinking"),
               children: (
                 <div className="prose prose-sm max-w-none text-gray-600 text-xs">
                   <ReactMarkdown remarkPlugins={[remarkGfm]}>{think}</ReactMarkdown>
@@ -129,7 +131,7 @@ export function InterpretationBlock({
           <ReactMarkdown remarkPlugins={[remarkGfm]}>{markdown}</ReactMarkdown>
         </div>
       ) : (
-        !think && <Text type="secondary">暂无内容</Text>
+        !think && <Text type="secondary">{t("blocks.empty")}</Text>
       )}
     </div>
   );
@@ -137,12 +139,13 @@ export function InterpretationBlock({
 
 /** 用户提问卡片：绿色标识，问 / 答分开显示 */
 export function QaBlock({ item }: { item: InterpretationItem }) {
+  const { t } = useI18n();
   const { markdown } = parseInterpretation(item.answer);
   return (
     <div className="p-3 rounded border border-green-200 bg-green-50/50 text-sm">
       <div className="flex justify-between items-center mb-1 gap-2">
         <Tag color="green" className="!mr-0">
-          我的提问
+          {t("blocks.qa")}
         </Tag>
         <Text type="secondary" className="text-xs">
           {new Date(item.created_at).toLocaleString()}
@@ -150,13 +153,13 @@ export function QaBlock({ item }: { item: InterpretationItem }) {
       </div>
       <div className="flex gap-2">
         <Text type="secondary" className="flex-shrink-0">
-          问：
+          {t("blocks.question")}
         </Text>
         <div className="whitespace-pre-wrap">{item.question}</div>
       </div>
       <div className="flex gap-2 mt-2">
         <Text type="secondary" className="flex-shrink-0">
-          答：
+          {t("blocks.answer")}
         </Text>
         <div className="text-gray-700 prose prose-sm max-w-none flex-1">
           <ReactMarkdown remarkPlugins={[remarkGfm]}>{markdown}</ReactMarkdown>

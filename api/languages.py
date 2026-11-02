@@ -24,6 +24,8 @@ class Language:
 
 LANGUAGES: Tuple[Language, ...] = (
     Language("zh", "Chinese", "中文", "简体中文", True),
+    # 繁体中文只作为界面语言与提问作答语言，不参与课程转换、也不送 TTS
+    Language("zh-TW", "Traditional Chinese", "繁體中文", "繁體中文", False, False),
     Language("en", "English", "英语", "英语", True),
     Language("ja", "Japanese", "日语", "日语", True),
     Language("ko", "Korean", "韩语", "韩语", True),
@@ -35,7 +37,8 @@ LANGUAGES: Tuple[Language, ...] = (
     Language("es", "Spanish", "西班牙语", "西班牙语", True, False),
 )
 
-_BY_CODE = {lang.code: lang for lang in LANGUAGES}
+# 代码统一小写建索引：zh-TW 这类带地区的代码也要能被 get_language("zh-TW") 命中
+_BY_CODE = {lang.code.lower(): lang for lang in LANGUAGES}
 _BY_NAME = {lang.name.lower(): lang for lang in LANGUAGES}
 
 # 可选的转换目标语言代码，接口校验用

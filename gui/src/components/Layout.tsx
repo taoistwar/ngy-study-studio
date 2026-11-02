@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import type { Key } from 'react'
+import type { ReactNode } from 'react'
 import { Outlet, useLocation, useNavigate } from 'react-router-dom'
 import {
   Layout as AntLayout,
@@ -41,12 +41,19 @@ import {
   LogoutOutlined,
   FileTextOutlined,
   UserSwitchOutlined,
+  GlobalOutlined,
 } from '@ant-design/icons'
 import ThemeToggle from './ThemeToggle'
 import Logo from './Logo'
 import { authApi } from '@/services/api'
-import { courseLanguageOptions, useLanguages } from '@/services/languages'
 import { useAuthStore } from '@/stores'
+import {
+  UI_LANGUAGE_OPTIONS,
+  localeToAccountLanguage,
+  normalizeLocale,
+  useI18n,
+  type LocaleCode,
+} from '@/i18n'
 
 const { Sider, Header, Content } = AntLayout
 const { Text } = Typography
@@ -54,8 +61,8 @@ const { Text } = Typography
 const SIDER_WIDTH = 236
 const SIDER_COLLAPSED_WIDTH = 72
 
-/** Menu key -> path (for items that share same path we use unique keys) */
-const KEY_TO_PATH: Record<string, string> = {
+/** Menu key -> path (items sharing a path use unique keys) */
+const KEY_TO_PATH: { [key: string]: string } = {
   '/': '/',
   '/offline': '/offline',
   '/offline-tasks': '/offline-tasks',
@@ -83,126 +90,124 @@ const KEY_TO_PATH: Record<string, string> = {
   '/about': '/about',
 }
 
-/** 菜单 key -> 需要的权限点；没写就是所有登录账号可见 */
-const MENU_PERMISSION: { [key: string]: string } = {
-  '/users': 'manage_users',
+type MenuSpec = {
+  key: string
+  labelKey: string
+  icon?: ReactNode
+  /** 需要的权限点；没写就是所有登录账号可见 */
+  permission?: string
+  children?: MenuSpec[]
 }
 
-const menuItems: MenuProps['items'] = [
-  { key: '/', icon: <HomeOutlined />, label: '首页' },
+const MENU_SPEC: MenuSpec[] = [
+  { key: '/', labelKey: 'nav.home', icon: <HomeOutlined /> },
   {
     key: 'study',
+    labelKey: 'nav.studyPlatform',
     icon: <BookOutlined />,
-    label: '学习平台',
     children: [
-      { key: '/courses', icon: <BookOutlined />, label: '课程' },
-      { key: '/interpretation', icon: <BulbOutlined />, label: '解读' },
-
-      { key: 'study-files', icon: <FolderOutlined />, label: '文件管理' },
+      { key: '/courses', labelKey: 'nav.courses', icon: <BookOutlined /> },
+      { key: '/interpretation', labelKey: 'nav.interpretation', icon: <BulbOutlined /> },
+      { key: 'study-files', labelKey: 'nav.fileManager', icon: <FolderOutlined /> },
     ],
   },
   {
     key: 'llm',
+    labelKey: 'nav.llm',
     icon: <RobotOutlined />,
-    label: '大模型',
     children: [
-      { key: '/llm/providers', icon: <ApiOutlined />, label: '提供方管理' },
-      { key: '/llm/models', icon: <RobotOutlined />, label: '模型管理' },
+      { key: '/llm/providers', labelKey: 'nav.providers', icon: <ApiOutlined /> },
+      { key: '/llm/models', labelKey: 'nav.models', icon: <RobotOutlined /> },
     ],
   },
   {
     key: 'media',
+    labelKey: 'nav.media',
     icon: <AppstoreOutlined />,
-    label: '媒体处理',
     children: [
       {
         key: 'asr',
+        labelKey: 'nav.asr',
         icon: <AudioOutlined />,
-        label: '语音识别',
         children: [
-          { key: '/offline', icon: <AudioOutlined />, label: '离线识别' },
-          { key: '/realtime', icon: <SoundOutlined />, label: '录音识别' },
-          { key: '/streaming', icon: <ThunderboltOutlined />, label: '流式识别' },
-          { key: '/history', icon: <HistoryOutlined />, label: '识别记录' },
+          { key: '/offline', labelKey: 'nav.offlineAsr', icon: <AudioOutlined /> },
+          { key: '/realtime', labelKey: 'nav.realtimeAsr', icon: <SoundOutlined /> },
+          { key: '/streaming', labelKey: 'nav.streamingAsr', icon: <ThunderboltOutlined /> },
+          { key: '/history', labelKey: 'nav.asrHistory', icon: <HistoryOutlined /> },
         ],
       },
       {
         key: 'tts',
+        labelKey: 'nav.tts',
         icon: <CustomerServiceOutlined />,
-        label: '语音合成',
         children: [
-          { key: '/voices', icon: <TeamOutlined />, label: '音色管理' },
-          { key: '/voice-preview', icon: <PlayCircleOutlined />, label: '音色预览' },
-          { key: '/offline-tts', icon: <AudioOutlined />, label: '离线合成' },
-          { key: '/tts-records', icon: <HistoryOutlined />, label: '合成记录' },
+          { key: '/voices', labelKey: 'nav.voices', icon: <TeamOutlined /> },
+          { key: '/voice-preview', labelKey: 'nav.voicePreview', icon: <PlayCircleOutlined /> },
+          { key: '/offline-tts', labelKey: 'nav.offlineTts', icon: <AudioOutlined /> },
+          { key: '/tts-records', labelKey: 'nav.synthesisRecords', icon: <HistoryOutlined /> },
         ],
       },
-      { key: 'audio-merge', icon: <MergeCellsOutlined />, label: '媒体合并' },
-      { key: '/offline-tasks', icon: <ScheduleOutlined />, label: '离线任务' },
-      { key: 'audio-files', icon: <FolderOutlined />, label: '文件管理' },
+      { key: 'audio-merge', labelKey: 'nav.merge', icon: <MergeCellsOutlined /> },
+      { key: '/offline-tasks', labelKey: 'nav.offlineTasks', icon: <ScheduleOutlined /> },
+      { key: 'audio-files', labelKey: 'nav.fileManager', icon: <FolderOutlined /> },
     ],
   },
-  { key: '/prompts', icon: <FileTextOutlined />, label: '提示词模板' },
-  { key: '/users', icon: <UserSwitchOutlined />, label: '用户管理' },
-  { key: '/settings', icon: <SettingOutlined />, label: '全局配置' },
-  { key: '/help', icon: <QuestionCircleOutlined />, label: '帮助中心' },
-  { key: '/about', icon: <UserOutlined />, label: '关于' },
+  { key: '/prompts', labelKey: 'nav.prompts', icon: <FileTextOutlined /> },
+  {
+    key: '/users',
+    labelKey: 'nav.users',
+    icon: <UserSwitchOutlined />,
+    permission: 'manage_users',
+  },
+  { key: '/settings', labelKey: 'nav.settings', icon: <SettingOutlined /> },
+  { key: '/help', labelKey: 'nav.help', icon: <QuestionCircleOutlined /> },
+  { key: '/about', labelKey: 'nav.about', icon: <UserOutlined /> },
 ]
 
-type MenuNode = {
-  key?: Key
-  label?: unknown
-  children?: MenuNode[]
-}
-
-const MENU_TREE = menuItems as MenuNode[]
-
 /** 按当前账号的权限点裁剪菜单；父级菜单被裁空后自动消失 */
-function filterMenuByPermission(nodes: MenuNode[], can: (permission: string) => boolean): MenuNode[] {
+function filterMenu(nodes: MenuSpec[], can: (permission: string) => boolean): MenuSpec[] {
   return nodes.flatMap((node) => {
-    const required = MENU_PERMISSION[String(node.key)]
-    if (required && !can(required)) return []
+    if (node.permission && !can(node.permission)) return []
     if (node.children) {
-      const children = filterMenuByPermission(node.children, can)
+      const children = filterMenu(node.children, can)
       return children.length > 0 ? [{ ...node, children }] : []
     }
     return [node]
   })
 }
 
-/** 菜单 key -> 中文名，用于面包屑 */
-const MENU_LABELS: Record<string, string> = {}
-  ; (function collectLabels(nodes: MenuNode[]) {
-    nodes.forEach((node) => {
-      const key = String(node.key)
-      if (typeof node.label === 'string') MENU_LABELS[key] = node.label
-      if (node.children) collectLabels(node.children)
-    })
-  })(MENU_TREE)
+function buildMenuItems(
+  nodes: MenuSpec[],
+  t: (key: string) => string,
+): NonNullable<MenuProps['items']> {
+  return nodes.map((node) => ({
+    key: node.key,
+    icon: node.icon,
+    label: t(node.labelKey),
+    ...(node.children ? { children: buildMenuItems(node.children, t) } : {}),
+  }))
+}
 
 /** Path -> 菜单中真实存在的 key（同一路径有多个入口时取菜单树里第一个） */
-const PATH_TO_KEY: Record<string, string> = {}
-  ; (function collectPathKeys(nodes: MenuNode[]) {
-    nodes.forEach((node) => {
-      const key = String(node.key)
-      const path = KEY_TO_PATH[key]
-      if (path && !node.children && PATH_TO_KEY[path] == null) PATH_TO_KEY[path] = key
-      if (node.children) collectPathKeys(node.children)
-    })
-  })(MENU_TREE)
+const PATH_TO_KEY: { [key: string]: string } = {}
+;(function collectPathKeys(nodes: MenuSpec[]) {
+  nodes.forEach((node) => {
+    const path = KEY_TO_PATH[node.key]
+    if (path && !node.children && PATH_TO_KEY[path] == null) PATH_TO_KEY[path] = node.key
+    if (node.children) collectPathKeys(node.children)
+  })
+})(MENU_SPEC)
 
 // /files 有多个入口，统一高亮「媒体处理 > 文件管理」
 PATH_TO_KEY['/files'] = 'audio-files'
 
-/** 在菜单树中查找 key，返回从根到该节点的 key 路径 */
-function findKeyPath(nodes: MenuNode[], target: string, trail: string[] = []): string[] | null {
+/** 在菜单树中查找 key，返回从根到该节点的节点路径 */
+function findSpecPath(nodes: MenuSpec[], target: string, trail: MenuSpec[] = []): MenuSpec[] | null {
   for (const node of nodes) {
-    const key = String(node.key)
-    const nextTrail = [...trail, key]
-    if (key === target) return nextTrail
-
+    const nextTrail = [...trail, node]
+    if (node.key === target) return nextTrail
     if (node.children && node.children.length > 0) {
-      const found = findKeyPath(node.children, target, nextTrail)
+      const found = findSpecPath(node.children, target, nextTrail)
       if (found) return found
     }
   }
@@ -221,66 +226,76 @@ function resolveSelectedKey(pathname: string): string {
 }
 
 /** 顶栏标题：按路径前缀匹配，最长优先 */
-const PAGE_META: Array<{ match: string; title: string; subtitle?: string }> = [
-  { match: '/', title: '首页', subtitle: '总览与快捷入口' },
-  { match: '/courses', title: '课程', subtitle: '课程 · 章节 · 课节' },
-  { match: '/study', title: '学习', subtitle: '逐句精听与跟读' },
-  { match: '/interpretation', title: '解读', subtitle: '大模型解读课程内容' },
-  { match: '/llm/providers', title: '提供方管理', subtitle: '接口地址、密钥与限流 RPM' },
-  { match: '/llm/models', title: '模型管理', subtitle: '模型能力与可用列表' },
-  { match: '/files/translate', title: '歌词翻译', subtitle: '译文与时间轴对齐' },
-  { match: '/files/dub', title: '文件配音', subtitle: '按片段合成配音' },
-  { match: '/files/child', title: '子文件详情', subtitle: '片段识别与字幕' },
-  { match: '/files', title: '文件管理', subtitle: '媒体文件与子文件' },
-  { match: '/merge', title: '媒体合并', subtitle: '音视频拼接与导出' },
-  { match: '/offline', title: '离线识别', subtitle: '上传音频批量转写' },
-  { match: '/realtime', title: '录音识别', subtitle: '录完音再识别' },
-  { match: '/streaming', title: '流式识别', subtitle: '边说边出字' },
-  { match: '/history', title: '识别记录', subtitle: '历史结果与字幕' },
-  { match: '/voices', title: '音色管理', subtitle: '音色与参考音频' },
-  { match: '/voice-preview', title: '音色预览', subtitle: '试听合成效果' },
-  { match: '/offline-tts', title: '离线合成', subtitle: '文本转语音' },
-  { match: '/tts-records', title: '合成记录', subtitle: '合成任务进度与片段编辑' },
-  { match: '/offline-tasks', title: '离线任务', subtitle: '排队、进度与日志' },
-  { match: '/settings', title: '全局配置', subtitle: 'GPU 显存策略与应用级开关' },
-  { match: '/users', title: '用户管理', subtitle: '账号、角色与默认语言' },
-  { match: '/prompts', title: '提示词模板', subtitle: '解读与提问的提示词' },
-  { match: '/help', title: '帮助中心', subtitle: '使用说明与常见问题' },
-  { match: '/about', title: '关于', subtitle: '作者与项目信息' },
+const PAGE_META: Array<{ match: string; titleKey: string; subtitleKey?: string }> = [
+  { match: '/', titleKey: 'page.home', subtitleKey: 'page.homeSub' },
+  { match: '/courses', titleKey: 'page.courses', subtitleKey: 'page.coursesSub' },
+  { match: '/study', titleKey: 'page.study', subtitleKey: 'page.studySub' },
+  {
+    match: '/interpretation',
+    titleKey: 'page.interpretation',
+    subtitleKey: 'page.interpretationSub',
+  },
+  { match: '/llm/providers', titleKey: 'page.providers', subtitleKey: 'page.providersSub' },
+  { match: '/llm/models', titleKey: 'page.models', subtitleKey: 'page.modelsSub' },
+  { match: '/files/translate', titleKey: 'page.translate', subtitleKey: 'page.translateSub' },
+  { match: '/files/dub', titleKey: 'page.dub', subtitleKey: 'page.dubSub' },
+  { match: '/files/child', titleKey: 'page.childFile', subtitleKey: 'page.childFileSub' },
+  { match: '/files', titleKey: 'page.files', subtitleKey: 'page.filesSub' },
+  { match: '/merge', titleKey: 'nav.merge', subtitleKey: 'page.mergeSub' },
+  { match: '/offline', titleKey: 'nav.offlineAsr', subtitleKey: 'page.offlineSub' },
+  { match: '/realtime', titleKey: 'nav.realtimeAsr', subtitleKey: 'page.realtimeSub' },
+  { match: '/streaming', titleKey: 'nav.streamingAsr', subtitleKey: 'page.streamingSub' },
+  { match: '/history', titleKey: 'nav.asrHistory', subtitleKey: 'page.historySub' },
+  { match: '/voices', titleKey: 'nav.voices', subtitleKey: 'page.voicesSub' },
+  { match: '/voice-preview', titleKey: 'nav.voicePreview', subtitleKey: 'page.voicePreviewSub' },
+  { match: '/offline-tts', titleKey: 'nav.offlineTts', subtitleKey: 'page.offlineTtsSub' },
+  { match: '/tts-records', titleKey: 'nav.synthesisRecords', subtitleKey: 'page.ttsRecordsSub' },
+  { match: '/offline-tasks', titleKey: 'nav.offlineTasks', subtitleKey: 'page.offlineTasksSub' },
+  { match: '/settings', titleKey: 'page.settings', subtitleKey: 'page.settingsSub' },
+  { match: '/users', titleKey: 'page.users', subtitleKey: 'page.usersSub' },
+  { match: '/prompts', titleKey: 'page.prompts', subtitleKey: 'page.promptsSub' },
+  { match: '/help', titleKey: 'page.help', subtitleKey: 'page.helpSub' },
+  { match: '/about', titleKey: 'page.about', subtitleKey: 'page.aboutSub' },
 ]
 
 function resolvePageMeta(pathname: string) {
-  const matched = [...PAGE_META]
-    .sort((a, b) => b.match.length - a.match.length)
-    .find((item) => (item.match === '/' ? pathname === '/' : pathname.startsWith(item.match)))
-  return matched ?? { title: 'Study Studio', subtitle: '' }
+  return (
+    [...PAGE_META]
+      .sort((a, b) => b.match.length - a.match.length)
+      .find((item) => (item.match === '/' ? pathname === '/' : pathname.startsWith(item.match))) ?? {
+      titleKey: 'nav.brandSubtitle',
+      subtitleKey: '',
+    }
+  )
 }
 
 interface ProfileFormValues {
   display_name: string
-  default_language: string
+  default_language: LocaleCode
   old_password?: string
   new_password?: string
 }
+
+const LOCALE_OPTIONS = UI_LANGUAGE_OPTIONS.map((item) => ({
+  value: item.value,
+  label: item.label,
+}))
 
 export default function Layout() {
   const navigate = useNavigate()
   const location = useLocation()
   const [collapsed, setCollapsed] = useState(false)
+  const { t, locale, setLocale } = useI18n()
 
   const user = useAuthStore((s) => s.user)
   const can = useAuthStore((s) => s.can)
   const logout = useAuthStore((s) => s.logout)
-  const languages = useLanguages()
   const [profileForm] = Form.useForm<ProfileFormValues>()
   const [profileOpen, setProfileOpen] = useState(false)
   const [savingProfile, setSavingProfile] = useState(false)
 
-  const visibleMenuItems = useMemo(
-    () => filterMenuByPermission(MENU_TREE, can) as MenuProps['items'],
-    [can, user],
-  )
-  const languageOptions = courseLanguageOptions(languages)
+  const visibleMenu = useMemo(() => filterMenu(MENU_SPEC, can), [can, user])
+  const visibleMenuItems = useMemo(() => buildMenuItems(visibleMenu, t), [visibleMenu, t])
 
   const selectedKeys = useMemo(
     () => [resolveSelectedKey(location.pathname)],
@@ -288,8 +303,8 @@ export default function Layout() {
   )
 
   const ancestorKeys = useMemo(() => {
-    const trail = findKeyPath(MENU_TREE, selectedKeys[0])
-    return trail ? trail.slice(0, -1) : []
+    const trail = findSpecPath(MENU_SPEC, selectedKeys[0])
+    return trail ? trail.slice(0, -1).map((node) => node.key) : []
   }, [selectedKeys])
 
   const [openKeys, setOpenKeys] = useState<string[]>(ancestorKeys)
@@ -303,23 +318,39 @@ export default function Layout() {
 
   // 面包屑：菜单层级 + 当前页面名，避免与页面内的一级标题重复
   const crumbs = useMemo(() => {
-    const trail = findKeyPath(MENU_TREE, selectedKeys[0]) ?? []
-    const ancestors = trail
-      .slice(0, -1)
-      .map((key) => MENU_LABELS[key])
-      .filter(Boolean)
-    return [...ancestors, pageMeta.title]
-  }, [selectedKeys, pageMeta])
+    const trail = findSpecPath(MENU_SPEC, selectedKeys[0]) ?? []
+    const ancestors = trail.slice(0, -1).map((node) => t(node.labelKey))
+    return [...ancestors, t(pageMeta.titleKey)].filter(Boolean)
+  }, [selectedKeys, pageMeta, t])
 
   const handleMenuClick: MenuProps['onClick'] = ({ key }) => {
-    const path = KEY_TO_PATH[key as string] ?? key
-    navigate(path)
+    navigate(KEY_TO_PATH[key as string] ?? key)
+  }
+
+  /** 切换界面语言：本地立即生效，同时写回账号（下次登录/换设备仍生效） */
+  const handleLocaleChange = async (next: LocaleCode) => {
+    if (next === locale) return
+    setLocale(next)
+    if (!user) return
+    try {
+      const updated = await authApi.updateProfile({
+        default_language: localeToAccountLanguage(next),
+      })
+      useAuthStore.getState().setUser(updated)
+      message.success(t('auth.languageSwitched'))
+    } catch (e) {
+      message.warning(
+        t('auth.languageSaveFailed', {
+          error: e instanceof Error ? e.message : String(e),
+        }),
+      )
+    }
   }
 
   const openProfile = () => {
     profileForm.setFieldsValue({
       display_name: user?.display_name ?? '',
-      default_language: user?.default_language ?? 'zh',
+      default_language: normalizeLocale(user?.default_language),
       old_password: '',
       new_password: '',
     })
@@ -333,17 +364,17 @@ export default function Layout() {
       if (values.new_password) {
         const res = await authApi.changePassword(values.old_password ?? '', values.new_password)
         useAuthStore.getState().applySession(res.token, res.user)
-        message.success('密码已修改，其它设备上的登录已失效')
+        message.success(t('auth.passwordChanged'))
       }
-      await authApi.updateProfile({
+      const updated = await authApi.updateProfile({
         display_name: values.display_name,
-        default_language: values.default_language,
+        default_language: localeToAccountLanguage(values.default_language),
       })
-      await useAuthStore.getState().refresh()
-      message.success('账号设置已保存')
+      useAuthStore.getState().setUser(updated)
+      message.success(t('auth.profileSaved'))
       setProfileOpen(false)
     } catch (e) {
-      message.error(e instanceof Error ? e.message : '保存失败')
+      message.error(e instanceof Error ? e.message : t('common.saveFailed'))
     } finally {
       setSavingProfile(false)
     }
@@ -362,15 +393,20 @@ export default function Layout() {
         <div className="py-1">
           <div>{user?.display_name || user?.username}</div>
           <Text type="secondary" className="text-xs">
-            {user?.role_label}
+            {user ? t(`role.${user.role}`) : ''}
           </Text>
         </div>
       ),
     },
     { type: 'divider' },
-    { key: 'profile', icon: <UserOutlined />, label: '账号设置' },
-    { key: 'logout', icon: <LogoutOutlined />, label: '退出登录', danger: true },
+    { key: 'profile', icon: <UserOutlined />, label: t('auth.accountSettings') },
+    { key: 'logout', icon: <LogoutOutlined />, label: t('auth.logout'), danger: true },
   ]
+
+  const localeMenu: MenuProps['items'] = UI_LANGUAGE_OPTIONS.map((item) => ({
+    key: item.value,
+    label: item.label,
+  }))
 
   return (
     <AntLayout hasSider style={{ minHeight: '100vh' }}>
@@ -391,7 +427,7 @@ export default function Layout() {
           {!collapsed && (
             <div className="brand-text">
               <div className="brand-title">Study Studio</div>
-              <div className="brand-subtitle">多媒体学习工作台</div>
+              <div className="brand-subtitle">{t('nav.brandSubtitle')}</div>
             </div>
           )}
         </div>
@@ -406,11 +442,11 @@ export default function Layout() {
         />
         <div className="app-sider-footer">
           {collapsed ? (
-            <span>v1.0</span>
+            <span>{t('nav.version')}</span>
           ) : (
             <>
-              <span>本地运行 · 数据不外传</span>
-              <span>v1.0</span>
+              <span>{t('nav.localOnly')}</span>
+              <span>{t('nav.version')}</span>
             </>
           )}
         </div>
@@ -421,11 +457,11 @@ export default function Layout() {
           <Button
             type="text"
             shape="circle"
-            aria-label={collapsed ? '展开导航' : '收起导航'}
+            aria-label={collapsed ? t('nav.expandNav') : t('nav.collapseNav')}
             icon={collapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />}
             onClick={() => setCollapsed((prev) => !prev)}
           />
-          <nav className="app-breadcrumb" aria-label="当前位置">
+          <nav className="app-breadcrumb" aria-label={t('nav.breadcrumb')}>
             {crumbs.map((crumb, index) => {
               const isLast = index === crumbs.length - 1
               return (
@@ -433,7 +469,7 @@ export default function Layout() {
                   {index > 0 && <span className="crumb-sep">/</span>}
                   <span
                     className={isLast ? 'crumb-current' : 'crumb'}
-                    title={isLast ? pageMeta.subtitle : undefined}
+                    title={isLast ? t(pageMeta.subtitleKey ?? '') : undefined}
                   >
                     {crumb}
                   </span>
@@ -443,6 +479,18 @@ export default function Layout() {
           </nav>
           <div style={{ flex: 1 }} />
           <Space size={4}>
+            <Dropdown
+              trigger={['click']}
+              placement="bottomRight"
+              menu={{
+                items: localeMenu,
+                selectable: true,
+                selectedKeys: [locale],
+                onClick: ({ key }) => void handleLocaleChange(key as LocaleCode),
+              }}
+            >
+              <Button type="text" shape="circle" aria-label={t('auth.uiLanguage')} icon={<GlobalOutlined />} />
+            </Dropdown>
             <ThemeToggle />
             <Dropdown
               trigger={['click']}
@@ -460,7 +508,7 @@ export default function Layout() {
                   <UserOutlined />
                   <span className="hidden sm:inline">{user?.display_name || user?.username}</span>
                   <Tag color="blue" className="!mr-0">
-                    {user?.role_label}
+                    {user ? t(`role.${user.role}`) : ''}
                   </Tag>
                 </Space>
               </Button>
@@ -476,36 +524,42 @@ export default function Layout() {
       </AntLayout>
 
       <Modal
-        title="账号设置"
+        title={t('auth.accountSettings')}
         open={profileOpen}
         onCancel={() => setProfileOpen(false)}
         onOk={handleProfileSave}
         confirmLoading={savingProfile}
-        okText="保存"
-        cancelText="取消"
+        okText={t('common.save')}
+        cancelText={t('common.cancel')}
         forceRender
       >
         <Form form={profileForm} layout="vertical">
-          <Form.Item name="display_name" label="显示名" rules={[{ required: true, message: '请输入显示名' }]}>
-            <Input placeholder="界面上显示的名字" />
+          <Form.Item
+            name="display_name"
+            label={t('auth.displayName')}
+            rules={[{ required: true, message: t('auth.displayNameRequired') }]}
+          >
+            <Input placeholder={t('auth.displayNamePlaceholder')} />
           </Form.Item>
           <Form.Item
             name="default_language"
-            label="默认语言"
-            extra="界面国际化与提问作答使用该语言；逐句解读按所看语言版本强制对应语言。"
+            label={t('auth.defaultLanguage')}
+            extra={t('auth.defaultLanguageExtra')}
           >
-            <Select options={languageOptions} />
+            <Select options={LOCALE_OPTIONS} />
           </Form.Item>
-          <Form.Item name="old_password" label="原密码" extra="不修改密码时留空">
-            <Input.Password placeholder="原密码" autoComplete="current-password" />
+          <Form.Item name="old_password" label={t('auth.oldPassword')} extra={t('auth.oldPasswordExtra')}>
+            <Input.Password placeholder={t('auth.oldPassword')} autoComplete="current-password" />
           </Form.Item>
           <Form.Item
             name="new_password"
-            label="新密码"
-            rules={[{ min: 6, message: '新密码至少 6 位' }]}
-            dependencies={['old_password']}
+            label={t('auth.newPassword')}
+            rules={[{ min: 6, message: t('auth.newPasswordMin') }]}
           >
-            <Input.Password placeholder="至少 6 位，留空表示不修改" autoComplete="new-password" />
+            <Input.Password
+              placeholder={t('auth.newPasswordPlaceholder')}
+              autoComplete="new-password"
+            />
           </Form.Item>
         </Form>
       </Modal>

@@ -18,15 +18,15 @@ import {
 } from "antd";
 import { PlusOutlined, ReloadOutlined } from "@ant-design/icons";
 import type { ColumnsType } from "antd/es/table";
-import {
-  authApi,
-  userApi,
-  type AuthMeta,
-  type AuthUser,
-  type UserRole,
-} from "@/services/api";
-import { courseLanguageOptions, languageLabel, useLanguages } from "@/services/languages";
+import { authApi, userApi, type AuthMeta, type AuthUser, type UserRole } from "@/services/api";
 import { useAuthStore } from "@/stores";
+import {
+  UI_LANGUAGE_OPTIONS,
+  localeToAccountLanguage,
+  normalizeLocale,
+  useI18n,
+  type LocaleCode,
+} from "@/i18n";
 
 const { Title, Paragraph, Text } = Typography;
 
@@ -37,18 +37,29 @@ const ROLE_COLORS: Record<string, string> = {
   superadmin: "red",
 };
 
+const LANGUAGE_OPTIONS = UI_LANGUAGE_OPTIONS.map((item) => ({
+  value: item.value,
+  label: item.label,
+}));
+
+function languageLabelOf(value: string): string {
+  return (
+    UI_LANGUAGE_OPTIONS.find((item) => item.value === normalizeLocale(value))?.label ?? value
+  );
+}
+
 interface UserFormValues {
   username?: string;
   password?: string;
   display_name?: string;
   role: UserRole;
-  default_language: string;
+  default_language: LocaleCode;
   enabled?: boolean;
 }
 
 export default function Users() {
+  const { t } = useI18n();
   const [form] = Form.useForm<UserFormValues>();
-  const languages = useLanguages();
   const currentUser = useAuthStore((s) => s.user);
   const canManage = useAuthStore((s) => s.can("manage_users"));
 
@@ -62,8 +73,7 @@ export default function Users() {
   const isSuperAdmin = currentUser?.role === "superadmin";
   const roleOptions = (meta?.roles ?? [])
     .filter((r) => isSuperAdmin || r.value !== "superadmin")
-    .map((r) => ({ value: r.value, label: r.label }));
-  const languageOptions = courseLanguageOptions(languages);
+    .map((r) => ({ value: r.value, label: t(`role.${r.value}`) }));
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -71,11 +81,11 @@ export default function Users() {
       const res = await userApi.list();
       setUsers(res.users ?? []);
     } catch (e) {
-      message.error(e instanceof Error ? e.message : "加载用户失败");
+      message.error(e instanceof Error ? e.message : t("users.loadFailed"));
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [t]);
 
   useEffect(() => {
     if (!canManage) return;
@@ -88,18 +98,14 @@ export default function Users() {
 
   if (!canManage) {
     return (
-      <Result
-        status="403"
-        title="没有权限"
-        subTitle="用户管理仅对系统管理员和超级管理员开放。"
-      />
+      <Result status="403" title={t("users.noPermission")} subTitle={t("users.noPermissionDesc")} />
     );
   }
 
   const openCreate = () => {
     setEditing(null);
     form.resetFields();
-    form.setFieldsValue({ role: "user", default_language: "zh" });
+    form.setFieldsValue({ role: "user", default_language: "zh-CN" });
     setModalOpen(true);
   };
 
@@ -109,7 +115,7 @@ export default function Users() {
     form.setFieldsValue({
       display_name: user.display_name,
       role: user.role,
-      default_language: user.default_language,
+      default_language: normalizeLocale(user.default_language),
       enabled: user.enabled,
     });
     setModalOpen(true);
@@ -123,7 +129,7 @@ export default function Users() {
         await userApi.update(editing.id, {
           display_name: values.display_name,
           role: values.role,
-          default_language: values.default_language,
+          default_language: localeToAccountLanguage(values.default_language),
           enabled: values.enabled,
           password: values.password?.trim() ? values.password : undefined,
         });
@@ -133,15 +139,15 @@ export default function Users() {
           password: values.password ?? "",
           role: values.role,
           display_name: values.display_name,
-          default_language: values.default_language,
+          default_language: localeToAccountLanguage(values.default_language),
         });
       }
-      message.success(editing ? "用户已更新" : "用户已创建");
+      message.success(editing ? t("users.updated") : t("users.created"));
       setModalOpen(false);
       setEditing(null);
       await load();
     } catch (e) {
-      message.error(e instanceof Error ? e.message : "保存失败");
+      message.error(e instanceof Error ? e.message : t("common.saveFailed"));
     } finally {
       setSaving(false);
     }
@@ -150,48 +156,50 @@ export default function Users() {
   const handleDelete = async (user: AuthUser) => {
     try {
       await userApi.remove(user.id);
-      message.success("已删除");
+      message.success(t("common.deleted"));
       await load();
     } catch (e) {
-      message.error(e instanceof Error ? e.message : "删除失败");
+      message.error(e instanceof Error ? e.message : t("common.deleteFailed"));
     }
   };
 
   const columns: ColumnsType<AuthUser> = [
     {
-      title: "用户名",
+      title: t("users.username"),
       dataIndex: "username",
       key: "username",
       render: (_, row) => (
         <Space size={6}>
           <Text strong>{row.username}</Text>
-          {row.id === currentUser?.id && <Tag color="processing">当前账号</Tag>}
-          {!row.enabled && <Tag>已停用</Tag>}
+          {row.id === currentUser?.id && <Tag color="processing">{t("users.current")}</Tag>}
+          {!row.enabled && <Tag>{t("users.disabledTag")}</Tag>}
         </Space>
       ),
     },
-    { title: "显示名", dataIndex: "display_name", key: "display_name" },
+    { title: t("users.displayName"), dataIndex: "display_name", key: "display_name" },
     {
-      title: "角色",
+      title: t("users.role"),
       dataIndex: "role",
       key: "role",
-      render: (_, row) => <Tag color={ROLE_COLORS[row.role]}>{row.role_label}</Tag>,
+      render: (_, row) => (
+        <Tag color={ROLE_COLORS[row.role]}>{t(`role.${row.role}`)}</Tag>
+      ),
     },
     {
-      title: "默认语言",
+      title: t("users.defaultLanguage"),
       dataIndex: "default_language",
       key: "default_language",
-      render: (_, row) => languageLabel(languages, row.default_language) || row.default_language,
+      render: (_, row) => languageLabelOf(row.default_language),
     },
     {
-      title: "最后登录",
+      title: t("users.lastLogin"),
       dataIndex: "last_login_at",
       key: "last_login_at",
       render: (_, row) =>
         row.last_login_at ? new Date(row.last_login_at).toLocaleString() : "-",
     },
     {
-      title: "操作",
+      title: t("common.actions"),
       key: "action",
       width: 160,
       render: (_, row) => {
@@ -199,14 +207,14 @@ export default function Users() {
         return (
           <Space size="small">
             <Button type="link" size="small" disabled={locked} onClick={() => openEdit(row)}>
-              编辑
+              {t("common.edit")}
             </Button>
             <Popconfirm
-              title="删除该用户？"
-              description="删除后该账号立即失效，历史解读记录保留。"
-              okText="删除"
+              title={t("users.deleteConfirm")}
+              description={t("users.deleteDesc")}
+              okText={t("common.delete")}
               okType="danger"
-              cancelText="取消"
+              cancelText={t("common.cancel")}
               disabled={locked || row.id === currentUser?.id}
               onConfirm={() => handleDelete(row)}
             >
@@ -216,7 +224,7 @@ export default function Users() {
                 danger
                 disabled={locked || row.id === currentUser?.id}
               >
-                删除
+                {t("common.delete")}
               </Button>
             </Popconfirm>
           </Space>
@@ -226,13 +234,17 @@ export default function Users() {
   ];
 
   const permissionColumns: ColumnsType<{ label: string; value: string }> = [
-    { title: "权限", dataIndex: "label", key: "label" },
+    { title: t("users.permission"), dataIndex: "label", key: "label" },
     ...(meta?.roles ?? []).map((role) => ({
-      title: role.label,
+      title: t(`role.${role.value}`),
       key: role.value,
       align: "center" as const,
       render: (_: unknown, row: { value: string }) =>
-        role.permissions.includes(row.value) ? <Tag color="green">可</Tag> : <Text type="secondary">—</Text>,
+        role.permissions.includes(row.value) ? (
+          <Tag color="green">{t("users.allowed")}</Tag>
+        ) : (
+          <Text type="secondary">—</Text>
+        ),
     })),
   ];
 
@@ -241,18 +253,16 @@ export default function Users() {
       <div className="flex items-start justify-between gap-4">
         <div>
           <Title level={3} className="!mb-1">
-            用户管理
+            {t("users.title")}
           </Title>
-          <Paragraph className="text-gray-500 !mb-0">
-            账号的默认语言用于界面国际化和提问作答；角色决定可执行的操作。
-          </Paragraph>
+          <Paragraph className="text-gray-500 !mb-0">{t("users.desc")}</Paragraph>
         </div>
         <Space>
           <Button icon={<ReloadOutlined />} loading={loading} onClick={() => load()}>
-            刷新
+            {t("common.refresh")}
           </Button>
           <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>
-            新建用户
+            {t("users.new")}
           </Button>
         </Space>
       </div>
@@ -261,12 +271,12 @@ export default function Users() {
         <Alert
           type="info"
           showIcon
-          message="系统管理员不能创建或修改超级管理员账号"
-          description="超级管理员账号只接受超级管理员本人的管理操作。"
+          message={t("users.adminCannotSuper")}
+          description={t("users.adminCannotSuperDesc")}
         />
       )}
 
-      <Card title="账号列表" className="shadow-card">
+      <Card title={t("users.accountList")} className="shadow-card">
         <Table
           rowKey="id"
           loading={loading}
@@ -277,18 +287,21 @@ export default function Users() {
         />
       </Card>
 
-      <Card title="角色权限对照" className="shadow-card">
+      <Card title={t("users.permissionTable")} className="shadow-card">
         <Table
           rowKey="value"
           size="small"
           pagination={false}
           columns={permissionColumns}
-          dataSource={meta?.permissions ?? []}
+          dataSource={(meta?.permissions ?? []).map((p) => ({
+            value: p.value,
+            label: t(`perm.${p.value}`),
+          }))}
         />
       </Card>
 
       <Modal
-        title={editing ? `编辑用户 · ${editing.username}` : "新建用户"}
+        title={editing ? t("users.editTitle", { username: editing.username }) : t("users.new")}
         open={modalOpen}
         onCancel={() => {
           setModalOpen(false);
@@ -296,8 +309,8 @@ export default function Users() {
         }}
         onOk={handleSave}
         confirmLoading={saving}
-        okText="保存"
-        cancelText="取消"
+        okText={t("common.save")}
+        cancelText={t("common.cancel")}
         forceRender
         width={560}
       >
@@ -305,54 +318,62 @@ export default function Users() {
           {!editing && (
             <Form.Item
               name="username"
-              label="用户名"
-              rules={[{ required: true, min: 2, message: "用户名至少 2 个字符" }]}
+              label={t("users.username")}
+              rules={[{ required: true, min: 2, message: t("users.usernameMin") }]}
             >
-              <Input placeholder="登录用户名" autoComplete="off" />
+              <Input placeholder={t("users.usernamePlaceholder")} autoComplete="off" />
             </Form.Item>
           )}
           <Form.Item
             name="display_name"
-            label="显示名"
-            extra={editing ? undefined : "留空则与用户名相同"}
+            label={t("users.displayName")}
+            extra={editing ? undefined : t("users.displayNameExtra")}
           >
-            <Input placeholder="界面上显示的名字" />
+            <Input placeholder={t("users.displayName")} />
           </Form.Item>
           <Form.Item
             name="password"
-            label={editing ? "重置密码" : "密码"}
+            label={editing ? t("users.passwordReset") : t("users.password")}
             rules={
               editing
-                ? [{ min: 6, message: "密码至少 6 位" }]
-                : [{ required: true, min: 6, message: "密码至少 6 位" }]
+                ? [{ min: 6, message: t("users.passwordMin") }]
+                : [{ required: true, min: 6, message: t("users.passwordMin") }]
             }
-            extra={editing ? "留空表示不修改；修改后该账号会被强制下线" : undefined}
+            extra={editing ? t("users.passwordResetExtra") : undefined}
           >
-            <Input.Password placeholder={editing ? "不修改请留空" : "至少 6 位"} autoComplete="new-password" />
+            <Input.Password
+              placeholder={
+                editing ? t("users.passwordKeep") : t("users.passwordPlaceholder")
+              }
+              autoComplete="new-password"
+            />
           </Form.Item>
-          <Form.Item name="role" label="角色" rules={[{ required: true }]}>
+          <Form.Item name="role" label={t("users.role")} rules={[{ required: true }]}>
             <Select
               options={roleOptions}
               disabled={editing?.id === currentUser?.id}
-              placeholder="选择角色"
+              placeholder={t("users.rolePlaceholder")}
             />
           </Form.Item>
           <Form.Item
             name="default_language"
-            label="默认语言"
-            rules={[{ required: true, message: "请选择默认语言" }]}
-            extra="界面国际化与提问作答都使用该语言"
+            label={t("users.defaultLanguage")}
+            rules={[{ required: true }]}
+            extra={t("users.defaultLanguageExtra")}
           >
-            <Select options={languageOptions} />
+            <Select options={LANGUAGE_OPTIONS} />
           </Form.Item>
           {editing && (
             <Form.Item
               name="enabled"
-              label="账号状态"
+              label={t("users.accountStatus")}
               valuePropName="checked"
-              extra="停用后该账号立即无法登录"
+              extra={t("users.accountStatusExtra")}
             >
-              <Switch checkedChildren="启用" unCheckedChildren="停用" />
+              <Switch
+                checkedChildren={t("common.enabled")}
+                unCheckedChildren={t("common.disabled")}
+              />
             </Form.Item>
           )}
         </Form>

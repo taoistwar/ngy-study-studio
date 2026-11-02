@@ -28,6 +28,7 @@ import {
   type AppSettingsResponse,
   type GpuRuntimeStatus,
 } from "@/services/api";
+import { useI18n, type TranslateVars } from "@/i18n";
 
 const { Title, Paragraph, Text } = Typography;
 
@@ -40,15 +41,18 @@ const DEFAULT_SETTINGS: AppSettings = {
 const IDLE_MIN = 1;
 const IDLE_MAX = 24 * 60;
 
-function formatIdle(seconds: number): string {
+function formatIdle(seconds: number, t: (key: string, vars?: TranslateVars) => string): string {
   const total = Math.max(Math.floor(seconds || 0), 0);
-  if (total < 60) return `${total} 秒`;
+  if (total < 60) return t("settings.durationSeconds", { n: total });
   const minutes = Math.floor(total / 60);
-  if (minutes < 60) return `${minutes} 分 ${total % 60} 秒`;
-  return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`;
+  if (minutes < 60) {
+    return t("settings.durationMinutes", { m: minutes, s: total % 60 });
+  }
+  return t("settings.durationHours", { h: Math.floor(minutes / 60), m: minutes % 60 });
 }
 
 export default function Settings() {
+  const { t } = useI18n();
   const [form] = Form.useForm<AppSettings>();
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [gpu, setGpu] = useState<GpuRuntimeStatus | null>(null);
@@ -80,13 +84,13 @@ export default function Settings() {
         }
       } catch (error) {
         if (!silent) {
-          message.error(error instanceof Error ? error.message : "读取全局配置失败");
+          message.error(error instanceof Error ? error.message : t("settings.loadFailed"));
         }
       } finally {
         if (!silent) setLoading(false);
       }
     },
-    [applyResponse]
+    [applyResponse, t]
   );
 
   useEffect(() => {
@@ -105,9 +109,9 @@ export default function Settings() {
     try {
       const data = await settingsApi.update(values);
       applyResponse(data);
-      message.success("全局配置已保存，立即生效");
+      message.success(t("settings.saved"));
     } catch (error) {
-      message.error(error instanceof Error ? error.message : "保存失败");
+      message.error(error instanceof Error ? error.message : t("common.saveFailed"));
     } finally {
       setSaving(false);
     }
@@ -119,12 +123,12 @@ export default function Settings() {
       const data = await settingsApi.unloadGpu();
       applyResponse(data);
       if (data.released.length > 0) {
-        message.success(`已释放显存：${data.released.join("、")}`);
+        message.success(t("settings.released", { models: data.released.join(", ") }));
       } else {
-        message.info("当前没有驻留的模型，显存已经是空的");
+        message.info(t("settings.nothingToRelease"));
       }
     } catch (error) {
-      message.error(error instanceof Error ? error.message : "释放失败");
+      message.error(error instanceof Error ? error.message : t("settings.releaseFailed"));
     } finally {
       setUnloading(false);
     }
@@ -137,27 +141,25 @@ export default function Settings() {
       <div className="flex items-start justify-between gap-4 mb-4">
         <div>
           <Title level={3} className="!mb-1">
-            全局配置
+            {t("settings.title")}
           </Title>
-          <Paragraph className="text-gray-500 !mb-0">
-            应用级开关，保存后立即生效，不需要重启后端。
-          </Paragraph>
+          <Paragraph className="text-gray-500 !mb-0">{t("settings.desc")}</Paragraph>
         </div>
         <Button icon={<ReloadOutlined />} loading={loading} onClick={() => refresh()}>
-          刷新
+          {t("common.refresh")}
         </Button>
       </div>
 
       <Row gutter={16}>
         <Col xs={24} lg={14}>
-          <Card title="GPU 显存策略" className="shadow-card">
+          <Card title={t("settings.gpuTitle")} className="shadow-card">
             <Alert
               type="info"
               showIcon
               icon={<InfoCircleOutlined />}
               className="mb-4"
-              message="尽量不占显存"
-              description="模型只在实际跑任务时加载；连续一段时间没有任务就卸载，把显存还给系统，下一次任务到来时再按需加载。"
+              message={t("settings.gpuAlertTitle")}
+              description={t("settings.gpuAlertDesc")}
             />
             <Form
               form={form}
@@ -167,21 +169,24 @@ export default function Settings() {
             >
               <Form.Item
                 name="gpu_idle_unload_enabled"
-                label="空闲自动卸载"
+                label={t("settings.idleUnload")}
                 valuePropName="checked"
-                extra="关闭后模型会一直驻留显存，直到手动释放。"
+                extra={t("settings.idleUnloadExtra")}
               >
-                <Switch checkedChildren="开启" unCheckedChildren="关闭" />
+                <Switch
+                  checkedChildren={t("common.enabled")}
+                  unCheckedChildren={t("common.disabled")}
+                />
               </Form.Item>
 
               <Form.Item
                 name="gpu_idle_unload_minutes"
-                label="空闲时长"
-                extra={`连续这么久没有任务就卸载模型（${IDLE_MIN}~${IDLE_MAX} 分钟）。识别/合成任务排队中或有进行中的流式会话时不算空闲。`}
+                label={t("settings.idleMinutes")}
+                extra={t("settings.idleMinutesExtra", { min: IDLE_MIN, max: IDLE_MAX })}
                 rules={[
                   {
                     required: Boolean(unloadEnabled),
-                    message: "请输入空闲时长",
+                    message: t("settings.idleMinutesRequired"),
                   },
                 ]}
               >
@@ -191,17 +196,20 @@ export default function Settings() {
                   precision={0}
                   disabled={!unloadEnabled}
                   style={{ width: 160 }}
-                  addonAfter="分钟"
+                  addonAfter={t("settings.minutesUnit")}
                 />
               </Form.Item>
 
               <Form.Item
                 name="gpu_startup_load_models"
-                label="启动时加载模型"
+                label={t("settings.startupLoad")}
                 valuePropName="checked"
-                extra="开启后，服务启动时如果队列里已有识别/合成任务，会先加载该任务需要的模型；没有任何任务时始终不加载。"
+                extra={t("settings.startupLoadExtra")}
               >
-                <Switch checkedChildren="预热" unCheckedChildren="不加载" />
+                <Switch
+                  checkedChildren={t("settings.preload")}
+                  unCheckedChildren={t("settings.doNotLoad")}
+                />
               </Form.Item>
 
               <Space>
@@ -211,15 +219,15 @@ export default function Settings() {
                   loading={saving}
                   onClick={handleSave}
                 >
-                  保存
+                  {t("common.save")}
                 </Button>
                 <Button
                   onClick={() => {
                     form.setFieldsValue(settings);
-                    message.info("已还原本页修改");
+                    message.info(t("settings.reverted"));
                   }}
                 >
-                  还原
+                  {t("settings.revert")}
                 </Button>
               </Space>
             </Form>
@@ -228,22 +236,24 @@ export default function Settings() {
 
         <Col xs={24} lg={10}>
           <Card
-            title="当前显存状态"
+            title={t("settings.gpuStatusTitle")}
             className="shadow-card"
             extra={
               <Popconfirm
-                title="立即卸载所有模型？"
-                description="下次任务到来时会自动重新加载。"
+                title={t("settings.releaseConfirm")}
+                description={t("settings.releaseDesc")}
+                okText={t("common.ok")}
+                cancelText={t("common.cancel")}
                 onConfirm={handleUnload}
               >
                 <Button size="small" icon={<ClearOutlined />} loading={unloading}>
-                  立即释放
+                  {t("settings.releaseNow")}
                 </Button>
               </Popconfirm>
             }
           >
             <Descriptions column={1} size="small" colon={false}>
-              <Descriptions.Item label="驻留模型">
+              <Descriptions.Item label={t("settings.loadedModels")}>
                 {loadedModels.length > 0 ? (
                   <Space size={[4, 4]} wrap>
                     {loadedModels.map((name) => (
@@ -253,34 +263,33 @@ export default function Settings() {
                     ))}
                   </Space>
                 ) : (
-                  <Text type="secondary">未加载任何模型</Text>
+                  <Text type="secondary">{t("settings.noModel")}</Text>
                 )}
               </Descriptions.Item>
-              <Descriptions.Item label="GPU 状态">
+              <Descriptions.Item label={t("settings.gpuStatus")}>
                 {gpu?.gpu_busy ? (
-                  <Tag color="processing">有任务执行中</Tag>
+                  <Tag color="processing">{t("settings.gpuBusy")}</Tag>
                 ) : (
-                  <Tag>空闲</Tag>
+                  <Tag>{t("settings.gpuIdle")}</Tag>
                 )}
               </Descriptions.Item>
-              <Descriptions.Item label="空闲时长">
-                {gpu ? formatIdle(gpu.idle_seconds) : "-"}
+              <Descriptions.Item label={t("settings.idleDuration")}>
+                {gpu ? formatIdle(gpu.idle_seconds, t) : "-"}
               </Descriptions.Item>
-              <Descriptions.Item label="排队/执行中任务">
-                {gpu ? `${gpu.pending_gpu_tasks} 个` : "-"}
+              <Descriptions.Item label={t("settings.pendingTasks")}>
+                {gpu ? t("settings.count", { n: gpu.pending_gpu_tasks }) : "-"}
               </Descriptions.Item>
-              <Descriptions.Item label="进行中的流式会话">
-                {gpu ? `${gpu.streaming_sessions} 个` : "-"}
+              <Descriptions.Item label={t("settings.streamingSessions")}>
+                {gpu ? t("settings.count", { n: gpu.streaming_sessions }) : "-"}
               </Descriptions.Item>
-              <Descriptions.Item label="最近一次释放">
+              <Descriptions.Item label={t("settings.lastRelease")}>
                 {gpu?.last_release_at
                   ? dayjs(gpu.last_release_at).format("MM-DD HH:mm:ss")
-                  : "本次启动后尚未释放"}
+                  : t("settings.neverReleased")}
               </Descriptions.Item>
             </Descriptions>
             <Text type="secondary" className="text-xs">
-              空闲回收由后台线程每 {gpu?.check_interval_seconds ?? 20} 秒检查一次；
-              有流式会话进行中时不会卸载引擎，以免会话中断。
+              {t("settings.releaseFootnote", { interval: gpu?.check_interval_seconds ?? 20 })}
             </Text>
           </Card>
         </Col>

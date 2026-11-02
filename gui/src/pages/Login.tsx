@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
-import { Alert, Button, Card, Form, Input, Typography } from "antd";
-import { LockOutlined, UserOutlined } from "@ant-design/icons";
+import { Alert, Button, Card, Dropdown, Form, Input, Typography } from "antd";
+import { GlobalOutlined, LockOutlined, UserOutlined } from "@ant-design/icons";
 import Logo from "@/components/Logo";
 import { useAuthStore } from "@/stores";
+import { UI_LANGUAGE_OPTIONS, useI18n, type LocaleCode } from "@/i18n";
 
 const { Title, Text } = Typography;
 
@@ -17,6 +18,7 @@ export default function Login() {
   const location = useLocation();
   const token = useAuthStore((s) => s.token);
   const login = useAuthStore((s) => s.login);
+  const { t, locale, setLocale } = useI18n();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
@@ -33,7 +35,7 @@ export default function Login() {
       await login(values.username.trim(), values.password);
       navigate(from, { replace: true });
     } catch (e) {
-      setError(e instanceof Error ? e.message : "登录失败");
+      setError(e instanceof Error ? e.message : t("auth.loginFailed"));
     } finally {
       setLoading(false);
     }
@@ -42,16 +44,35 @@ export default function Login() {
   return (
     <div className="min-h-screen flex items-center justify-center bg-gradient-to-br from-slate-100 to-blue-50 dark:from-slate-900 dark:to-slate-800 px-4">
       <Card className="w-full max-w-md shadow-card" bordered={false}>
-        <div className="flex items-center gap-3 mb-6">
-          <Logo size={44} />
-          <div>
-            <Title level={4} className="!mb-0">
-              Study Studio
-            </Title>
-            <Text type="secondary" className="text-xs">
-              多媒体学习工作台 · 请先登录
-            </Text>
+        <div className="flex items-start justify-between mb-6">
+          <div className="flex items-center gap-3">
+            <Logo size={44} />
+            <div>
+              <Title level={4} className="!mb-0">
+                Study Studio
+              </Title>
+              <Text type="secondary" className="text-xs">
+                {t("auth.loginSubtitle")}
+              </Text>
+            </div>
           </div>
+          <Dropdown
+            trigger={["click"]}
+            placement="bottomRight"
+            menu={{
+              items: UI_LANGUAGE_OPTIONS.map((item) => ({ key: item.value, label: item.label })),
+              selectable: true,
+              selectedKeys: [locale],
+              onClick: ({ key }) => setLocale(key as LocaleCode),
+            }}
+          >
+            <Button
+              type="text"
+              size="small"
+              icon={<GlobalOutlined />}
+              aria-label={t("auth.uiLanguage")}
+            />
+          </Dropdown>
         </div>
 
         {error && (
@@ -65,41 +86,44 @@ export default function Login() {
           />
         )}
 
-        <Form<LoginForm> layout="vertical" onFinish={handleSubmit} disabled={loading} requiredMark={false}>
+        <Form<LoginForm>
+          layout="vertical"
+          onFinish={handleSubmit}
+          disabled={loading}
+          requiredMark={false}
+        >
           <Form.Item
             name="username"
-            label="用户名"
-            rules={[{ required: true, message: "请输入用户名" }]}
+            label={t("auth.username")}
+            rules={[{ required: true, message: t("auth.usernameRequired") }]}
           >
             <Input
               size="large"
               prefix={<UserOutlined />}
-              placeholder="用户名"
+              placeholder={t("auth.username")}
               autoComplete="username"
               autoFocus
             />
           </Form.Item>
           <Form.Item
             name="password"
-            label="密码"
-            rules={[{ required: true, message: "请输入密码" }]}
+            label={t("auth.password")}
+            rules={[{ required: true, message: t("auth.passwordRequired") }]}
           >
             <Input.Password
               size="large"
               prefix={<LockOutlined />}
-              placeholder="密码"
+              placeholder={t("auth.password")}
               autoComplete="current-password"
             />
           </Form.Item>
           <Button type="primary" size="large" htmlType="submit" block loading={loading}>
-            登录
+            {t("auth.login")}
           </Button>
         </Form>
 
         <Text type="secondary" className="text-xs block mt-4 leading-5">
-          首次启动会自动创建超级管理员账号 <Text code>admin</Text>，默认密码{" "}
-          <Text code>admin123</Text>（可用环境变量 <Text code>ADMIN_PASSWORD</Text> 覆盖）。
-          登录后请立即在右上角账号菜单里修改密码。
+          {t("auth.bootstrapHint", { username: "admin", password: "admin123" })}
         </Text>
       </Card>
     </div>

@@ -107,8 +107,8 @@ Answer briefly in {answer_language}, using the course context when helpful.""",
 
 
 def pick_template_language(target_language: Optional[str]) -> str:
-    """中文版本用中文模板，其余一律用英文模板（再由强制规则锁定输出语言）。"""
-    return "zh" if normalize_code(target_language) == "zh" else "en"
+    """中文（含繁体）版本用中文模板，其余一律用英文模板（再由强制规则锁定输出语言）。"""
+    return "zh" if normalize_code(target_language) in ("zh", "zh-TW") else "en"
 
 
 def language_name_for(target_language: Optional[str], template_language: str) -> str:
@@ -124,6 +124,8 @@ def forced_language_rule(target_language: Optional[str]) -> str:
     lang = get_language(target_language)
     if lang and lang.code == "zh":
         return "输出要求（强制）：只使用简体中文作答，不要混用其它语言。"
+    if lang and lang.code == "zh-TW":
+        return "輸出要求（強制）：只使用繁體中文作答，不要混用其它語言。"
     english = lang.name if lang else "the same language as the source text"
     return (
         f"Output requirement (mandatory): write the entire answer in {english} only. "

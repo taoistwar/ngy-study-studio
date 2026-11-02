@@ -1,14 +1,17 @@
 import { Avatar, Card, Typography } from "antd";
+import { useI18n } from "@/i18n";
 
 const { Title, Paragraph, Link, Text } = Typography;
 
-const profile = [
-  { label: "主要在做", value: "大数据、AI 研发" },
-  { label: "兴趣", value: "具身智能" },
-  { label: "一个特点", value: "把复杂问题简单化" },
+const PROFILE_ITEMS = [
+  { labelKey: "about.role", valueKey: "about.roleValue" },
+  { labelKey: "about.interest", valueKey: "about.interestValue" },
+  { labelKey: "about.trait", valueKey: "about.traitValue" },
 ];
 
 export default function About() {
+  const { t } = useI18n();
+
   return (
     <div className="max-w-3xl mx-auto">
       {/* 顶部：头像 + 名字 + 一句话介绍 */}
@@ -26,11 +29,9 @@ export default function About() {
         <Title level={2} className="!mb-1">
           宁贯一
         </Title>
-        <Paragraph className="text-slate-600 text-base !mb-3">
-          一个正在使用 VibeCoding 的程序员
-        </Paragraph>
+        <Paragraph className="text-slate-600 text-base !mb-3">{t("about.tagline")}</Paragraph>
         <Text type="secondary" className="text-xs">
-          Vibe Coding 练习：
+          {t("about.vibeCoding")}
           <Link href="https://www.vibevibe.cn/Basic/" target="_blank">
             https://www.vibevibe.cn/Basic/
           </Link>
@@ -38,12 +39,12 @@ export default function About() {
       </div>
 
       {/* 个人信息区 */}
-      <Card className="mt-8 shadow-card" title="关于我">
+      <Card className="mt-8 shadow-card" title={t("about.aboutMe")}>
         <dl className="space-y-4">
-          {profile.map((item) => (
-            <div key={item.label}>
-              <dt className="text-slate-500 text-xs font-medium mb-1">{item.label}</dt>
-              <dd className="text-slate-700">{item.value}</dd>
+          {PROFILE_ITEMS.map((item) => (
+            <div key={item.labelKey}>
+              <dt className="text-slate-500 text-xs font-medium mb-1">{t(item.labelKey)}</dt>
+              <dd className="text-slate-700">{t(item.valueKey)}</dd>
             </div>
           ))}
         </dl>

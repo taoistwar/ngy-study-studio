@@ -1,24 +1,24 @@
 import { useEffect, useMemo } from 'react'
 import type { ReactNode } from 'react'
 import { App as AntApp, ConfigProvider } from 'antd'
-import zhCN from 'antd/locale/zh_CN'
-import enUS from 'antd/locale/en_US'
-import { useAuthStore, useThemeStore } from '@/stores'
+import { useThemeStore } from '@/stores'
+import { useLocaleStore } from '@/i18n'
+import { applyDayjsLocale, getAntdLocale } from '@/i18n/antdLocale'
 import { buildAntdTheme } from './antdTheme'
 
 /**
  * 全局皮肤 Provider：同步 html.dark / data-theme，并把同一套主题交给 antd。
  * 同时通过 ConfigProvider.config 让 message / notification / Modal.confirm
- * 这些静态方法弹出层也跟随皮肤。
+ * 这些静态方法弹出层也跟随皮肤与语言。
  *
- * 语言：登录账号的「默认语言」决定 antd 组件的内置文案（中/英），
- * 这也是「用户默认语言用于国际化」的落地点。
+ * 语言：界面语言存在 useLocaleStore 里（登录后由账号 default_language 覆盖），
+ * 这里负责把 antd 组件文案与 dayjs 日期格式一起切过去。
  */
 export default function ThemeProvider({ children }: { children: ReactNode }) {
   const mode = useThemeStore((state) => state.mode)
-  const defaultLanguage = useAuthStore((state) => state.user?.default_language)
+  const locale = useLocaleStore((state) => state.locale)
   const themeConfig = useMemo(() => buildAntdTheme(mode), [mode])
-  const locale = defaultLanguage === 'en' ? enUS : zhCN
+  const antdLocale = useMemo(() => getAntdLocale(locale), [locale])
 
   useEffect(() => {
     const root = document.documentElement
@@ -27,18 +27,23 @@ export default function ThemeProvider({ children }: { children: ReactNode }) {
   }, [mode])
 
   useEffect(() => {
+    applyDayjsLocale(locale)
+    document.documentElement.lang = locale
+  }, [locale])
+
+  useEffect(() => {
     ConfigProvider.config({
       theme: themeConfig,
       holderRender: (node) => (
-        <ConfigProvider locale={locale} theme={themeConfig}>
+        <ConfigProvider locale={antdLocale} theme={themeConfig}>
           {node}
         </ConfigProvider>
       ),
     })
-  }, [themeConfig, locale])
+  }, [themeConfig, antdLocale])
 
   return (
-    <ConfigProvider locale={locale} theme={themeConfig}>
+    <ConfigProvider locale={antdLocale} theme={themeConfig}>
       <AntApp component={false}>{children}</AntApp>
     </ConfigProvider>
   )
