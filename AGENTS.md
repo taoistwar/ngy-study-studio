@@ -19,7 +19,7 @@ Study Studio 是本地的多媒体学习应用：音频/视频做语音识别 �
 | --- | --- | --- |
 | 后端 | FastAPI，Python ≥ 3.11，**uv** 管理依赖 | `main.py`（端口 **7860**） |
 | 前端 | React 18 + TS + Vite + antd 5 + zustand + HashRouter | `gui/`（dev 端口 **3011**） |
-| 数据 | SQLite `data/asr_app.db`，**手写 SQL、无 ORM、无迁移框架** | `api/db/file_manager.py` |
+| 数据 | SQLite `data/asr_app.db`，**手写 SQL、无 ORM、无迁移框架** | `api/db/file_manager/`（按表拆分的 mixin 包） |
 | 推理 | 本地 ASR（vLLM 流式）/ TTS 模型 | `api/asr/`、`api/tts/` |
 
 ## 启动与验证
@@ -31,7 +31,7 @@ cd gui && npm run dev          # 前端 http://localhost:3011
 cd gui && npm run build        # 前端校验：tsc + vite build + electron tsc
 ```
 
-- `gui` 没有 Vite proxy，前端直连 `http://localhost:7860/api`（`gui/src/services/api.ts`）。Electron dev 载入 3000 端口，`npm run dev` 用 3011、`npm run electron:dev` 用 3000。
+- `gui` 没有 Vite proxy，前端直连 `http://localhost:7860/api`（`gui/src/services/api/index.ts`）。Electron dev 载入 3000 端口，`npm run dev` 用 3011、`npm run electron:dev` 用 3000。
 - **没有任何 lint / format 配置**；`npx tsc` 存在 30+ 既有类型错误，判断自己是否引入问题请用 `read_lints` 或 `npm run build` 对比，不要顺手"修"既有噪声。
 - `test/` 下是临时调试脚本，**不是测试套件**，无 pytest、无 CI。验证以「能启动 + 能构建 + 手工冒烟」为准。
 - 流式识别引擎**不做启动预热**，首个流式会话（WebSocket `start`）到来时才懒加载（约 2 分钟，走 `loading` 消息告知前端）；ASR 与 TTS 占同一张显卡、互斥，切换时会自动释放。
@@ -44,7 +44,8 @@ api/
 ├── config.py              唯一 .env 加载点；MODELS_DIR
 ├── telemetry.py           日志初始化 + OpenTelemetry tracing（本地 JSONL 导出、跨线程 Link）
 ├── router/                HTTP 层，11 个 APIRouter，统一 /api/<模块> 前缀
-├── db/file_manager.py     数据层巨石文件：dataclass 领域记录 + 建表 + 全部 SQL
+├── db/file_manager/       数据层包：records（记录/常量）+ manager（门面）+ 按表拆的 mixin
+│                          + schema/migrations + audio_info/audio_format/audio_split 工具
 ├── app_settings.py        全局配置（app_settings 单行表，进程内缓存）
 ├── asr/                   ASR 引擎（__init__.py 同步、streaming.py vLLM 流式）
 ├── tts/                   合成与配音
@@ -57,7 +58,7 @@ api/
 └── utils/                 格式时长、MIME、CHUNK_SIZE
 gui/src/
 ├── App.tsx                唯一路由表（无集中路由常量）
-├── services/api.ts        唯一请求层，按域导出 fileApi / asrApi / ttsApi / courseApi ...
+├── services/api/          唯一请求层：index.ts 汇总，按域拆成 files/asr/tts/courses/client …
 ├── pages/                 26 个页面（PascalCase 单文件）
 ├── components/            Layout、AudioPlayer、course/、tts/
 ├── stores/index.ts        zustand：useAppStore / useFileStore / useHistoryStore
@@ -72,13 +73,13 @@ gui/electron/              main.ts + preload.ts，产物 dist-electron/，electr
 1. 在 `api/router/<模块>.py` 建 `router = APIRouter(prefix="/api/<连字符模块名>", tags=[...])`
 2. 在 `api/router/__init__.py` 里 `from .<模块> import router as <模块>_router` 并加入 `__all__`
 3. 在 `main.py` 的 `app.include_router(...)` 区注册
-4. 前端在 `gui/src/services/api.ts` 增加 `<模块>Api` 对象；涉及页面时在 `App.tsx` 加路由
+4. 前端在 `gui/src/services/api/<域>.ts` 增加 `<模块>Api` 对象，并在 `index.ts` 里 `export *`；涉及页面时在 `App.tsx` 加路由
 
 请求体用**内联在该 router 里的 Pydantic `BaseModel`**，不要新建 models 目录。
 
 **改数据结构**
 
-只改 `api/db/file_manager.py`：dataclass 记录 + `_init_db` 建表 + 手写 SQL。表结构变更新增 `_migrate_*` 幂等迁移，参考已有的 `_migrate_course_schema`。
+只改 `api/db/file_manager/`：dataclass 记录进 `records.py`，建表进 `schema.py`（`_init_db`），SQL 按表放进对应 mixin（`files.py` / `folders.py` / `courses.py` / `lessons.py` …）。表结构变更新增 `_migrate_*` 幂等迁移（写进 `migrations.py`），参考已有的 `_migrate_course_schema`。
 
 **加长任务**
 
