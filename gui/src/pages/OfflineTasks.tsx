@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import {
   Button,
   Card,
@@ -34,6 +35,7 @@ import { STATUS_META, TYPE_OPTIONS } from "@/components/offline-task/taskMeta";
 const { Title, Paragraph } = Typography;
 
 export default function OfflineTasks() {
+  const navigate = useNavigate();
   const [tasks, setTasks] = useState<OfflineTask[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
@@ -261,7 +263,12 @@ export default function OfflineTasks() {
               type="link"
               icon={<ProfileOutlined />}
               className="!px-0"
-              onClick={() => setDetailTask(record)}
+              onClick={() =>
+                // 课节转换有逐句过程可编辑，进独立详情页；其他任务用抽屉看摘要
+                record.type === "lesson_convert"
+                  ? navigate(`/offline-tasks/${record.id}`)
+                  : setDetailTask(record)
+              }
             >
               详情
             </Button>

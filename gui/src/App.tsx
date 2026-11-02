@@ -13,6 +13,7 @@ import OfflineTTS from './pages/OfflineTTS'
 import TtsRecords from './pages/TtsRecords'
 import TtsRecordDetail from './pages/TtsRecordDetail'
 import OfflineTasks from './pages/OfflineTasks'
+import ConvertTaskDetail from './pages/ConvertTaskDetail'
 import Realtime from './pages/Realtime'
 import StreamingAsr from './pages/StreamingAsr'
 import History from './pages/History'
@@ -85,6 +86,7 @@ export default function App() {
         <Route path="/help" element={<HelpCenter />} />
         <Route path="/offline" element={<OfflineASR />} />
         <Route path="/offline-tasks" element={<OfflineTasks />} />
+        <Route path="/offline-tasks/:taskId" element={<ConvertTaskDetail />} />
         <Route path="/offline-tts" element={<OfflineTTS />} />
         <Route path="/tts-records" element={<TtsRecords />} />
         <Route path="/tts-records/:recordId" element={<TtsRecordDetail />} />

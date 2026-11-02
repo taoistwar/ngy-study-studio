@@ -109,21 +109,23 @@ def build_dub_audio(
     on_progress: Optional[Callable[[str], None]] = None,
     check_cancelled: Optional[Callable[[], None]] = None,
 ) -> Optional[FileRecord]:
-    """生成目标语言配音音轨并入库；没有可合成的句子时返回 (None, [])。
+    """生成目标语言配音音轨并入库；没有可合成的句子时返回 (None, [], [])。
 
-    返回 (音轨文件, 疑似换人/重叠的句子说明)，方便任务里提示人工复核。
+    返回 (音轨文件, 疑似换人/重叠的句子说明, 每句的说话人编号)，后者写进转换工程，
+    供详情页编辑说话人/重新合成。
 
     逐句克隆合成，按原起始时间混音。单句失败只记日志，不拖垮整段配音。
     """
     from .model import generate_speech_clone
 
+    # 带上原 cue 下标，便于把说话人编号回填到完整的分句列表
     items = [
-        (cue, text.strip())
-        for cue, text in zip(cues, translated)
+        (cue_index, cue, text.strip())
+        for cue_index, (cue, text) in enumerate(zip(cues, translated))
         if (text or "").strip()
     ]
     if not items:
-        return None, []
+        return None, [], []
 
     media_path = db.get_full_file_path(media.file_path)
     if not media_path.exists():
@@ -139,7 +141,7 @@ def build_dub_audio(
             on_progress(f"语音生成 说话人分离（{len(items)} 句）…")
         embeddings: List[Optional[np.ndarray]] = []
         suspects: List[str] = []
-        for index, (cue, _text) in enumerate(items, start=1):
+        for index, (_cue_index, cue, _text) in enumerate(items, start=1):
             if callable(check_cancelled):
                 check_cancelled()
             duration = float(cue["end"]) - float(cue["start"])
@@ -158,7 +160,7 @@ def build_dub_audio(
                     )
 
         labels = speaker.assign_speakers(embeddings)
-        refs = _build_reference_clips([c for c, _t in items], audio, sr, labels)
+        refs = _build_reference_clips([cue for _i, cue, _t in items], audio, sr, labels)
         prompts = _build_prompts(refs, sr)
 
         if callable(on_progress):
@@ -169,7 +171,7 @@ def build_dub_audio(
         segments = []
         failed = 0
         total = len(items)
-        for index, ((cue, text), label) in enumerate(zip(items, labels), start=1):
+        for index, ((_cue_index, cue, text), label) in enumerate(zip(items, labels), start=1):
             if callable(check_cancelled):
                 check_cancelled()
             prompt = prompts.get(label) or next(iter(prompts.values()), None)
@@ -223,7 +225,12 @@ def build_dub_audio(
         )
         for item in suspects[:10]:
             _log(f"  {item}")
-        return record, suspects
+
+        # 回填到完整分句列表：被跳过的空译文句没有说话人
+        labels_full: List[Optional[int]] = [None] * len(cues)
+        for (cue_index, _cue, _text), label in zip(items, labels):
+            labels_full[cue_index] = label
+        return record, suspects, labels_full
 
 
 def _extract_stereo_audio(media_path: Path, out_path: Path) -> None:

@@ -14,6 +14,7 @@ from typing import List, Optional
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
+from api.convert_project import record_media
 from api.db.file_manager import FileRecord, get_db
 from api.languages import CONVERTIBLE_CODES, label as language_label, normalize_code
 from api.llm import translate
@@ -336,7 +337,7 @@ def _build_media_dub(
     def _progress(text: str) -> None:
         state["message"] = f"{text}（{name}）"
 
-    audio_file, suspects = build_dub_audio(
+    audio_file, suspects, speakers = build_dub_audio(
         db,
         media,
         cues,
@@ -346,7 +347,7 @@ def _build_media_dub(
         check_cancelled=lambda: _check_cancelled(state),
     )
     if not audio_file:
-        return [], []
+        return [], [], []
 
     state["message"] = f"正在合成配音视频（保留背景音）…（{name}）"
     mixed = build_dubbed_media(
@@ -355,7 +356,7 @@ def _build_media_dub(
     # 混音版放前面：播放时优先用它（纯配音音轨也留着，方便单独取用）
     ids = [mixed.id] if mixed else []
     ids.append(audio_file.id)
-    return ids, suspects
+    return ids, suspects, speakers
 
 
 def _run_convert_job(state: dict, payload: dict) -> None:
@@ -498,13 +499,27 @@ def _run_convert_job(state: dict, payload: dict) -> None:
                     db, media, cues, translated, lang_code, bilingual
                 )
                 converted["subtitle" if is_video else "lyrics"].append(record.id)
+                # 逐句工程落盘：详情页可编辑译文、重新导出。
+                # 这是辅助记录，写失败不能影响转换本身。
+                try:
+                    record_media(
+                        getattr(state, "_task_id", ""),
+                        lesson_id,
+                        lang_code,
+                        bilingual,
+                        media,
+                        cues,
+                        translated,
+                    )
+                except Exception:
+                    logger.exception("写入转换工程失败：%s", media.original_filename)
 
                 if dubbed:
                     state.set_stage("dub", "语音生成")
                     state["message"] = (
                         f"开始生成配音{label}…（{media.original_filename}）"
                     )
-                    dub_ids, dub_findings = _build_media_dub(
+                    dub_ids, dub_findings, dub_speakers = _build_media_dub(
                         state,
                         db,
                         media,
@@ -515,6 +530,20 @@ def _run_convert_job(state: dict, payload: dict) -> None:
                     )
                     converted["dub"].extend(dub_ids)
                     dub_suspects.extend(dub_findings)
+                    # 配音后补上每句的说话人，详情页可据此改判
+                    try:
+                        record_media(
+                            getattr(state, "_task_id", ""),  # TaskState 上挂着任务 id
+                            lesson_id,
+                            lang_code,
+                            bilingual,
+                            media,
+                            cues,
+                            translated,
+                            speakers=dub_speakers,
+                        )
+                    except Exception:
+                        logger.exception("更新转换工程说话人失败：%s", media.original_filename)
             except TaskCancelled:
                 raise
             except Exception as e:

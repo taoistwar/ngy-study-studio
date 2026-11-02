@@ -4,6 +4,7 @@ API Router modules.
 
 from .asr import router as asr_router
 from .auth import router as auth_router
+from .convert_projects import router as convert_projects_router
 from .courses import router as courses_router
 from .files import router as files_router
 from .help import router as help_router
@@ -22,6 +23,7 @@ from .users import router as users_router
 __all__ = [
     "asr_router",
     "auth_router",
+    "convert_projects_router",
     "courses_router",
     "files_router",
     "help_router",
