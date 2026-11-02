@@ -19,3 +19,7 @@ logs/
 # 环境变量（含密钥，不入库；模板见 .env.example）
 .env
 /Task.md
+
+# 前端构建产物
+dist-electron/
+gui/release/

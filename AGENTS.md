@@ -29,11 +29,13 @@ uv run python main.py          # 后端 http://localhost:7860
 uv run python main.py --reload # 开发用：改 .py 自动重载（日志/数据库写入不会触发）
 cd gui && npm run dev          # 前端 http://localhost:3011
 cd gui && npm run build        # 前端校验：tsc + vite build + electron tsc
+uv run python scripts/verify.py  # 关键路径快速验证：后端冒烟 + tsc + ESLint + 打包
 ```
 
 - `gui` 没有 Vite proxy，前端直连 `http://localhost:7860/api`（`gui/src/services/api/index.ts`）。Electron dev 载入 3000 端口，`npm run dev` 用 3011、`npm run electron:dev` 用 3000。
-- **没有任何 lint / format 配置**；`npx tsc` 存在 30+ 既有类型错误，判断自己是否引入问题请用 `read_lints` 或 `npm run build` 对比，不要顺手"修"既有噪声。
-- `test/` 下是临时调试脚本，**不是测试套件**，无 pytest、无 CI。验证以「能启动 + 能构建 + 手工冒烟」为准。
+- 质量底线：`npm run typecheck`（tsc，**0 错误**）与 `npm run lint`（ESLint 扁平配置 `gui/eslint.config.js`，0 error、遗留 `exhaustive-deps` 仅告警）必须通过；提交前跑 `uv run python scripts/verify.py`（`--no-build` 可跳过打包）。
+- ESLint 只开真实 bug 类规则（语法、未定义变量、`rules-of-hooks`）；`no-explicit-any`、`set-state-in-effect`、`immutability` 等存量噪音先关，逐步打开。
+- `test/` 下是临时调试脚本，**不是测试套件**，无 pytest、无 CI。`scripts/verify.py` 是唯一自动化门禁，其余以手工冒烟为准。
 - 流式识别引擎**不做启动预热**，首个流式会话（WebSocket `start`）到来时才懒加载（约 2 分钟，走 `loading` 消息告知前端）；ASR 与 TTS 占同一张显卡、互斥，切换时会自动释放。
 
 ## 架构地图
@@ -64,6 +66,7 @@ gui/src/
 ├── stores/index.ts        zustand：useAppStore / useFileStore / useHistoryStore
 └── types/index.ts         前端类型集中处
 gui/electron/              main.ts + preload.ts，产物 dist-electron/，electron-builder 打包
+scripts/verify.py          关键路径快速验证：后端导入/临时库冒烟 + 前端 tsc/ESLint/打包
 ```
 
 ## 常见改动路径
