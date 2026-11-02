@@ -53,6 +53,7 @@ const en: Messages = {
   "nav.synthesisRecords": "Synthesis records",
   "nav.merge": "Media merge",
   "nav.offlineTasks": "Background tasks",
+  "nav.system": "System",
   "nav.prompts": "Prompt templates",
   "nav.users": "Users",
   "nav.settings": "Settings",

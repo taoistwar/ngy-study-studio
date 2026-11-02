@@ -53,6 +53,7 @@ const ru: Messages = {
   "nav.synthesisRecords": "История синтеза",
   "nav.merge": "Объединение медиа",
   "nav.offlineTasks": "Фоновые задачи",
+  "nav.system": "Система",
   "nav.prompts": "Шаблоны промптов",
   "nav.users": "Пользователи",
   "nav.settings": "Настройки",

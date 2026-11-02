@@ -53,6 +53,7 @@ const zhTW: Messages = {
   "nav.synthesisRecords": "合成紀錄",
   "nav.merge": "媒體合併",
   "nav.offlineTasks": "離線任務",
+  "nav.system": "系統管理",
   "nav.prompts": "提示詞範本",
   "nav.users": "使用者管理",
   "nav.settings": "全域設定",

@@ -53,6 +53,7 @@ const ko: Messages = {
   "nav.synthesisRecords": "합성 기록",
   "nav.merge": "미디어 병합",
   "nav.offlineTasks": "백그라운드 작업",
+  "nav.system": "시스템 관리",
   "nav.prompts": "프롬프트 템플릿",
   "nav.users": "사용자 관리",
   "nav.settings": "전체 설정",

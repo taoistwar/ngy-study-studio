@@ -53,6 +53,7 @@ const ja: Messages = {
   "nav.synthesisRecords": "合成履歴",
   "nav.merge": "メディア結合",
   "nav.offlineTasks": "バックグラウンドタスク",
+  "nav.system": "システム管理",
   "nav.prompts": "プロンプトテンプレート",
   "nav.users": "ユーザー管理",
   "nav.settings": "全体設定",

@@ -69,20 +69,15 @@ const KEY_TO_PATH: { [key: string]: string } = {
   '/realtime': '/realtime',
   '/streaming': '/streaming',
   '/history': '/history',
-  'asr-files': '/files',
+  '/files': '/files',
   '/voices': '/voices',
   '/voice-preview': '/voice-preview',
   '/tts-records': '/tts-records',
-  'tts-files': '/files',
   '/courses': '/courses',
   '/interpretation': '/interpretation',
   '/llm/providers': '/llm/providers',
   '/llm/models': '/llm/models',
-  'study-files': '/files',
   'audio-merge': '/merge',
-  'audio-files': '/files',
-  'video-merge': '/merge',
-  'video-files': '/files',
   '/settings': '/settings',
   '/users': '/users',
   '/prompts': '/prompts',
@@ -108,7 +103,6 @@ const MENU_SPEC: MenuSpec[] = [
     children: [
       { key: '/courses', labelKey: 'nav.courses', icon: <BookOutlined /> },
       { key: '/interpretation', labelKey: 'nav.interpretation', icon: <BulbOutlined /> },
-      { key: 'study-files', labelKey: 'nav.fileManager', icon: <FolderOutlined /> },
     ],
   },
   {
@@ -148,18 +142,25 @@ const MENU_SPEC: MenuSpec[] = [
         ],
       },
       { key: 'audio-merge', labelKey: 'nav.merge', icon: <MergeCellsOutlined /> },
-      { key: 'audio-files', labelKey: 'nav.fileManager', icon: <FolderOutlined /> },
     ],
   },
+  { key: '/files', labelKey: 'nav.fileManager', icon: <FolderOutlined /> },
   { key: '/offline-tasks', labelKey: 'nav.offlineTasks', icon: <ScheduleOutlined /> },
-  { key: '/prompts', labelKey: 'nav.prompts', icon: <FileTextOutlined /> },
   {
-    key: '/users',
-    labelKey: 'nav.users',
-    icon: <UserSwitchOutlined />,
-    permission: 'manage_users',
+    key: 'system',
+    labelKey: 'nav.system',
+    icon: <SettingOutlined />,
+    children: [
+      { key: '/prompts', labelKey: 'nav.prompts', icon: <FileTextOutlined /> },
+      {
+        key: '/users',
+        labelKey: 'nav.users',
+        icon: <UserSwitchOutlined />,
+        permission: 'manage_users',
+      },
+      { key: '/settings', labelKey: 'nav.settings', icon: <SettingOutlined /> },
+    ],
   },
-  { key: '/settings', labelKey: 'nav.settings', icon: <SettingOutlined /> },
   { key: '/help', labelKey: 'nav.help', icon: <QuestionCircleOutlined /> },
   { key: '/about', labelKey: 'nav.about', icon: <UserOutlined /> },
 ]
@@ -197,9 +198,6 @@ const PATH_TO_KEY: { [key: string]: string } = {}
     if (node.children) collectPathKeys(node.children)
   })
 })(MENU_SPEC)
-
-// /files 有多个入口，统一高亮「媒体处理 > 文件管理」
-PATH_TO_KEY['/files'] = 'audio-files'
 
 /** 在菜单树中查找 key，返回从根到该节点的节点路径 */
 function findSpecPath(nodes: MenuSpec[], target: string, trail: MenuSpec[] = []): MenuSpec[] | null {

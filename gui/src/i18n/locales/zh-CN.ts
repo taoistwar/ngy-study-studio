@@ -56,6 +56,7 @@ const zhCN: Messages = {
   "nav.synthesisRecords": "合成记录",
   "nav.merge": "媒体合并",
   "nav.offlineTasks": "离线任务",
+  "nav.system": "系统管理",
   "nav.prompts": "提示词模板",
   "nav.users": "用户管理",
   "nav.settings": "全局配置",
