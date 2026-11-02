@@ -80,6 +80,10 @@ const PAYLOAD_LABELS: Record<string, string> = {
   expect_video: "按视频处理",
   sentence_index: "句子序号",
   question: "问题",
+  dub_suspects: "疑似换人/重叠的句子",
+  dub_file_ids: "配音文件",
+  speakers: "说话人数",
+  failed_segments: "失败句数",
 };
 
 export function payloadLabel(key: string): string {

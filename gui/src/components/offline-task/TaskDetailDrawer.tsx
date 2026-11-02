@@ -341,11 +341,20 @@ export default function TaskDetailDrawer({ task, open, onClose }: TaskDetailDraw
                   items={resultEntries.map(([key, value]) => ({
                     key,
                     label: payloadLabel(key),
-                    children: (
-                      <span className="whitespace-pre-wrap break-all text-xs">
-                        {formatDetailValue(value)}
-                      </span>
-                    ),
+                    children:
+                      Array.isArray(value) && value.length > 0 ? (
+                        <div className="space-y-1">
+                          {value.map((item, index) => (
+                            <div key={index} className="text-xs break-all">
+                              {typeof item === "string" ? item : formatDetailValue(item)}
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <span className="whitespace-pre-wrap break-all text-xs">
+                          {formatDetailValue(value)}
+                        </span>
+                      ),
                   }))}
                 />
               )}
