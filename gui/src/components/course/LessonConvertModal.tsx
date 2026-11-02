@@ -91,34 +91,31 @@ export default function LessonConvertModal({
     }
     setRunning(true);
     setError("");
-    const key = `lesson-convert-${lesson.id}`;
-    message.loading({ content: "已提交转换任务，排队中…", key, duration: 0 });
     try {
-      const { task_id: taskId } = await lessonApi.convert(lesson.id, {
+      await lessonApi.convert(lesson.id, {
         target_language: targetLanguage,
         provider_id: providerId,
         model_id: modelId,
         bilingual,
         dubbed,
       });
-      const task = await lessonApi.waitConvertTask(taskId, (t) => {
-        message.loading({
-          content: `正在转换：${t.message || "处理中…"}（${Math.round(t.progress)}%）`,
-          key,
-          duration: 0,
-        });
-      });
-      const count =
-        (task.result?.subtitle_file_ids?.length ?? 0) + (task.result?.lyrics_file_ids?.length ?? 0);
-      message.success({
-        content: task.message || `已生成 ${count} 个目标语言文件并关联到课节`,
-        key,
-        duration: 4,
-      });
+      // 任务已进离线队列，关掉弹窗，进度统一到「离线任务」页跟进
       onDone();
       onCancel();
+      const key = `lesson-convert-${lesson.id}`;
+      message.success({
+        key,
+        duration: 0, // 常驻，由用户点「关闭」收起，避免挡住了页面操作
+        content: (
+          <span>
+            已提交{targetLabel}转换任务，进度请到「离线任务」页查看
+            <a className="ml-2" onClick={() => message.destroy(key)}>
+              关闭
+            </a>
+          </span>
+        ),
+      });
     } catch (e) {
-      message.destroy(key);
       setError(e instanceof Error ? e.message : "转换失败");
     } finally {
       setRunning(false);
