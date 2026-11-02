@@ -129,6 +129,27 @@ export default function Study() {
     };
   }, [mediaFile, lesson, mediaMounted]);
 
+  // 空格键播放/暂停：焦点在输入控件、按钮、弹窗或媒体原生控件上时不拦截
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.code !== "Space" || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      const target = e.target as HTMLElement | null;
+      const blocked =
+        "input, textarea, select, button, [role='button'], [role='combobox'], [role='option'], a[href], video, audio, [contenteditable='true'], .ant-select, .ant-modal-root";
+      if (target?.closest?.(blocked)) return;
+      const el = mediaRef.current;
+      if (!el) return;
+      e.preventDefault();
+      if (el.paused) {
+        el.play().catch(() => {});
+      } else {
+        el.pause();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, []);
+
   // 字幕/歌词可切换语言版本；解读面板始终跟着原始版本走
   const displaySentences = versionSentences ?? sentences;
   const originalLanguage = lesson?.language ?? null;
