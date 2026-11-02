@@ -148,10 +148,10 @@ const MENU_SPEC: MenuSpec[] = [
         ],
       },
       { key: 'audio-merge', labelKey: 'nav.merge', icon: <MergeCellsOutlined /> },
-      { key: '/offline-tasks', labelKey: 'nav.offlineTasks', icon: <ScheduleOutlined /> },
       { key: 'audio-files', labelKey: 'nav.fileManager', icon: <FolderOutlined /> },
     ],
   },
+  { key: '/offline-tasks', labelKey: 'nav.offlineTasks', icon: <ScheduleOutlined /> },
   { key: '/prompts', labelKey: 'nav.prompts', icon: <FileTextOutlined /> },
   {
     key: '/users',
