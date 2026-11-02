@@ -129,13 +129,15 @@ export default function Study() {
     };
   }, [mediaFile, lesson, mediaMounted]);
 
-  // 空格键播放/暂停：焦点在输入控件、按钮、弹窗或媒体原生控件上时不拦截
+  // 空格键播放/暂停：焦点在输入控件、按钮、弹窗、折叠面板或媒体原生控件上时不拦截。
+  // 字幕行是自定义 role="button" 的元素，不在此列，空格统一由这里切换播放状态。
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.code !== "Space" || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      if (e.code !== "Space" || e.repeat) return;
+      if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
       const target = e.target as HTMLElement | null;
       const blocked =
-        "input, textarea, select, button, [role='button'], [role='combobox'], [role='option'], a[href], video, audio, [contenteditable='true'], .ant-select, .ant-modal-root";
+        "input, textarea, select, button, [role='combobox'], [role='option'], a[href], video, audio, [contenteditable='true'], .ant-select, .ant-modal-root, .ant-collapse-header";
       if (target?.closest?.(blocked)) return;
       const el = mediaRef.current;
       if (!el) return;
@@ -390,13 +392,13 @@ export default function Study() {
                   }
                 }}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    const el = mediaRef.current;
-                    if (el) {
-                      el.currentTime = s.time;
-                      el.play().catch(() => {});
-                    }
+                  // 空格交给全局快捷键切换播放/暂停，这里只处理回车跳转
+                  if (e.key !== "Enter") return;
+                  e.preventDefault();
+                  const el = mediaRef.current;
+                  if (el) {
+                    el.currentTime = s.time;
+                    el.play().catch(() => {});
                   }
                 }}
               >
