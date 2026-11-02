@@ -22,7 +22,7 @@ from api.convert_project import (
     save_translations,
     translated_so_far,
 )
-from api.convert_translate import translate_cues, translation_usable
+from api.convert_translate import RateLimitBackoff, translate_cues, translation_usable
 from api.db.file_manager import get_db
 from api.languages import CONVERTIBLE_CODES, label as language_label, normalize_code
 from api.llm import translate
@@ -391,6 +391,17 @@ def _run_convert_job(state: dict, payload: dict) -> None:
             "errors": errors,
         }
 
+    def _on_limit_wait(attempt: int, maximum: int, seconds: float) -> None:
+        state["message"] = (
+            f"大模型限流，休眠 {int(seconds)} 秒后自动重试（第 {attempt}/{maximum} 次）…"
+        )
+
+    # 限流退避按任务计数：整条任务最多歇 3 次，每次 1 分钟，用完才失败
+    limit_backoff = RateLimitBackoff(
+        on_wait=_on_limit_wait,
+        check_cancelled=lambda: _check_cancelled(state),
+    )
+
     try:
         for idx, media in enumerate(media_files):
             _check_cancelled(state)
@@ -472,6 +483,7 @@ def _run_convert_job(state: dict, payload: dict) -> None:
                     _on_batch,
                     check_cancelled=lambda: _check_cancelled(state),
                     initial=initial,
+                    limit_backoff=limit_backoff,
                 )
                 if not translation_usable(translated):
                     empty = sum(1 for t in translated if not t.strip())

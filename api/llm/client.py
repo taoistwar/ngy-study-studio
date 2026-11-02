@@ -35,9 +35,19 @@ CANCEL_POLL_SECONDS = 1.0
 class _RetryableCallError(Exception):
     """本次调用可以重试：限流、网关错误、超时或连接失败。"""
 
-    def __init__(self, message: str, retry_after: Optional[float] = None):
+    def __init__(
+        self,
+        message: str,
+        retry_after: Optional[float] = None,
+        status: Optional[int] = None,
+    ):
         super().__init__(message)
         self.retry_after = retry_after
+        self.status = status
+
+
+class RateLimitedError(RuntimeError):
+    """重试用尽仍是 429：调用方可以歇久一点再整批重试，不必当成致命错误。"""
 
 
 def provider_rpm(provider: Any) -> int:
@@ -110,7 +120,9 @@ def _post_once(
         message = f"{resp.status_code} {resp.reason_phrase}".strip()
         if snippet:
             message = f"{message}: {snippet}"
-        raise _RetryableCallError(message, retry_after=_parse_retry_after(resp))
+        raise _RetryableCallError(
+            message, retry_after=_parse_retry_after(resp), status=resp.status_code
+        )
 
     resp.raise_for_status()
     try:
@@ -243,4 +255,8 @@ def chat_completion(
 
         span.set_attribute("llm.attempts", attempts)
         span.set_attribute("llm.retry_count", max(attempts - 1, 0))
-        raise RuntimeError(f"大模型调用失败（共尝试 {attempts} 次）：{last_error}")
+        message = f"大模型调用失败（共尝试 {attempts} 次）：{last_error}"
+        if last_error is not None and last_error.status == 429:
+            # 单独特化：任务层可以据此歇一会儿再整批重试
+            raise RateLimitedError(message)
+        raise RuntimeError(message)
