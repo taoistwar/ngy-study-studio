@@ -19,6 +19,14 @@ MAX_EMPTY_TRANSLATION_RATIO = 0.3
 LIMIT_MAX_SLEEPS = 3
 LIMIT_SLEEP_SECONDS = 60.0
 
+# 一批送多少句：一次请求多送几句能明显减少请求次数（581 句从 49 次降到十几次），
+# 但送太多模型容易漏行，所以句数和字数都要设上限，先到先切
+BATCH_MAX_LINES = 50
+BATCH_MAX_CHARS = 1500
+# 一批里空译文超过这个比例就把这批对半拆开再翻一次，兜住长批次的漏行
+BATCH_EMPTY_SPLIT_RATIO = 0.2
+BATCH_SPLIT_MIN_LINES = 10
+
 
 def is_rate_limited(exc: Exception) -> bool:
     """判断异常是不是限流（429）；网关回普通 RuntimeError 时也能认出来。"""
@@ -82,8 +90,35 @@ def translation_usable(translated: List[str]) -> bool:
     """空译文占比不超过阈值才算有效翻译。"""
     if not translated:
         return False
-    empty = sum(1 for t in translated if not (t or "").strip())
-    return empty <= len(translated) * MAX_EMPTY_TRANSLATION_RATIO
+    return _empty_ratio(translated) <= MAX_EMPTY_TRANSLATION_RATIO
+
+
+def plan_batches(cues: List[dict]) -> List[tuple]:
+    """按「句数 + 字数」把 cues 切批，返回 [(起始下标, 这一批的 cues), ...]。
+
+    一批对应一次大模型请求：句子多送一些能减少请求次数，太长又会漏行，
+    所以句数、字数两个上限任意一个到了就切。
+    """
+    batches: List[tuple] = []
+    start = 0
+    chars = 0
+    for index, cue in enumerate(cues):
+        length = len(cue.get("text") or "")
+        size = index - start
+        if size >= BATCH_MAX_LINES or (size and chars + length > BATCH_MAX_CHARS):
+            batches.append((start, cues[start:index]))
+            start = index
+            chars = 0
+        chars += length
+    if start < len(cues):
+        batches.append((start, cues[start:]))
+    return batches
+
+
+def _empty_ratio(texts: List[str]) -> float:
+    if not texts:
+        return 0.0
+    return sum(1 for t in texts if not (t or "").strip()) / len(texts)
 
 
 def translate_cues(
@@ -98,25 +133,29 @@ def translate_cues(
 ) -> List[str]:
     """逐批翻译 cue 文本，返回与 cues 等长的译文列表。
 
+    一批 cue 只发一次大模型请求（见 ``plan_batches``），不是一句一次。
     ``initial`` 是上次已经翻好的句子（续跑），整批都有译文就跳过不请求大模型；
-    每批翻译完调用 ``on_batch(start, texts, total)``，调用方据此把进度落盘。
+    每批翻译完调用 ``on_batch(batch_no, start, texts, total, total_batches)``，
+    调用方据此报进度并把译文落盘。
     ``limit_backoff`` 负责撞限流后的休眠重试，额度用完才让任务失败。
     """
-    batch_size = translate.TRANSLATE_BATCH_SIZE
     translated = [""] * len(cues)
     for index, text in enumerate(initial or []):
         if index < len(translated) and (text or "").strip():
             translated[index] = text.strip()
     total = len(cues)
-    for i in range(0, total, batch_size):
+    batches = plan_batches(cues)
+    total_batches = len(batches)
+    for batch_no, (start, batch) in enumerate(batches, 1):
         # 翻译是逐批的 HTTP 调用，长视频会拖很久；每批前响应一次取消
         if callable(check_cancelled):
             check_cancelled()
-        batch = cues[i : i + batch_size]
-        if all(translated[i + j].strip() for j in range(len(batch))):
+        if all(translated[start + j].strip() for j in range(len(batch))):
             # 这批上次已经译完，不必再花一次大模型调用
             if callable(on_batch):
-                on_batch(i, translated[i : i + len(batch)], total)
+                on_batch(
+                    batch_no, start, translated[start : start + len(batch)], total, total_batches
+                )
             continue
         # 大模型调用自带 RPM 限流 + 失败重试，重试等待期间也响应取消
         out = _translate_batch(
@@ -128,9 +167,11 @@ def translate_cues(
             limit_backoff,
         )
         for j in range(len(batch)):
-            translated[i + j] = (out[j] if j < len(out) else "").strip()
+            translated[start + j] = (out[j] if j < len(out) else "").strip()
         if callable(on_batch):
-            on_batch(i, translated[i : i + len(batch)], total)
+            on_batch(
+                batch_no, start, translated[start : start + len(batch)], total, total_batches
+            )
     return translated
 
 
@@ -141,8 +182,38 @@ def _translate_batch(
     texts: List[str],
     check_cancelled,
     limit_backoff: Optional[RateLimitBackoff],
+    allow_split: bool = True,
 ) -> List[str]:
     """翻一批；撞 429 就按任务额度休眠重试，额度用完抛出原异常。"""
+    out = _request_batch(provider, model_id, lang_code, texts, check_cancelled, limit_backoff)
+    if (
+        allow_split
+        and len(texts) >= BATCH_SPLIT_MIN_LINES
+        and _empty_ratio(out) > BATCH_EMPTY_SPLIT_RATIO
+    ):
+        # 长批次里模型漏了几行：对半拆开各翻一次，补全比省那一次请求更值
+        middle = len(texts) // 2
+        left = _translate_batch(
+            provider, model_id, lang_code, texts[:middle], check_cancelled, limit_backoff, False
+        )
+        right = _translate_batch(
+            provider, model_id, lang_code, texts[middle:], check_cancelled, limit_backoff, False
+        )
+        merged = left + right
+        if _empty_ratio(merged) < _empty_ratio(out):
+            return merged
+    return out
+
+
+def _request_batch(
+    provider,
+    model_id: str,
+    lang_code: str,
+    texts: List[str],
+    check_cancelled,
+    limit_backoff: Optional[RateLimitBackoff],
+) -> List[str]:
+    """真正发一次请求；限流时按任务额度休眠后重试同一批。"""
     while True:
         try:
             return translate.translate_lines(

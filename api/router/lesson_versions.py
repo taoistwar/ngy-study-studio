@@ -25,7 +25,6 @@ from api.convert_project import (
 from api.convert_translate import RateLimitBackoff, translate_cues, translation_usable
 from api.db.file_manager import get_db
 from api.languages import CONVERTIBLE_CODES, label as language_label, normalize_code
-from api.llm import translate
 from api.offline_task_manager import ChildState, TaskCancelled, enqueue_task
 from api.utils.subtitle_parser import parse_lrc, parse_srt_cues
 
@@ -440,8 +439,6 @@ def _run_convert_job(state: dict, payload: dict) -> None:
                 state.set_stage("translate", "字幕翻译")
                 state["message"] = f"开始翻译{label}…（{media.original_filename}）"
                 name = media.original_filename
-                batch_size = translate.TRANSLATE_BATCH_SIZE
-                total_batches = max((len(cues) + batch_size - 1) // batch_size, 1)
                 # 断点续跑：上次译到哪就从哪里接着翻
                 initial = _resume_translations(
                     task_id, lesson_id, lang_code, bilingual, media, cues
@@ -454,15 +451,16 @@ def _run_convert_job(state: dict, payload: dict) -> None:
                     )
 
                 def _on_batch(
+                    batch_no: int,
                     start: int,
                     texts: List[str],
                     total: int,
+                    total_batches: int,
                     _label=label,
                     _name=name,
                     _media=media,
                 ) -> None:
-                    # 按分片报进度：每批（默认 12 句）一条记录，便于回看翻译过程
-                    batch_no = min(start // batch_size + 1, total_batches)
+                    # 按分片报进度：一批字幕（几十句）一次请求，一条记录便于回看
                     state["message"] = (
                         f"字幕翻译 分片 {batch_no}/{total_batches}"
                         f"（第 {start + 1}-{min(start + len(texts), total)}/{total} 句）"
