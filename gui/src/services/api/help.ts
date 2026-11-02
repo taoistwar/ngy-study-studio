@@ -2,8 +2,6 @@
  * 帮助文档、术语表、FAQ。
  */
 
-import type { Record } from "@/types";
-
 import { api } from "./client";
 
 // ==================== 帮助系统 API ====================

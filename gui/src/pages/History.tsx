@@ -24,7 +24,6 @@ import {
 import {
   DeleteOutlined,
   EyeOutlined,
-  CopyOutlined,
   SearchOutlined,
   ReloadOutlined,
   PlayCircleOutlined,
@@ -49,8 +48,6 @@ import type { ASRHistory, FileRecord } from '@/types'
 const { Title, Text } = Typography
 const { TextArea } = Input
 const { RangePicker } = DatePicker
-
-const API_BASE_URL = 'http://localhost:7860'
 
 interface AudioState {
   isPlaying: boolean
@@ -202,7 +199,6 @@ export default function History() {
   const [saving, setSaving] = useState(false)
   const [parsedLyrics, setParsedLyrics] = useState<LyricLine[]>([])
   const [currentLyricIndex, setCurrentLyricIndex] = useState(-1)
-  const [editingLyricIndex, setEditingLyricIndex] = useState(-1)
   const [editingLyricText, setEditingLyricText] = useState('')
   const [parsedSubtitles, setParsedSubtitles] = useState<LyricLine[]>([])
   const [currentSubtitleIndex, setCurrentSubtitleIndex] = useState(-1)
@@ -483,7 +479,7 @@ export default function History() {
 
   const handlePlayPause = () => {
     const fileCategory = selectedHistory?.file
-      ? getFileCategory(selectedHistory.file.mime_type)
+      ? getFileCategory(selectedHistory.file?.mime_type)
       : 'other'
 
     if (fileCategory === 'audio' && audioRef.current) {
@@ -505,7 +501,7 @@ export default function History() {
 
   const handleSeek = (time: number) => {
     const fileCategory = selectedHistory?.file
-      ? getFileCategory(selectedHistory.file.mime_type)
+      ? getFileCategory(selectedHistory.file?.mime_type)
       : 'other'
 
     if (fileCategory === 'audio' && audioRef.current) {
@@ -557,7 +553,6 @@ export default function History() {
     setSelectedHistory(null)
     setParsedLyrics([])
     setCurrentLyricIndex(-1)
-    setEditingLyricIndex(-1)
     setEditingLyricText('')
     setParsedSubtitles([])
     setCurrentSubtitleIndex(-1)
@@ -569,31 +564,6 @@ export default function History() {
     setEditingSubtitleLineIndex(-1)
     setEditingSubtitleText('')
     setVideoSrc(null)
-  }
-
-  const handleSaveLyricLine = async (index: number) => {
-    if (!selectedHistory || editingLyricIndex === -1) return
-
-    const newLyrics = [...parsedLyrics]
-    newLyrics[index] = { ...newLyrics[index], text: editingLyricText }
-
-    const lrcContent = newLyrics
-      .map(line => `[${formatLrcTime(line.time)}]${line.text}`)
-      .join('\n')
-
-    setSaving(true)
-    try {
-      await historyApi.updateLyrics(selectedHistory.id, lrcContent)
-      message.success('歌词保存成功')
-      setEditingLyrics(lrcContent)
-      setParsedLyrics(parseLRC(lrcContent))
-      setEditingLyricIndex(-1)
-      setEditingLyricText('')
-    } catch (error) {
-      message.error('歌词保存失败')
-    } finally {
-      setSaving(false)
-    }
   }
 
   const handleViewFile = () => {
@@ -823,17 +793,17 @@ export default function History() {
                     }
                   />
                 ) : (
-                  selectedHistory.file && getFileCategory(selectedHistory.file.mime_type) !== 'other' && (
+                  selectedHistory.file && getFileCategory(selectedHistory.file?.mime_type) !== 'other' && (
                     <div className="mt-4">
                       {/* 音频加载中状态 */}
-                      {getFileCategory(selectedHistory.file.mime_type) === 'audio' && audioState.isLoading && (
+                      {getFileCategory(selectedHistory.file?.mime_type) === 'audio' && audioState.isLoading && (
                         <div className="flex flex-col items-center justify-center py-8">
                           <Spin indicator={<LoadingOutlined style={{ fontSize: 48 }} spin />} />
                           <Text className="mt-4">正在加载媒体文件...</Text>
                         </div>
                       )}
 
-                      {getFileCategory(selectedHistory.file.mime_type) === 'audio' && !audioState.isLoading && (
+                      {getFileCategory(selectedHistory.file?.mime_type) === 'audio' && !audioState.isLoading && (
                         <div className="space-y-4">
                           <div className="flex items-center gap-4">
                             <Button
@@ -902,7 +872,7 @@ export default function History() {
                         </div>
                       )}
 
-                      {getFileCategory(selectedHistory.file.mime_type) === 'video' && (
+                      {getFileCategory(selectedHistory.file?.mime_type) === 'video' && (
                         <div className="space-y-4">
                           <div className="bg-black rounded-lg overflow-hidden">
                             <video
@@ -986,7 +956,7 @@ export default function History() {
                         </div>
                       )}
 
-                      {getFileCategory(selectedHistory.file.mime_type) === 'audio' && parsedLyrics.length > 0 && (
+                      {getFileCategory(selectedHistory.file?.mime_type) === 'audio' && parsedLyrics.length > 0 && (
                         <div className="mt-4 p-4 bg-gray-50 rounded-lg max-h-48 overflow-y-auto">
                           <div className="text-sm font-medium text-gray-500 mb-2">歌词同步</div>
                           {parsedLyrics.map((line, index) => (
@@ -1025,7 +995,7 @@ export default function History() {
                         </div>
                       )}
 
-                      {getFileCategory(selectedHistory.file.mime_type) === 'video' && parsedSubtitles.length > 0 && (
+                      {getFileCategory(selectedHistory.file?.mime_type) === 'video' && parsedSubtitles.length > 0 && (
                         <div className="mt-4 p-4 bg-gray-50 rounded-lg max-h-48 overflow-y-auto">
                           <div className="text-sm font-medium text-gray-500 mb-2">字幕同步</div>
                           {parsedSubtitles.map((line, index) => (
@@ -1067,7 +1037,7 @@ export default function History() {
                   )
                 )}
 
-                {selectedHistory.file && getFileCategory(selectedHistory.file.mime_type) === 'other' && (
+                {selectedHistory.file && getFileCategory(selectedHistory.file?.mime_type) === 'other' && (
                   <div className="text-center py-4 mt-4">
                     <Text type="secondary">该文件类型不支持预览</Text>
                     <div className="mt-4">
@@ -1102,8 +1072,8 @@ export default function History() {
                 </Descriptions.Item>
               </Descriptions>
 
-              {((getFileCategory(selectedHistory.file.mime_type) === 'audio' && selectedHistory.metadata?.lyrics_file) ||
-                (getFileCategory(selectedHistory.file.mime_type) === 'video' && selectedHistory.metadata?.subtitle_file)) && (
+              {((getFileCategory(selectedHistory.file?.mime_type) === 'audio' && selectedHistory.metadata?.lyrics_file) ||
+                (getFileCategory(selectedHistory.file?.mime_type) === 'video' && selectedHistory.metadata?.subtitle_file)) && (
                   <div className="mt-4 pt-4 border-t border-gray-200">
                     <div className="text-sm text-gray-500 mb-2">附加文件:</div>
                     <Space>

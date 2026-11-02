@@ -34,7 +34,9 @@ api.interceptors.response.use(
 );
 
 // Error handling helper
-export const handleApiError = (error: unknown): never => {
+// 用函数声明而不是 const 箭头函数：TS 只对「函数声明」做 never 返回值控制流分析，
+// 否则调用方 catch 里调它仍会被判定为缺少 return。
+export function handleApiError(error: unknown): never {
   if (axios.isAxiosError(error)) {
     const axiosError = error as AxiosError<{ detail?: string }>;
     const detail = axiosError.response?.data?.detail;
@@ -49,6 +51,6 @@ export const handleApiError = (error: unknown): never => {
     throw error;
   }
   throw new Error("Unknown error");
-};
+}
 
 export default api;

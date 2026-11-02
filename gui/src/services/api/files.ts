@@ -2,7 +2,7 @@
  * 文件与目录：上传、列表、移动、删除、裁剪、转码、拆分。
  */
 
-import type { ApiResponse, FileRecord, PaginatedResponse, Record } from "@/types";
+import type { ApiResponse, FileRecord, PaginatedResponse } from "@/types";
 
 import { API_BASE_URL, api } from "./client";
 

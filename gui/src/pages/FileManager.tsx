@@ -1,7 +1,6 @@
 import React, { useState, useEffect, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import {
-  Card,
   Table,
   Button,
   Typography,
@@ -47,7 +46,7 @@ import {
   ApartmentOutlined,
 } from "@ant-design/icons";
 import type { ColumnsType } from "antd/es/table";
-import type { UploadFile } from "antd/es/upload/interface";
+import type { RcFile, UploadFile } from "antd/es/upload/interface";
 import { fileApi, asrApi, type ASRTaskProgress, type Folder } from "@/services/api";
 import type { FileRecord } from "@/types";
 import Waveform from "@/components/Waveform";
@@ -428,7 +427,7 @@ export default function FileManager() {
 
     const files = fileList
       .map((f) => f.originFileObj)
-      .filter((f): f is File => f != null);
+      .filter((f): f is RcFile => f != null);
     if (files.length === 0) {
       setUploadError("请选择有效文件");
       return;
@@ -613,7 +612,7 @@ export default function FileManager() {
   };
 
   // Handle table sort change
-  const handleTableChange = (pagination: any, filters: any, sorter: any) => {
+  const handleTableChange = (_pagination: any, _filters: any, sorter: any) => {
     if (sorter && sorter.field) {
       // Map frontend field names to backend field names
       const fieldMapping: Record<string, string> = {

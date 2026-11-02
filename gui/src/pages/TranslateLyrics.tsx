@@ -40,9 +40,9 @@ export default function TranslateLyrics() {
   const { fileId } = useParams<{ fileId: string }>();
   const navigate = useNavigate();
   const [file, setFile] = useState<FileRecord | null>(null);
-  const [content, setContent] = useState<string>("");
+  const [, setContent] = useState<string>("");
   const [lines, setLines] = useState<{ time: number; text: string }[]>([]);
-  const [format, setFormat] = useState<"lrc" | "srt">("lrc");
+  const [, setFormat] = useState<"lrc" | "srt">("lrc");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [providers, setProviders] = useState<LlmProvider[]>([]);

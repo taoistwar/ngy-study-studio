@@ -2,7 +2,7 @@
  * 识别记录。
  */
 
-import type { ApiResponse, ASRHistory, PaginatedResponse, Record } from "@/types";
+import type { ApiResponse, ASRHistory, PaginatedResponse } from "@/types";
 
 import { api } from "./client";
 

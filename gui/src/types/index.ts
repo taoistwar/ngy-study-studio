@@ -1,3 +1,15 @@
+// 识别产物元信息：后端把派生出来的字幕/歌词/文本文件名与 id 写在 metadata 里
+export interface ASRMetadata {
+  lyrics_file?: string
+  subtitle_file?: string
+  text_file?: string
+  lyrics_file_id?: string
+  subtitle_file_id?: string
+  text_file_id?: string
+  /** 其它后端附加字段，前端不直接渲染 */
+  [key: string]: unknown
+}
+
 // 文件记录
 export interface FileRecord {
   id: string
@@ -14,7 +26,7 @@ export interface FileRecord {
   bitrate: string | null
   folder_id?: string | null
   created_at: string
-  metadata?: Record<string, unknown>
+  metadata?: ASRMetadata
   file_category?: string
   ref_id?: string | null
   content_hash?: string | null
@@ -34,18 +46,6 @@ export interface FileRecord {
   description?: string | null
 }
 
-// 记录
-export interface Record {
-  id: string
-  name: string
-  description: string
-  record_type: string
-  created_at: string
-  updated_at: string
-  metadata: Record<string, unknown>
-  files: FileRecord[]
-}
-
 // ASR识别记录
 export interface ASRHistory {
   id: string
@@ -58,7 +58,7 @@ export interface ASRHistory {
   language: string | null
   source_type: string
   created_at: string
-  metadata?: Record<string, unknown>
+  metadata?: ASRMetadata
   // 详情时可能包含的文件信息
   file?: FileRecord
 }

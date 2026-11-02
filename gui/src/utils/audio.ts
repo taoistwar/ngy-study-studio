@@ -28,7 +28,6 @@ export const drawWaveform = (
   const width = canvas.width
   const height = canvas.height
   const data = audioBuffer.getChannelData(0)
-  const step = Math.ceil(data.length / width)
   const amp = height / 2
 
   // Clear canvas
@@ -147,10 +146,8 @@ export const trimAudioBuffer = (
  * Convert AudioBuffer to Blob
  */
 export const audioBufferToBlob = async (
-  audioBuffer: AudioBuffer,
-  mimeType: string = 'audio/webm'
+  audioBuffer: AudioBuffer
 ): Promise<Blob> => {
-  const audioContext = new AudioContext()
   const offlineContext = new OfflineAudioContext(
     audioBuffer.numberOfChannels,
     audioBuffer.length,

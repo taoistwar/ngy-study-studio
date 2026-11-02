@@ -2,8 +2,6 @@
  * 大模型提供方与模型列表。
  */
 
-import type { Record } from "@/types";
-
 import { api } from "./client";
 
 // ==================== 大模型提供方 / 模型 API ====================

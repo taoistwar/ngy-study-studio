@@ -1,4 +1,3 @@
-import React from 'react'
 import { Button, Slider, Space, Tooltip } from 'antd'
 import {
   PlayCircleOutlined,
