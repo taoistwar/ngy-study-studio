@@ -179,6 +179,17 @@ export default function Study() {
   const originalIndex = indexAt(sentences);
   const currentSentence = sentences[originalIndex];
 
+  /** 跳到指定字幕时间点：保持原有播放状态，暂停时只跳进度不自动播放 */
+  const seekToSubtitle = (time: number) => {
+    const el = mediaRef.current;
+    if (!el) return;
+    const wasPlaying = !el.paused;
+    el.currentTime = time;
+    if (wasPlaying) {
+      el.play().catch(() => {});
+    }
+  };
+
   const handleVersionChange = async (language: string) => {
     if (!lessonId) return;
     setSubtitleVersion(language);
@@ -384,22 +395,12 @@ export default function Study() {
                 role="button"
                 tabIndex={0}
                 className={`py-1 px-2 rounded cursor-pointer hover:bg-blue-50 transition-colors ${i === currentIndex ? "bg-blue-100" : ""}`}
-                onClick={() => {
-                  const el = mediaRef.current;
-                  if (el) {
-                    el.currentTime = s.time;
-                    el.play().catch(() => {});
-                  }
-                }}
+                onClick={() => seekToSubtitle(s.time)}
                 onKeyDown={(e) => {
                   // 空格交给全局快捷键切换播放/暂停，这里只处理回车跳转
                   if (e.key !== "Enter") return;
                   e.preventDefault();
-                  const el = mediaRef.current;
-                  if (el) {
-                    el.currentTime = s.time;
-                    el.play().catch(() => {});
-                  }
+                  seekToSubtitle(s.time);
                 }}
               >
                 <Text type="secondary" className="text-xs">
