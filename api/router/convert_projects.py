@@ -48,7 +48,8 @@ async def export_project(task_id: str):
 
     配音文件保持不变（逐句重合成需要 TTS，属于另一个操作）。
     """
-    from api.router.lesson_versions import _write_converted_file, version_to_item
+    from api.convert_files import write_converted_file
+    from api.router.lesson_versions import version_to_item
 
     project = load_project(task_id)
     if not project:
@@ -71,7 +72,7 @@ async def export_project(task_id: str):
         if not pair:
             continue
         cues, translated = pair
-        record = _write_converted_file(db, media, cues, translated, language, bilingual)
+        record = write_converted_file(db, media, cues, translated, language, bilingual)
         if media.file_type == "video":
             subtitle_ids.append(record.id)
         else:
