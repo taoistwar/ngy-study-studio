@@ -596,6 +596,7 @@ class ConvertLessonRequest(BaseModel):
     model_id: Optional[str] = None
     bilingual: bool = True  # 生成「原文 + 译文」的双语文件
     dubbed: bool = False  # 同时生成目标语言配音：按说话人克隆原音色逐句合成
+    keep_background: bool = True  # 配音时保留背景音乐/音效（demucs 分离人声后再混音）
 
 
 def _check_cancelled(state) -> None:
@@ -816,17 +817,23 @@ def _recognize_media(state, media, is_video: bool):
 
 
 def _build_media_dub(
-    state, db, media, cues: List[dict], translated: List[str], lang_code: str
+    state,
+    db,
+    media,
+    cues: List[dict],
+    translated: List[str],
+    lang_code: str,
+    keep_background: bool = True,
 ) -> List[str]:
-    """给一个媒体生成目标语言配音（视频再合一份换轨视频），返回产出文件 id。"""
-    from api.tts.course_dub import build_dub_audio, build_dubbed_video
+    """给一个媒体生成目标语言配音，返回产出文件 id（混音版在前）。"""
+    from api.tts.course_dub import build_dub_audio, build_dubbed_media
 
     name = media.original_filename
 
     def _progress(text: str) -> None:
         state["message"] = f"{text}（{name}）"
 
-    audio_file = build_dub_audio(
+    audio_file, suspects = build_dub_audio(
         db,
         media,
         cues,
@@ -836,14 +843,16 @@ def _build_media_dub(
         check_cancelled=lambda: _check_cancelled(state),
     )
     if not audio_file:
-        return []
+        return [], []
 
-    ids = [audio_file.id]
-    if media.file_type == "video":
-        video_file = build_dubbed_video(db, media, audio_file, lang_code)
-        if video_file:
-            ids.append(video_file.id)
-    return ids
+    state["message"] = f"正在合成配音视频（保留背景音）…（{name}）"
+    mixed = build_dubbed_media(
+        db, media, audio_file, lang_code, keep_background=keep_background
+    )
+    # 混音版放前面：播放时优先用它（纯配音音轨也留着，方便单独取用）
+    ids = [mixed.id] if mixed else []
+    ids.append(audio_file.id)
+    return ids, suspects
 
 
 def _run_convert_job(state: dict, payload: dict) -> None:
@@ -859,6 +868,8 @@ def _run_convert_job(state: dict, payload: dict) -> None:
     bilingual = bool(payload.get("bilingual", True))
     # 配音要逐句克隆合成，比字幕慢一个量级，只有明确要求时才做
     dubbed = bool(payload.get("dubbed", False))
+    # 保留原媒体的背景音乐/音效（人声分离后只替换人声）
+    keep_background = bool(payload.get("keep_background", True))
 
     lesson = db.get_course_lesson(lesson_id)
     if not lesson:
@@ -885,6 +896,8 @@ def _run_convert_job(state: dict, payload: dict) -> None:
     # 识别产出的原文字幕/歌词要挂回课节的原文版本；转换产物只进目标语言版本
     original_generated: dict = {"subtitle": [], "lyrics": []}
     converted: dict = {"subtitle": [], "lyrics": [], "dub": []}
+    # 配音时检测到的「疑似换人/两人重叠」句子，给人工复核用
+    dub_suspects: List[str] = []
     errors: List[str] = []
 
     def _attach() -> None:
@@ -918,6 +931,7 @@ def _run_convert_job(state: dict, payload: dict) -> None:
             "subtitle_file_ids": converted["subtitle"],
             "lyrics_file_ids": converted["lyrics"],
             "dub_file_ids": converted["dub"],
+            "dub_suspects": dub_suspects,
             "original_subtitle_file_ids": original_generated["subtitle"],
             "original_lyrics_file_ids": original_generated["lyrics"],
             "version": _version_to_item(version) if version else None,
@@ -976,9 +990,17 @@ def _run_convert_job(state: dict, payload: dict) -> None:
                     state["message"] = (
                         f"正在生成配音{label}…（{media.original_filename}）"
                     )
-                    converted["dub"].extend(
-                        _build_media_dub(state, db, media, cues, translated, lang_code)
+                    dub_ids, dub_findings = _build_media_dub(
+                        state,
+                        db,
+                        media,
+                        cues,
+                        translated,
+                        lang_code,
+                        keep_background=keep_background,
                     )
+                    converted["dub"].extend(dub_ids)
+                    dub_suspects.extend(dub_findings)
             except TaskCancelled:
                 raise
             except Exception as e:
@@ -1066,6 +1088,7 @@ async def convert_lesson(lesson_id: str, req: ConvertLessonRequest):
             "model_id": model_id,
             "bilingual": req.bilingual,
             "dubbed": req.dubbed,
+            "keep_background": req.keep_background,
         },
     )
     return {"task_id": task["id"], "status": "pending", "lesson_id": lesson_id}

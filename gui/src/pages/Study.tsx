@@ -8,6 +8,7 @@ import {
   Input,
   Modal,
   Select,
+  Space,
   Spin,
   Tag,
   Typography,
@@ -58,6 +59,12 @@ export default function Study() {
   /** 当前所选语言版本的句子（空字符串表示原文） */
   const [sentences, setSentences] = useState<InterpretationSentence[]>([]);
   const [subtitleVersion, setSubtitleVersion] = useState("");
+  /** 当前播放的音轨：空表示原声，否则是某个语言版本的配音 */
+  const [audioVersion, setAudioVersion] = useState("");
+  /** 配音版本的文件详情（需要判断是换轨视频还是纯音轨） */
+  const [dubFiles, setDubFiles] = useState<{ [key: string]: FileRecord }>({});
+  /** 切换音轨时记录播放位置，重挂载媒体后恢复 */
+  const resumeRef = useRef<{ time: number; playing: boolean } | null>(null);
   const [items, setItems] = useState<InterpretationItem[]>([]);
   const [providers, setProviders] = useState<LlmProvider[]>([]);
   const [selectedProviderId, setSelectedProviderId] = useState("");
@@ -73,8 +80,28 @@ export default function Study() {
   const [editAnswer, setEditAnswer] = useState("");
   const [editSaving, setEditSaving] = useState(false);
 
-  const isVideo =
-    mediaFile?.file_type === "video" || (mediaFile?.mime_type || "").startsWith("video/");
+  // 音轨选项：只有存在配音产物的语言版本才列出来
+  const audioOptions = [
+    { value: "", label: "原声" },
+    ...(lesson?.versions ?? [])
+      .filter((v) => (v.dub_file_ids?.length ?? 0) > 0)
+      .map((v) => ({ value: v.language, label: `${languageLabel(languages, v.language)}配音` })),
+  ];
+
+  const dubVersion = (lesson?.versions ?? []).find(
+    (v) => v.language === audioVersion && (v.dub_file_ids?.length ?? 0) > 0
+  );
+  const dubCandidates = (dubVersion?.dub_file_ids ?? [])
+    .map((id) => dubFiles[id])
+    .filter((file): file is FileRecord => Boolean(file));
+  // 混音换轨视频优先（画面 + 背景音 + 配音），只有音轨时退回纯音频
+  const dubPlayableFile =
+    dubCandidates.find((file) => file.file_type === "video") ?? dubCandidates[0];
+  const activeMedia = dubPlayableFile ?? mediaFile;
+  const activeMediaId = activeMedia?.id ?? lesson?.media_file_id ?? "";
+  const activeIsVideo =
+    activeMedia?.file_type === "video" || (activeMedia?.mime_type || "").startsWith("video/");
+
   /** 当前解读/提问依据的语言版本；原文即课节自身语言 */
   const targetLanguage = subtitleVersion || lesson?.language || "";
 
@@ -84,6 +111,7 @@ export default function Study() {
       setLoading(true);
       setError("");
       setSubtitleVersion("");
+      setAudioVersion("");
       try {
         const [c, provRes] = await Promise.all([lessonApi.get(lessonId), llmApi.listProviders()]);
         setLesson(c);
@@ -93,6 +121,18 @@ export default function Study() {
           setSelectedModelId(provRes.providers![0].models?.[0]?.id ?? "");
         }
         setMediaFile(await fileApi.get(c.media_file_id));
+        // 配音版本里可能有「混音换轨视频」和「纯配音音轨」两类文件，需要知道类型才能选播放源
+        const dubIds = (c.versions ?? []).flatMap((v) => v.dub_file_ids ?? []);
+        if (dubIds.length > 0) {
+          const files = await Promise.all(dubIds.map((id) => fileApi.get(id).catch(() => null)));
+          const map: { [key: string]: FileRecord } = {};
+          files.forEach((file) => {
+            if (file) map[file.id] = file;
+          });
+          setDubFiles(map);
+        } else {
+          setDubFiles({});
+        }
         const [sentRes, itemsRes] = await Promise.all([
           interpretationApi.getSentences(lessonId),
           interpretationApi.listItems(lessonId, c.language ?? ""),
@@ -186,6 +226,24 @@ export default function Study() {
       setError(e instanceof Error ? e.message : "加载语言版本失败");
       setSubtitleVersion("");
     }
+  };
+
+  const handleAudioVersionChange = (language: string) => {
+    const el = mediaRef.current;
+    if (el) {
+      resumeRef.current = { time: el.currentTime, playing: !el.paused };
+    }
+    setAudioVersion(language);
+  };
+
+  /** 换轨后媒体元素会重新挂载，恢复到切换前的播放位置和状态 */
+  const handleMediaLoadedMetadata = () => {
+    const el = mediaRef.current;
+    const resume = resumeRef.current;
+    resumeRef.current = null;
+    if (!el || !resume) return;
+    el.currentTime = Math.min(resume.time, el.duration || resume.time);
+    if (resume.playing) void el.play().catch(() => {});
   };
 
   const seekToSubtitle = (time: number) => {
@@ -333,14 +391,37 @@ export default function Study() {
           size="small"
           className="h-full flex flex-col"
           extra={
-            versionOptions.length > 1 ? (
-              <Select
-                size="small"
-                value={subtitleVersion}
-                onChange={handleVersionChange}
-                options={versionOptions}
-                style={{ minWidth: 140 }}
-              />
+            audioOptions.length > 1 || versionOptions.length > 1 ? (
+              <Space size={6} align="center">
+                {audioOptions.length > 1 && (
+                  <Space size={2}>
+                    <Text type="secondary" className="text-xs">
+                      音轨
+                    </Text>
+                    <Select
+                      size="small"
+                      value={audioVersion}
+                      onChange={handleAudioVersionChange}
+                      options={audioOptions}
+                      style={{ minWidth: 118 }}
+                    />
+                  </Space>
+                )}
+                {versionOptions.length > 1 && (
+                  <Space size={2}>
+                    <Text type="secondary" className="text-xs">
+                      字幕
+                    </Text>
+                    <Select
+                      size="small"
+                      value={subtitleVersion}
+                      onChange={handleVersionChange}
+                      options={versionOptions}
+                      style={{ minWidth: 118 }}
+                    />
+                  </Space>
+                )}
+              </Space>
             ) : null
           }
           bodyStyle={{
@@ -352,24 +433,28 @@ export default function Study() {
           }}
         >
           <div className="flex-shrink-0 mb-2">
-            {isVideo ? (
+            {activeIsVideo ? (
               <video
+                key={activeMediaId}
                 ref={(el) => {
                   (mediaRef as React.MutableRefObject<HTMLVideoElement | null>).current = el;
                   setMediaMounted(!!el);
                 }}
-                src={fileApi.getStreamUrl(lesson!.media_file_id)}
+                src={fileApi.getStreamUrl(activeMediaId)}
                 controls
+                onLoadedMetadata={handleMediaLoadedMetadata}
                 className="w-full rounded"
               />
             ) : (
               <audio
+                key={activeMediaId}
                 ref={(el) => {
                   (mediaRef as React.MutableRefObject<HTMLAudioElement | null>).current = el;
                   setMediaMounted(!!el);
                 }}
-                src={fileApi.getStreamUrl(lesson!.media_file_id)}
+                src={fileApi.getStreamUrl(activeMediaId)}
                 controls
+                onLoadedMetadata={handleMediaLoadedMetadata}
                 className="w-full"
               />
             )}

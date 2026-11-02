@@ -33,6 +33,11 @@ def _log(message: str) -> None:
     logger.info(message)
 
 
+def _format_time(seconds: float) -> str:
+    total = max(int(seconds), 0)
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
 def _slice(audio: np.ndarray, sr: int, start: float, end: float) -> np.ndarray:
     begin = max(int(round(start * sr)), 0)
     finish = min(int(round(end * sr)), len(audio))
@@ -104,7 +109,9 @@ def build_dub_audio(
     on_progress: Optional[Callable[[str], None]] = None,
     check_cancelled: Optional[Callable[[], None]] = None,
 ) -> Optional[FileRecord]:
-    """生成目标语言配音音轨并入库；没有可合成的句子时返回 None。
+    """生成目标语言配音音轨并入库；没有可合成的句子时返回 (None, [])。
+
+    返回 (音轨文件, 疑似换人/重叠的句子说明)，方便任务里提示人工复核。
 
     逐句克隆合成，按原起始时间混音。单句失败只记日志，不拖垮整段配音。
     """
@@ -116,7 +123,7 @@ def build_dub_audio(
         if (text or "").strip()
     ]
     if not items:
-        return None
+        return None, []
 
     media_path = db.get_full_file_path(media.file_path)
     if not media_path.exists():
@@ -131,7 +138,8 @@ def build_dub_audio(
         if callable(on_progress):
             on_progress(f"正在区分说话人（{len(items)} 句）…")
         embeddings: List[Optional[np.ndarray]] = []
-        for cue, _text in items:
+        suspects: List[str] = []
+        for index, (cue, _text) in enumerate(items, start=1):
             if callable(check_cancelled):
                 check_cancelled()
             duration = float(cue["end"]) - float(cue["start"])
@@ -140,6 +148,14 @@ def build_dub_audio(
                 continue
             clip = _slice(audio, sr, float(cue["start"]), float(cue["end"]))
             embeddings.append(speaker.extract_embedding(clip, sr) if len(clip) else None)
+            # 长句对半再比一次：前后半段不像同一个人，说明句内换人或两人重叠
+            if duration >= speaker.MIN_OVERLAP_CHECK_SECONDS and len(clip):
+                score = speaker.split_similarity(clip, sr)
+                if score is not None and score < speaker.OVERLAP_SIMILARITY_THRESHOLD:
+                    suspects.append(
+                        f"第 {index} 句（{_format_time(float(cue['start']))}）"
+                        f"前后半段音色差异大，相似度 {score:.2f}，可能换人或重叠说话"
+                    )
 
         labels = speaker.assign_speakers(embeddings)
         refs = _build_reference_clips([c for c, _t in items], audio, sr, labels)
@@ -195,47 +211,108 @@ def build_dub_audio(
                 "kind": "dub",
                 "speakers": len(set(labels)),
                 "failed_segments": failed,
+                "suspect_count": len(suspects),
+                "suspect_segments": suspects[:10],
             },
         )
         _log(
             f"配音音轨完成：{filename}（{len(segments)}/{total} 句，"
-            f"{len(set(labels))} 位说话人，失败 {failed} 句）"
+            f"{len(set(labels))} 位说话人，失败 {failed} 句，"
+            f"疑似换人/重叠 {len(suspects)} 句）"
         )
-        return record
+        for item in suspects[:10]:
+            _log(f"  {item}")
+        return record, suspects
 
 
-def build_dubbed_video(
+def _extract_stereo_audio(media_path: Path, out_path: Path) -> None:
+    """demucs 需要 44.1k 立体声，单独抽一份（识别用的 16k 单声道不够）。"""
+    import subprocess
+
+    result = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(media_path),
+            "-vn",
+            "-ac",
+            "2",
+            "-ar",
+            "44100",
+            str(out_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=1800,
+    )
+    if result.returncode != 0:
+        lines = [line for line in (result.stderr or "").strip().splitlines() if line.strip()]
+        raise RuntimeError("提取立体声音轨失败：" + (lines[-1] if lines else "未知错误"))
+
+
+def build_dubbed_media(
     db,
     media: FileRecord,
     audio_file: FileRecord,
     lang_code: str,
+    *,
+    keep_background: bool = True,
 ) -> Optional[FileRecord]:
-    """把配音音轨换进原视频，生成目标语言的视频版本。"""
-    from api.media_merger.replace_audio import replace_audio_track
+    """把配音合回原媒体：保留伴奏（背景音乐/音效），只替换人声。
 
-    video_path = db.get_full_file_path(media.file_path)
+    视频输出为换轨视频，纯音频输出为混音音轨。
+    """
+    from api.media_merger.replace_audio import (
+        mix_audio_files,
+        replace_audio_track,
+        replace_audio_with_mix,
+    )
+
+    media_path = db.get_full_file_path(media.file_path)
     audio_path = db.get_full_file_path(audio_file.file_path)
-    filename = f"{Path(media.original_filename).stem}_{lang_code}_dub{media_path_suffix(media)}"
+    is_video = media.file_type == "video"
+    stem = Path(media.original_filename).stem
+    suffix = media_path_suffix(media) if is_video else ".m4a"
+    filename = f"{stem}_{lang_code}_dub{suffix}"
 
-    with tempfile.TemporaryDirectory(prefix="lesson_dub_video_") as temp_dir:
+    with tempfile.TemporaryDirectory(prefix="lesson_dub_mix_") as temp_dir:
         out_path = Path(temp_dir) / filename
-        error = replace_audio_track(str(video_path), str(audio_path), str(out_path))
+        if keep_background:
+            source_wav = Path(temp_dir) / "source_44k.wav"
+            _extract_stereo_audio(media_path, source_wav)
+            background = Path(temp_dir) / "accompaniment.wav"
+            from .vocal_separator import separate_accompaniment
+
+            separate_accompaniment(str(source_wav), str(background))
+            if is_video:
+                error = replace_audio_with_mix(
+                    str(media_path), str(background), str(audio_path), str(out_path)
+                )
+            else:
+                error = mix_audio_files(str(background), str(audio_path), str(out_path))
+        else:
+            error = replace_audio_track(str(media_path), str(audio_path), str(out_path))
         if error:
-            raise RuntimeError(f"合并配音视频失败：{error}")
-        return db.add_file(
+            raise RuntimeError(f"合成配音失败：{error}")
+
+        record = db.add_file(
             source_path=str(out_path),
             original_filename=filename,
-            file_type="video",
+            file_type="video" if is_video else "audio",
             file_category="convert",
             ref_id=media.id,
             folder_id=media.folder_id,
             metadata={
                 "converted": True,
                 "language": lang_code,
-                "kind": "dub_video",
+                "kind": "dub_mix",
+                "keep_background": keep_background,
                 "source_audio_file_id": audio_file.id,
             },
         )
+        _log(f"配音合成完成：{filename}（保留背景音：{'是' if keep_background else '否'}）")
+        return record
 
 
 def media_path_suffix(media: FileRecord) -> str:

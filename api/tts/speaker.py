@@ -32,6 +32,9 @@ SIMILARITY_THRESHOLD = 0.35
 MIN_EMBED_SECONDS = 1.0
 # 说话人上限：超过就归到最相似的那个，避免背景噪声被当成新说话人
 MAX_SPEAKERS = 8
+# 重叠检测：一句切成前后两半，相似度低于这个值就认为句内换了人/两人同时在说
+OVERLAP_SIMILARITY_THRESHOLD = 0.5
+MIN_OVERLAP_CHECK_SECONDS = 2.0
 
 _model = None
 _model_lock = threading.Lock()
@@ -146,6 +149,20 @@ def assign_speakers(embeddings: List[Optional[np.ndarray]]) -> List[int]:
         last = label
 
     return labels
+
+
+def split_similarity(audio: np.ndarray, sr: int) -> Optional[float]:
+    """把一段音频对半切开各取声纹，返回余弦相似度。
+
+    同一个人前后两句相似度通常 > 0.5；明显偏低说明这半句里换了人，
+    或者是两个人同时说话（重叠）。检测本身很便宜，CAM++ 单次几十毫秒。
+    """
+    half = len(audio) // 2
+    if half <= 0:
+        return None
+    left = extract_embedding(audio[:half], sr)
+    right = extract_embedding(audio[half:], sr)
+    return float(left @ right)
 
 
 def speaker_summary(labels: List[int]) -> str:

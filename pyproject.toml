@@ -29,6 +29,7 @@ dependencies = [
     "opentelemetry-instrumentation-httpx>=0.62b1",
     "addict>=2.4.0",
     "simplejson>=4.2.0",
+    "demucs>=4.0.1",
 ]
 
 [tool.uv]

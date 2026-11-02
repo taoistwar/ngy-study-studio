@@ -28,6 +28,114 @@ _FASTSTART_EXTENSIONS = {".mp4", ".m4v", ".mov"}
 _TIMEOUT_SECONDS = 600
 
 
+def _run_ffmpeg(cmd: list, error_prefix: str) -> Optional[str]:
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=_TIMEOUT_SECONDS)
+    except FileNotFoundError:
+        return "ffmpeg 未安装或不可用"
+    except subprocess.TimeoutExpired:
+        return f"{error_prefix}超时"
+    if result.returncode != 0:
+        lines = [line for line in (result.stderr or "").strip().splitlines() if line.strip()]
+        return lines[-1] if lines else "ffmpeg 执行失败"
+    return None
+
+
+def replace_audio_with_mix(
+    video_path: str,
+    background_path: str,
+    dub_path: str,
+    output_path: str,
+    background_gain: float = 1.0,
+) -> Optional[str]:
+    """画面保持原样，音轨换成「伴奏 + 配音」的混音。
+
+    配音比画面短时补静音、比画面长时在画尾截断；伴奏音量可以单独压低。
+
+    Args:
+        video_path: 原视频（提供画面）。
+        background_path: 分离出来的伴奏音轨。
+        dub_path: 目标语言配音音轨。
+        output_path: 输出路径，扩展名决定音频编码。
+        background_gain: 伴奏音量系数，1.0 为原样。
+
+    Returns:
+        None 表示成功；否则返回错误信息。
+    """
+    for path, label in ((video_path, "视频"), (background_path, "伴奏"), (dub_path, "配音")):
+        if not Path(path).exists():
+            return f"{label}文件不存在：{path}"
+
+    output = Path(output_path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    ext = output.suffix.lower() or Path(video_path).suffix.lower()
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(video_path),
+        "-i",
+        str(background_path),
+        "-i",
+        str(dub_path),
+        "-filter_complex",
+        (
+            f"[1:a]volume={background_gain:.3f}[bg];"
+            "[bg][2:a]amix=inputs=2:duration=longest:normalize=0,apad[a]"
+        ),
+        "-map",
+        "0:v:0",
+        "-map",
+        "[a]",
+        "-c:v",
+        "copy",
+        *_AUDIO_CODEC_BY_EXT.get(ext, ["-c:a", "aac", "-b:a", "192k"]),
+        "-shortest",
+        "-map_metadata",
+        "0",
+    ]
+    if ext in _FASTSTART_EXTENSIONS:
+        cmd.extend(["-movflags", "+faststart"])
+    cmd.append(str(output))
+    return _run_ffmpeg(cmd, "合成配音视频")
+
+
+def mix_audio_files(
+    background_path: str,
+    dub_path: str,
+    output_path: str,
+    background_gain: float = 1.0,
+) -> Optional[str]:
+    """纯音频媒体：把伴奏与配音混成一条音轨（没有画面）。"""
+    for path, label in ((background_path, "伴奏"), (dub_path, "配音")):
+        if not Path(path).exists():
+            return f"{label}文件不存在：{path}"
+
+    output = Path(output_path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(background_path),
+        "-i",
+        str(dub_path),
+        "-filter_complex",
+        (
+            f"[0:a]volume={background_gain:.3f}[bg];"
+            "[bg][1:a]amix=inputs=2:duration=longest:normalize=0[a]"
+        ),
+        "-map",
+        "[a]",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        str(output),
+    ]
+    return _run_ffmpeg(cmd, "合成配音音轨")
+
+
 def replace_audio_track(video_path: str, audio_path: str, output_path: str) -> Optional[str]:
     """替换视频文件里的音轨，写出一份新的视频文件。
 
