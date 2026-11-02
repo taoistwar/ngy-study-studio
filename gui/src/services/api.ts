@@ -1278,7 +1278,7 @@ export interface Lesson {
   versions?: LessonLanguageVersion[];
 }
 
-/** 课节的语言版本：某一语言下的字幕/歌词（配音列预留给后续） */
+/** 课节的语言版本：某一语言下的字幕/歌词/配音 */
 export interface LessonLanguageVersion {
   id: string;
   lesson_id: string;
@@ -1480,7 +1480,8 @@ export const lessonApi = {
     onProgress?: (progress: LessonSubtitleTaskProgress) => void
   ): Promise<LessonSubtitleTaskProgress> =>
     pollOfflineTask(`/courses/subtitle-tasks/${taskId}`, "字幕生成失败", onProgress),
-  // 转换课节：复用原文字幕/歌词（或先识别）后翻译成目标语言，后台任务执行
+  // 转换课节：复用原文字幕/歌词（或先识别）后翻译成目标语言，后台任务执行；
+  // dubbed=true 时再按说话人克隆原音色，生成目标语言的配音音轨/换轨视频
   convert: async (
     lessonId: string,
     params: {
@@ -1488,6 +1489,7 @@ export const lessonApi = {
       provider_id?: string;
       model_id?: string;
       bilingual?: boolean;
+      dubbed?: boolean;
     }
   ): Promise<{ task_id: string; status: string; lesson_id: string }> => {
     const response = await api.post(`/courses/lessons/${lessonId}/convert`, params);

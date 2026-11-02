@@ -31,6 +31,7 @@ export default function LessonConvertModal({
   const [modelId, setModelId] = useState("");
   const [targetLanguage, setTargetLanguage] = useState<string | undefined>();
   const [bilingual, setBilingual] = useState(true);
+  const [dubbed, setDubbed] = useState(true);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState("");
 
@@ -42,6 +43,7 @@ export default function LessonConvertModal({
     setError("");
     setRunning(false);
     setBilingual(true);
+    setDubbed(true);
     void (async () => {
       try {
         const res = await llmApi.listProviders();
@@ -97,6 +99,7 @@ export default function LessonConvertModal({
         provider_id: providerId,
         model_id: modelId,
         bilingual,
+        dubbed,
       });
       const task = await lessonApi.waitConvertTask(taskId, (t) => {
         message.loading({
@@ -179,6 +182,11 @@ export default function LessonConvertModal({
             双语（原文 + 译文）
           </Checkbox>
         </Form.Item>
+        <Form.Item extra="按声纹区分视频里的每位说话人，再用他们原来的音色合成目标语言配音；逐句合成，比只做字幕慢很多">
+          <Checkbox checked={dubbed} onChange={(e) => setDubbed(e.target.checked)}>
+            同时生成配音（区分说话人、克隆原音色）
+          </Checkbox>
+        </Form.Item>
       </Form>
       {existingVersion && (
         <Alert
@@ -190,8 +198,9 @@ export default function LessonConvertModal({
         />
       )}
       <div className="text-xs text-gray-500 leading-relaxed">
-        课节已有原文版本的字幕/歌词时直接翻译，没有则先做一次识别再翻译。转换结果是课节的一个
-        「语言版本」，学习页可以切换查看；整个过程在离线任务队列执行，可到「离线任务」页查看进度。
+        课节已有原文版本的字幕/歌词时直接翻译，没有则先做一次识别再翻译。勾选配音时会先做说话人
+        分离，再为每位说话人克隆原音色逐句合成，最后按原时间轴混成音轨（视频同时生成换轨版本）。
+        转换结果是课节的一个「语言版本」；整个过程在离线任务队列执行，可到「离线任务」页查看进度。
       </div>
     </Modal>
   );

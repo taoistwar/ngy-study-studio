@@ -504,7 +504,11 @@ export default function CourseDetail() {
       width: 180,
       render: (v: string | null, record) => {
         const extras = (record.versions ?? []).filter(
-          (x) => x.language !== v && (x.subtitle_file_ids.length > 0 || x.lyrics_file_ids.length > 0)
+          (x) =>
+            x.language !== v &&
+            (x.subtitle_file_ids.length > 0 ||
+              x.lyrics_file_ids.length > 0 ||
+              (x.dub_file_ids?.length ?? 0) > 0)
         );
         return (
           <Space size={4} wrap>
@@ -512,6 +516,7 @@ export default function CourseDetail() {
             {extras.map((x) => (
               <Tag key={x.id} color="green">
                 {languageLabel(languages, x.language)}
+                {(x.dub_file_ids?.length ?? 0) > 0 ? " · 配音" : ""}
               </Tag>
             ))}
           </Space>

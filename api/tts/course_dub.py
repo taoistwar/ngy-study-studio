@@ -1,0 +1,244 @@
+"""课节配音：把译文合成成一条与原文时间轴对齐的目标语言音轨。
+
+流程：原媒体抽音轨 → 每句切片取声纹 → 聚类出说话人 → 每个说话人取一段
+参考音频作为克隆音色 → 逐句克隆合成 → 按原起始时间混成整段。
+
+没有做「人声/背景音分离」，产出的是纯配音音轨；背景音乐需要时后续再叠加。
+"""
+
+import logging
+import tempfile
+from pathlib import Path
+from typing import Callable, List, Optional
+
+import numpy as np
+import soundfile as sf
+
+from api.db.file_manager import FileRecord, get_db
+from api.languages import to_tts_name
+
+from . import speaker
+from .dub import mix_timeline
+
+logger = logging.getLogger(__name__)
+
+# 参考音频长度：太短音色不稳，太长白白增加编码开销
+REF_MIN_SECONDS = 1.0
+REF_MAX_SECONDS = 8.0
+# 配音音轨采样率与 TTS 输出保持一致的可能性最高，混音时统一到第一个片段的采样率
+DEFAULT_SR = 24000
+
+
+def _log(message: str) -> None:
+    logger.info(message)
+
+
+def _slice(audio: np.ndarray, sr: int, start: float, end: float) -> np.ndarray:
+    begin = max(int(round(start * sr)), 0)
+    finish = min(int(round(end * sr)), len(audio))
+    if finish <= begin:
+        return np.zeros(0, dtype=np.float32)
+    return audio[begin:finish]
+
+
+def _load_media_audio(media_path: Path, temp_dir: str) -> tuple[np.ndarray, int]:
+    """把媒体音轨抽成 16k 单声道 wav，再读成 numpy（与识别时间轴同源）。"""
+    from api.router.asr import extract_audio_from_video
+
+    wav_path = str(Path(temp_dir) / "source_16k.wav")
+    ok, error = extract_audio_from_video(str(media_path), wav_path)
+    if not ok:
+        raise RuntimeError(f"提取音轨失败：{error}")
+    data, sr = sf.read(wav_path, dtype="float32")
+    if data.ndim > 1:
+        data = data.mean(axis=1)
+    return np.asarray(data, dtype=np.float32), int(sr)
+
+
+def _build_reference_clips(
+    cues: List[dict], audio: np.ndarray, sr: int, labels: List[int]
+) -> dict[int, np.ndarray]:
+    """每个说话人挑一段最长的干净片段做音色参考。"""
+    best: dict[int, float] = {}
+    refs: dict[int, np.ndarray] = {}
+    for cue, label in zip(cues, labels):
+        duration = float(cue["end"]) - float(cue["start"])
+        if duration < REF_MIN_SECONDS:
+            continue
+        if label in best and duration <= best[label]:
+            continue
+        clip = _slice(audio, sr, float(cue["start"]), min(float(cue["end"]), float(cue["start"]) + REF_MAX_SECONDS))
+        if len(clip) < int(REF_MIN_SECONDS * sr):
+            continue
+        best[label] = duration
+        refs[label] = clip
+    # 全都太短时退回用首句，避免整段没有可克隆的音色
+    if not refs and cues:
+        first = cues[0]
+        label = labels[0] if labels else 0
+        refs[label] = _slice(audio, sr, float(first["start"]), float(first["end"]))
+    return refs
+
+
+def _build_prompts(refs: dict[int, np.ndarray], sr: int) -> dict[int, object]:
+    """每位说话人只构建一次克隆提示，逐句复用以保证音色一致。"""
+    from .model import get_tts_base_model
+
+    model = get_tts_base_model()
+    prompts: dict[int, object] = {}
+    for label, clip in refs.items():
+        prompts[label] = model.create_voice_clone_prompt(
+            ref_audio=(clip, sr),
+            x_vector_only_mode=True,
+        )[0]
+    return prompts
+
+
+def build_dub_audio(
+    db,
+    media: FileRecord,
+    cues: List[dict],
+    translated: List[str],
+    lang_code: str,
+    *,
+    on_progress: Optional[Callable[[str], None]] = None,
+    check_cancelled: Optional[Callable[[], None]] = None,
+) -> Optional[FileRecord]:
+    """生成目标语言配音音轨并入库；没有可合成的句子时返回 None。
+
+    逐句克隆合成，按原起始时间混音。单句失败只记日志，不拖垮整段配音。
+    """
+    from .model import generate_speech_clone
+
+    items = [
+        (cue, text.strip())
+        for cue, text in zip(cues, translated)
+        if (text or "").strip()
+    ]
+    if not items:
+        return None
+
+    media_path = db.get_full_file_path(media.file_path)
+    if not media_path.exists():
+        raise RuntimeError(f"媒体文件不存在：{media.original_filename}")
+
+    tts_language = to_tts_name(lang_code)
+    with tempfile.TemporaryDirectory(prefix="lesson_dub_") as temp_dir:
+        audio, sr = _load_media_audio(media_path, temp_dir)
+        if len(audio) == 0:
+            raise RuntimeError("媒体没有可用的音轨")
+
+        if callable(on_progress):
+            on_progress(f"正在区分说话人（{len(items)} 句）…")
+        embeddings: List[Optional[np.ndarray]] = []
+        for cue, _text in items:
+            if callable(check_cancelled):
+                check_cancelled()
+            duration = float(cue["end"]) - float(cue["start"])
+            if duration < speaker.MIN_EMBED_SECONDS:
+                embeddings.append(None)
+                continue
+            clip = _slice(audio, sr, float(cue["start"]), float(cue["end"]))
+            embeddings.append(speaker.extract_embedding(clip, sr) if len(clip) else None)
+
+        labels = speaker.assign_speakers(embeddings)
+        refs = _build_reference_clips([c for c, _t in items], audio, sr, labels)
+        prompts = _build_prompts(refs, sr)
+
+        if callable(on_progress):
+            on_progress(
+                f"正在合成配音（{len(items)} 句，{len(set(labels))} 位说话人）…"
+            )
+
+        segments = []
+        failed = 0
+        total = len(items)
+        for index, ((cue, text), label) in enumerate(zip(items, labels), start=1):
+            if callable(check_cancelled):
+                check_cancelled()
+            prompt = prompts.get(label) or next(iter(prompts.values()), None)
+            if prompt is None:
+                raise RuntimeError("没有可用的音色参考")
+            try:
+                wav_bytes, wav_sr = generate_speech_clone(
+                    text=text,
+                    language=tts_language,
+                    voice_clone_prompt=[prompt],
+                )
+            except Exception as exc:  # 单句失败不影响整段
+                failed += 1
+                logger.warning("第 %d 句配音失败（说话人 %d）：%s", index, label, exc)
+                continue
+            segments.append((float(cue["start"]), wav_bytes, wav_sr))
+            if callable(on_progress):
+                on_progress(
+                    f"正在合成配音 第 {index}/{total} 句…（{len(set(labels))} 位说话人）"
+                )
+
+        if not segments:
+            raise RuntimeError("所有句子配音都失败了")
+
+        mixed, mixed_sr = mix_timeline(segments, target_sr=DEFAULT_SR)
+        filename = f"{Path(media.original_filename).stem}_{lang_code}_dub.wav"
+        out_path = Path(temp_dir) / filename
+        out_path.write_bytes(mixed)
+        record = db.add_file(
+            source_path=str(out_path),
+            original_filename=filename,
+            file_type="audio",
+            file_category="convert",
+            ref_id=media.id,
+            folder_id=media.folder_id,
+            metadata={
+                "converted": True,
+                "language": lang_code,
+                "kind": "dub",
+                "speakers": len(set(labels)),
+                "failed_segments": failed,
+            },
+        )
+        _log(
+            f"配音音轨完成：{filename}（{len(segments)}/{total} 句，"
+            f"{len(set(labels))} 位说话人，失败 {failed} 句）"
+        )
+        return record
+
+
+def build_dubbed_video(
+    db,
+    media: FileRecord,
+    audio_file: FileRecord,
+    lang_code: str,
+) -> Optional[FileRecord]:
+    """把配音音轨换进原视频，生成目标语言的视频版本。"""
+    from api.media_merger.replace_audio import replace_audio_track
+
+    video_path = db.get_full_file_path(media.file_path)
+    audio_path = db.get_full_file_path(audio_file.file_path)
+    filename = f"{Path(media.original_filename).stem}_{lang_code}_dub{media_path_suffix(media)}"
+
+    with tempfile.TemporaryDirectory(prefix="lesson_dub_video_") as temp_dir:
+        out_path = Path(temp_dir) / filename
+        error = replace_audio_track(str(video_path), str(audio_path), str(out_path))
+        if error:
+            raise RuntimeError(f"合并配音视频失败：{error}")
+        return db.add_file(
+            source_path=str(out_path),
+            original_filename=filename,
+            file_type="video",
+            file_category="convert",
+            ref_id=media.id,
+            folder_id=media.folder_id,
+            metadata={
+                "converted": True,
+                "language": lang_code,
+                "kind": "dub_video",
+                "source_audio_file_id": audio_file.id,
+            },
+        )
+
+
+def media_path_suffix(media: FileRecord) -> str:
+    """保留原容器扩展名（.mp4/.mkv 等），替换音轨时编码参数按扩展名选。"""
+    suffix = Path(getattr(media, "original_filename", "") or "").suffix.lower()
+    return suffix or ".mp4"
