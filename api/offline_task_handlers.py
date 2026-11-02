@@ -164,27 +164,32 @@ def _handle_lesson_convert(state: dict, payload: dict) -> None:
 
 
 def _handle_interpret(state: dict, payload: dict) -> None:
-    from api.router.interpretation import _run_interpret_job
+    from api.interpretation import run_interpret_job
 
-    _run_interpret_job(
+    run_interpret_job(
         state,
         payload["lesson_id"],
         payload["provider_id"],
         payload["model_id"],
         int(payload["sentence_index"]),
+        payload.get("language"),
+        payload.get("user_id"),
     )
 
 
 def _handle_interpret_qa(state: dict, payload: dict) -> None:
-    from api.router.interpretation import _run_interpret_qa_job
+    from api.interpretation import run_interpret_qa_job
 
-    _run_interpret_qa_job(
+    run_interpret_qa_job(
         state,
         payload["lesson_id"],
         payload["provider_id"],
         payload["model_id"],
         payload["question"],
         payload.get("sentence_index"),
+        payload.get("language"),
+        payload.get("answer_language"),
+        payload.get("user_id"),
     )
 
 

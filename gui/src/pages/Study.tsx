@@ -1,48 +1,40 @@
-import { useState, useEffect, useRef } from "react";
-import { useParams, useNavigate } from "react-router-dom";
+import { useEffect, useRef, useState } from "react";
+import { useNavigate, useParams } from "react-router-dom";
 import {
-  Card,
-  Button,
-  Typography,
-  Input,
-  Select,
   Alert,
-  Spin,
+  Button,
+  Card,
   Empty,
+  Input,
   Modal,
-  Collapse,
-  Space,
+  Select,
+  Spin,
+  Tag,
+  Typography,
   message as antMessage,
 } from "antd";
-import { ArrowLeftOutlined, EditOutlined, DeleteOutlined, ReloadOutlined } from "@ant-design/icons";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
+import { ArrowLeftOutlined, BulbOutlined, SendOutlined } from "@ant-design/icons";
 import {
   fileApi,
-  llmApi,
   interpretationApi,
   lessonApi,
-  type LlmProvider,
-  type Lesson,
-  type InterpretationSentence,
+  llmApi,
   type InterpretationItem,
+  type InterpretationSentence,
+  type Lesson,
+  type LlmProvider,
 } from "@/services/api";
 import { languageLabel, useLanguages } from "@/services/languages";
+import { useAuthStore } from "@/stores";
 import type { FileRecord } from "@/types";
+import {
+  EmptyHint,
+  InterpretationBlock,
+  QaBlock,
+} from "@/components/course/InterpretationBlocks";
 
 const { Title, Text } = Typography;
 const { TextArea } = Input;
-
-/** 解析解读内容：<think>内为普通文本，后面为 markdown */
-function parseInterpretation(raw: string): { think: string; markdown: string } {
-  const thinkMatch = raw.match(/<think>([\s\S]*?)<\/think>/i);
-  if (thinkMatch) {
-    const think = thinkMatch[1].trim();
-    const after = raw.slice(thinkMatch.index! + thinkMatch[0].length).trim();
-    return { think, markdown: after || "" };
-  }
-  return { think: "", markdown: raw };
-}
 
 export default function Study() {
   const { lessonId } = useParams<{ lessonId: string }>();
@@ -54,12 +46,17 @@ export default function Study() {
   const [mediaMounted, setMediaMounted] = useState(false);
 
   const languages = useLanguages();
+  const permissions = useAuthStore((s) => s.user?.permissions ?? []);
+  const defaultLanguage = useAuthStore((s) => s.user?.default_language ?? "zh");
+  const can = (permission: string) => permissions.includes(permission);
+  const canAsk = can("ask");
+  const canInterpret = can("interpret");
+  const canEdit = can("edit");
+
   const [lesson, setLesson] = useState<Lesson | null>(null);
   const [mediaFile, setMediaFile] = useState<FileRecord | null>(null);
-  /** 原始版本句子：解读固定基于它 */
+  /** 当前所选语言版本的句子（空字符串表示原文） */
   const [sentences, setSentences] = useState<InterpretationSentence[]>([]);
-  /** 当前选中语言版本的句子；null 表示看原文 */
-  const [versionSentences, setVersionSentences] = useState<InterpretationSentence[] | null>(null);
   const [subtitleVersion, setSubtitleVersion] = useState("");
   const [items, setItems] = useState<InterpretationItem[]>([]);
   const [providers, setProviders] = useState<LlmProvider[]>([]);
@@ -70,13 +67,16 @@ export default function Study() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [qaLoading, setQaLoading] = useState(false);
+  const [interpreting, setInterpreting] = useState(false);
   const [editModalOpen, setEditModalOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<InterpretationItem | null>(null);
   const [editAnswer, setEditAnswer] = useState("");
   const [editSaving, setEditSaving] = useState(false);
-  const [regeneratingItemId, setRegeneratingItemId] = useState<string | null>(null);
 
-  const isVideo = mediaFile?.file_type === "video" || (mediaFile?.mime_type || "").startsWith("video/");
+  const isVideo =
+    mediaFile?.file_type === "video" || (mediaFile?.mime_type || "").startsWith("video/");
+  /** 当前解读/提问依据的语言版本；原文即课节自身语言 */
+  const targetLanguage = subtitleVersion || lesson?.language || "";
 
   useEffect(() => {
     if (!lessonId) return;
@@ -84,24 +84,18 @@ export default function Study() {
       setLoading(true);
       setError("");
       setSubtitleVersion("");
-      setVersionSentences(null);
       try {
-        const [c, provRes] = await Promise.all([
-          lessonApi.get(lessonId),
-          llmApi.listProviders(),
-        ]);
+        const [c, provRes] = await Promise.all([lessonApi.get(lessonId), llmApi.listProviders()]);
         setLesson(c);
         setProviders(provRes.providers ?? []);
         if ((provRes.providers?.length ?? 0) > 0) {
           setSelectedProviderId(provRes.providers![0].id);
-          const models = provRes.providers![0].models ?? [];
-          setSelectedModelId(models[0]?.id ?? "");
+          setSelectedModelId(provRes.providers![0].models?.[0]?.id ?? "");
         }
-        const media = await fileApi.get(c.media_file_id);
-        setMediaFile(media);
+        setMediaFile(await fileApi.get(c.media_file_id));
         const [sentRes, itemsRes] = await Promise.all([
           interpretationApi.getSentences(lessonId),
-          interpretationApi.listItems(lessonId),
+          interpretationApi.listItems(lessonId, c.language ?? ""),
         ]);
         setSentences(sentRes.sentences ?? []);
         setItems(itemsRes.items ?? []);
@@ -113,16 +107,14 @@ export default function Study() {
     })();
   }, [lessonId]);
 
-  // 随播放进度同步 currentTime，用于字幕/歌词（sentences）自动切换（等媒体元素挂载后再绑定）
+  // 随播放进度同步 currentTime，用于字幕/歌词自动切换（等媒体元素挂载后再绑定）
   useEffect(() => {
     const el = mediaRef.current;
     if (!el) return;
-    const syncTime = () => {
-      setCurrentTime(el.currentTime);
-    };
+    const syncTime = () => setCurrentTime(el.currentTime);
     el.addEventListener("timeupdate", syncTime);
     el.addEventListener("seeked", syncTime);
-    syncTime(); // 立即同步一次当前时间
+    syncTime();
     return () => {
       el.removeEventListener("timeupdate", syncTime);
       el.removeEventListener("seeked", syncTime);
@@ -130,7 +122,6 @@ export default function Study() {
   }, [mediaFile, lesson, mediaMounted]);
 
   // 空格键播放/暂停：焦点在输入控件、按钮、弹窗、折叠面板或媒体原生控件上时不拦截。
-  // 字幕行是自定义 role="button" 的元素，不在此列，空格统一由这里切换播放状态。
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.code !== "Space" || e.repeat) return;
@@ -142,18 +133,13 @@ export default function Study() {
       const el = mediaRef.current;
       if (!el) return;
       e.preventDefault();
-      if (el.paused) {
-        el.play().catch(() => {});
-      } else {
-        el.pause();
-      }
+      if (el.paused) el.play().catch(() => {});
+      else el.pause();
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, []);
 
-  // 字幕/歌词可切换语言版本；解读面板始终跟着原始版本走
-  const displaySentences = versionSentences ?? sentences;
   const originalLanguage = lesson?.language ?? null;
   const versionOptions = [
     {
@@ -175,40 +161,42 @@ export default function Study() {
     }
     return 0;
   };
-  const currentIndex = indexAt(displaySentences);
-  const originalIndex = indexAt(sentences);
-  const currentSentence = sentences[originalIndex];
+  const currentIndex = indexAt(sentences);
+  const currentSentence = sentences[currentIndex];
 
-  /** 跳到指定字幕时间点：保持原有播放状态，暂停时只跳进度不自动播放 */
+  const refreshItems = async () => {
+    if (!lessonId) return;
+    const res = await interpretationApi.listItems(lessonId, targetLanguage || undefined);
+    setItems(res.items ?? []);
+  };
+
+  /** 切换语言版本：字幕与解读一起切，解读强制用该版本语言输出 */
+  const handleVersionChange = async (language: string) => {
+    if (!lessonId || !lesson) return;
+    setSubtitleVersion(language);
+    setError("");
+    try {
+      const [sentRes, itemsRes] = await Promise.all([
+        interpretationApi.getSentences(lessonId, language || undefined),
+        interpretationApi.listItems(lessonId, language || lesson.language || ""),
+      ]);
+      setSentences(sentRes.sentences ?? []);
+      setItems(itemsRes.items ?? []);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "加载语言版本失败");
+      setSubtitleVersion("");
+    }
+  };
+
   const seekToSubtitle = (time: number) => {
     const el = mediaRef.current;
     if (!el) return;
     const wasPlaying = !el.paused;
     el.currentTime = time;
-    if (wasPlaying) {
-      el.play().catch(() => {});
-    }
+    if (wasPlaying) el.play().catch(() => {});
   };
 
-  const handleVersionChange = async (language: string) => {
-    if (!lessonId) return;
-    setSubtitleVersion(language);
-    if (!language) {
-      setVersionSentences(null);
-      return;
-    }
-    try {
-      const res = await interpretationApi.getSentences(lessonId, language);
-      setVersionSentences(res.sentences ?? []);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "加载语言版本失败");
-      setSubtitleVersion("");
-      setVersionSentences(null);
-    }
-  };
-
-  // 根据播放进度自动滚动字幕列表：只滚动列表容器（避免带动页面导致视频被顶出视野），
-  // 并让当前句上方最多保留 3 行字幕
+  // 根据播放进度自动滚动字幕列表：只滚动列表容器，当前句上方最多保留 3 行
   useEffect(() => {
     const container = subtitleListRef.current;
     const anchor = subtitleRowRefs.current[Math.max(0, currentIndex - 3)];
@@ -216,25 +204,60 @@ export default function Study() {
     const delta = anchor.getBoundingClientRect().top - container.getBoundingClientRect().top;
     container.scrollTo({ top: container.scrollTop + delta, behavior: "smooth" });
   }, [currentIndex]);
-  const currentItem = items.find((i) => i.category === "interpretation" && i.sentence_index === originalIndex);
+
+  const currentItem = items.find(
+    (i) => i.category === "interpretation" && i.sentence_index === currentIndex && i.language === targetLanguage
+  );
+  const qaItems = items
+    .filter(
+      (i) =>
+        i.category === "qa" &&
+        i.language === targetLanguage &&
+        (i.sentence_index == null || i.sentence_index === currentIndex)
+    )
+    .sort((a, b) => a.created_at.localeCompare(b.created_at));
 
   const handleAsk = async () => {
     if (!lessonId || !question.trim() || !selectedProviderId || !selectedModelId) return;
     setQaLoading(true);
     setError("");
     try {
-      const newItem = await interpretationApi.addQA(lessonId, {
+      await interpretationApi.addQA(lessonId, {
         provider_id: selectedProviderId,
         model_id: selectedModelId,
         question: question.trim(),
-        sentence_index: currentSentence != null ? originalIndex : undefined,
+        sentence_index: currentSentence != null ? currentIndex : undefined,
+        language: targetLanguage,
       });
-      setItems((prev) => [...prev, newItem]);
       setQuestion("");
+      await refreshItems();
     } catch (e) {
       setError(e instanceof Error ? e.message : "提问失败");
     } finally {
       setQaLoading(false);
+    }
+  };
+
+  const handleInterpret = async () => {
+    if (!lessonId || !selectedProviderId || !selectedModelId) {
+      setError("请先选择大模型和模型");
+      return;
+    }
+    setInterpreting(true);
+    setError("");
+    try {
+      await interpretationApi.interpretSentence(lessonId, {
+        provider_id: selectedProviderId,
+        model_id: selectedModelId,
+        sentence_index: currentIndex,
+        language: targetLanguage,
+      });
+      await refreshItems();
+      antMessage.success(`已用${languageLabel(languages, targetLanguage)}生成解读`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "解读失败");
+    } finally {
+      setInterpreting(false);
     }
   };
 
@@ -250,8 +273,7 @@ export default function Study() {
     setError("");
     try {
       await interpretationApi.updateItem(lessonId, editingItem.id, { answer: editAnswer });
-      const res = await interpretationApi.listItems(lessonId);
-      setItems(res.items ?? []);
+      await refreshItems();
       setEditModalOpen(false);
       setEditingItem(null);
       antMessage.success("已保存");
@@ -265,16 +287,15 @@ export default function Study() {
   const handleDeleteItem = (item: InterpretationItem) => {
     if (!lessonId) return;
     Modal.confirm({
-      title: "删除解读",
-      content: "确定要删除这条解读吗？",
+      title: item.category === "qa" ? "删除提问" : "删除解读",
+      content: "确定要删除这一条吗？",
       okText: "删除",
       okType: "danger",
       cancelText: "取消",
       onOk: async () => {
         try {
           await interpretationApi.deleteItem(lessonId, item.id);
-          const res = await interpretationApi.listItems(lessonId);
-          setItems(res.items ?? []);
+          await refreshItems();
           antMessage.success("已删除");
         } catch (e) {
           setError(e instanceof Error ? e.message : "删除失败");
@@ -282,42 +303,6 @@ export default function Study() {
       },
     });
   };
-
-  const handleRegenerate = async (item: InterpretationItem) => {
-    if (!lessonId || !selectedProviderId || !selectedModelId || item.sentence_index == null) {
-      setError("请先选择大模型和模型");
-      return;
-    }
-    setRegeneratingItemId(item.id);
-    setError("");
-    try {
-      await interpretationApi.interpretSentence(lessonId, {
-        provider_id: selectedProviderId,
-        model_id: selectedModelId,
-        sentence_index: item.sentence_index,
-      });
-      const res = await interpretationApi.listItems(lessonId);
-      setItems(res.items ?? []);
-      antMessage.success("已重新生成");
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "重新生成失败");
-    } finally {
-      setRegeneratingItemId(null);
-    }
-  };
-
-  // 当前句的解读与问答（items 已合并），按时间排序
-  const currentTimelineEntries = items
-    .filter(
-      (i) =>
-        (i.category === "interpretation" && i.sentence_index === originalIndex) ||
-        (i.category === "qa" && (i.sentence_index == null || i.sentence_index === originalIndex))
-    )
-    .sort((a, b) => {
-      const timeA = a.start_time ?? new Date(a.created_at).getTime() / 1000;
-      const timeB = b.start_time ?? new Date(b.created_at).getTime() / 1000;
-      return timeA - timeB;
-    });
 
   if (loading || !lesson) {
     return (
@@ -333,7 +318,9 @@ export default function Study() {
         <Button icon={<ArrowLeftOutlined />} onClick={() => navigate(`/courses/${lesson.course_id}`)}>
           返回课程
         </Button>
-        <Title level={5} className="!mb-0">学习模式</Title>
+        <Title level={5} className="!mb-0">
+          学习模式
+        </Title>
       </div>
 
       {error && (
@@ -356,7 +343,13 @@ export default function Study() {
               />
             ) : null
           }
-          bodyStyle={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, overflow: "hidden" }}
+          bodyStyle={{
+            display: "flex",
+            flexDirection: "column",
+            flex: 1,
+            minHeight: 0,
+            overflow: "hidden",
+          }}
         >
           <div className="flex-shrink-0 mb-2">
             {isVideo ? (
@@ -386,7 +379,7 @@ export default function Study() {
             style={{ maxHeight: "calc(100vh - 180px)" }}
             className="flex-1 min-h-0 overflow-y-auto border rounded p-2 bg-gray-50"
           >
-            {displaySentences.map((s, i) => (
+            {sentences.map((s, i) => (
               <div
                 key={i}
                 ref={(el) => {
@@ -394,10 +387,11 @@ export default function Study() {
                 }}
                 role="button"
                 tabIndex={0}
-                className={`py-1 px-2 rounded cursor-pointer hover:bg-blue-50 transition-colors ${i === currentIndex ? "bg-blue-100" : ""}`}
+                className={`py-1 px-2 rounded cursor-pointer hover:bg-blue-50 transition-colors ${
+                  i === currentIndex ? "bg-blue-100" : ""
+                }`}
                 onClick={() => seekToSubtitle(s.time)}
                 onKeyDown={(e) => {
-                  // 空格交给全局快捷键切换播放/暂停，这里只处理回车跳转
                   if (e.key !== "Enter") return;
                   e.preventDefault();
                   seekToSubtitle(s.time);
@@ -409,88 +403,140 @@ export default function Study() {
                 {s.text}
               </div>
             ))}
-            {displaySentences.length === 0 && <Empty description="暂无字幕" />}
+            {sentences.length === 0 && <Empty description="暂无字幕" />}
           </div>
         </Card>
 
-        <Card title="解读与追问" size="small">
-          {currentSentence && (
+        <Card
+          title="解读与提问"
+          size="small"
+          extra={
+            <Tag color="blue">{languageLabel(languages, targetLanguage) || "原文"}</Tag>
+          }
+          bodyStyle={{ maxHeight: "calc(100vh - 140px)", overflowY: "auto" }}
+        >
+          {currentSentence ? (
             <div className="mb-3 p-2 rounded bg-gray-50">
               <Text strong>当前句：</Text>
-              {subtitleVersion && (
-                <Text type="secondary" className="text-xs ml-2">
-                  解读基于原文版本
-                </Text>
-              )}
               <div className="text-gray-700">{currentSentence.text}</div>
+            </div>
+          ) : (
+            <Alert
+              className="mb-3"
+              type="info"
+              showIcon
+              message="当前语言版本没有字幕/歌词，请先为该版本生成字幕"
+            />
+          )}
+
+          {!canAsk && !canInterpret && (
+            <Alert
+              className="mb-3"
+              type="info"
+              showIcon
+              message="当前账号为只读权限"
+              description="普通用户只能查看课程、字幕与已有解读，提问需要「高级用户」及以上。"
+            />
+          )}
+
+          {(canAsk || canInterpret) && (
+            <div className="mb-3 flex flex-wrap gap-2 items-center">
+              <Select
+                value={selectedProviderId || undefined}
+                onChange={(id) => {
+                  setSelectedProviderId(id);
+                  const p = providers.find((x) => x.id === id);
+                  setSelectedModelId(p?.models?.[0]?.id ?? "");
+                }}
+                options={providers.map((p) => ({ value: p.id, label: p.name }))}
+                style={{ width: 140 }}
+              />
+              <Select
+                value={selectedModelId || undefined}
+                onChange={setSelectedModelId}
+                options={(providers.find((p) => p.id === selectedProviderId)?.models ?? []).map(
+                  (m) => ({ value: m.id, label: m.name || m.id })
+                )}
+                style={{ width: 160 }}
+              />
+              {canInterpret && (
+                <Button
+                  type="primary"
+                  icon={<BulbOutlined />}
+                  loading={interpreting}
+                  disabled={!currentSentence || !selectedProviderId || !selectedModelId}
+                  onClick={handleInterpret}
+                >
+                  {currentItem ? "重新解读本句" : "解读本句"}
+                </Button>
+              )}
             </div>
           )}
 
-          <div className="mb-2 flex gap-2 items-center">
-            <Select
-              value={selectedProviderId || undefined}
-              onChange={(id) => {
-                setSelectedProviderId(id);
-                const p = providers.find((x) => x.id === id);
-                setSelectedModelId(p?.models?.[0]?.id ?? "");
-              }}
-              options={providers.map((p) => ({ value: p.id, label: p.name }))}
-              style={{ width: 140 }}
-            />
-            <Select
-              value={selectedModelId || undefined}
-              onChange={setSelectedModelId}
-              options={(providers.find((p) => p.id === selectedProviderId)?.models ?? []).map((m) => ({
-                value: m.id,
-                label: m.name || m.id,
-              }))}
-              style={{ width: 160 }}
-            />
-          </div>
-          <div className="flex gap-2 mb-4">
-            <TextArea
-              value={question}
-              onChange={(e) => setQuestion(e.target.value)}
-              placeholder="输入追问..."
-              rows={2}
-              onPressEnter={(e) => {
-                if (!e.shiftKey) {
-                  e.preventDefault();
-                  handleAsk();
+          {canAsk && (
+            <div className="mb-4">
+              <div className="flex gap-2">
+                <TextArea
+                  value={question}
+                  onChange={(e) => setQuestion(e.target.value)}
+                  placeholder={`用${languageLabel(languages, defaultLanguage) || "默认语言"}提问，也可以直接写中文`}
+                  rows={2}
+                  onPressEnter={(e) => {
+                    if (!e.shiftKey) {
+                      e.preventDefault();
+                      handleAsk();
+                    }
+                  }}
+                />
+                <Button
+                  type="primary"
+                  icon={<SendOutlined />}
+                  loading={qaLoading}
+                  disabled={!question.trim() || !selectedProviderId || !selectedModelId}
+                  onClick={handleAsk}
+                >
+                  提问
+                </Button>
+              </div>
+              <Text type="secondary" className="text-xs">
+                回答语言：{languageLabel(languages, defaultLanguage) || defaultLanguage}
+                （取账号默认语言，可在右上角账号设置里修改）
+              </Text>
+            </div>
+          )}
+
+          <div className="text-gray-600 text-sm font-medium mb-2">逐句解读</div>
+          <div className="mb-4">
+            {currentItem ? (
+              <InterpretationBlock
+                item={currentItem}
+                languageLabel={languageLabel(languages, targetLanguage)}
+                canEdit={canEdit}
+                canRegenerate={canInterpret}
+                regenerating={interpreting}
+                onEdit={openEditModal}
+                onDelete={handleDeleteItem}
+                onRegenerate={() => handleInterpret()}
+              />
+            ) : (
+              <EmptyHint
+                text={
+                  canInterpret
+                    ? "当前句还没有解读，点上方「解读本句」生成"
+                    : "当前句还没有解读，解读由管理员/系统管理员执行"
                 }
-              }}
-            />
-            <Button type="primary" loading={qaLoading} onClick={handleAsk}>
-              提问
-            </Button>
+              />
+            )}
           </div>
 
-          <div className="text-gray-600 text-sm font-medium mb-2">当前句解读与追问（按时间排序）</div>
-          <div className="overflow-y-auto space-y-2">
-            {currentTimelineEntries.length === 0 ? (
-              <Empty description={currentSentence ? "当前句暂无解读与追问" : "请播放或点击字幕选择当前句"} />
+          <div className="text-gray-600 text-sm font-medium mb-2">
+            我的提问{qaItems.length > 0 ? `（${qaItems.length}）` : ""}
+          </div>
+          <div className="space-y-2">
+            {qaItems.length === 0 ? (
+              <EmptyHint text="当前句还没有提问" />
             ) : (
-              currentTimelineEntries.map((entry) =>
-                entry.category === "interpretation" ? (
-                  <InterpretationBlock
-                    key={`i-${entry.id}`}
-                    item={entry}
-                    isCurrentSentence={currentItem?.id === entry.id}
-                    onEdit={openEditModal}
-                    onDelete={handleDeleteItem}
-                    onRegenerate={handleRegenerate}
-                    regeneratingItemId={regeneratingItemId}
-                    canRegenerate={!!(selectedProviderId && selectedModelId)}
-                  />
-                ) : (
-                  <div key={`q-${entry.id}`} className="p-2 border rounded border-green-200 bg-green-50/50 text-sm">
-                    <Text type="secondary">问：</Text>
-                    <div>{entry.question}</div>
-                    <Text type="secondary">答：</Text>
-                    <div className="text-gray-700">{entry.answer}</div>
-                  </div>
-                )
-              )
+              qaItems.map((entry) => <QaBlock key={entry.id} item={entry} />)
             )}
           </div>
         </Card>
@@ -522,96 +568,6 @@ export default function Study() {
           </div>
         )}
       </Modal>
-    </div>
-  );
-}
-
-function InterpretationBlock({
-  item,
-  isCurrentSentence,
-  onEdit,
-  onDelete,
-  onRegenerate,
-  regeneratingItemId,
-  canRegenerate,
-}: {
-  item: InterpretationItem;
-  isCurrentSentence: boolean;
-  onEdit: (item: InterpretationItem) => void;
-  onDelete: (item: InterpretationItem) => void;
-  onRegenerate: (item: InterpretationItem) => void;
-  regeneratingItemId: string | null;
-  canRegenerate: boolean;
-}) {
-  const { think, markdown } = parseInterpretation(item.answer);
-  const hasPrompt = !!(item.question && item.question.trim());
-  return (
-    <div className="p-2 border rounded text-sm">
-      {hasPrompt && (
-        <Collapse
-          size="small"
-          className="mb-2"
-          defaultActiveKey={[]}
-          items={[
-            {
-              key: "prompt",
-              label: "发送给大模型的内容",
-              children: (
-                <pre className="text-xs text-gray-600 whitespace-pre-wrap bg-gray-50 p-2 rounded overflow-x-auto">
-                  {item.question}
-                </pre>
-              ),
-            },
-          ]}
-        />
-      )}
-      <div className="flex justify-between items-center mb-1">
-        <Text type="secondary">解读</Text>
-        <Space size="small">
-          <Button type="link" size="small" icon={<EditOutlined />} onClick={() => onEdit(item)}>
-            修改
-          </Button>
-          <Button type="link" size="small" danger icon={<DeleteOutlined />} onClick={() => onDelete(item)}>
-            删除
-          </Button>
-          {isCurrentSentence && (
-            <Button
-              type="link"
-              size="small"
-              icon={<ReloadOutlined />}
-              loading={regeneratingItemId === item.id}
-              disabled={!canRegenerate}
-              onClick={() => onRegenerate(item)}
-            >
-              重新生成
-            </Button>
-          )}
-        </Space>
-      </div>
-      {think && (
-        <Collapse
-          size="small"
-          className="mb-2"
-          defaultActiveKey={[]}
-          items={[
-            {
-              key: "think",
-              label: "思考过程",
-              children: (
-                <div className="prose prose-sm max-w-none text-gray-600 text-xs">
-                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{think}</ReactMarkdown>
-                </div>
-              ),
-            },
-          ]}
-        />
-      )}
-      {markdown && (
-        <div className="text-gray-700 mt-1 prose prose-sm max-w-none">
-          <ReactMarkdown remarkPlugins={[remarkGfm]}>{markdown}</ReactMarkdown>
-        </div>
-      )}
-      {!think && !markdown && <Text type="secondary">暂无内容</Text>}
     </div>
   );
 }

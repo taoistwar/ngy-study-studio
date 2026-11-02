@@ -31,8 +31,10 @@ warnings.filterwarnings("ignore", message="PySoundFile failed.*")
 warnings.filterwarnings("ignore", message=".*__audioread_load.*Deprecated")
 
 # Import REST API routers
+from api.auth import ensure_bootstrap_superadmin, purge_expired_sessions, resolve_user_from_request  # noqa: E402
 from api.db.file_manager import FILES_DIR, get_db  # noqa: E402
-from api.router import asr_router, courses_router, files_router, help_router, history_router, interpretation_router, languages_router, llm_router, merge_router, offline_tasks_router, settings_router, tts_router  # noqa: E402
+from api.prompts import ensure_templates  # noqa: E402
+from api.router import asr_router, auth_router, courses_router, files_router, help_router, history_router, interpretation_router, languages_router, llm_router, merge_router, offline_tasks_router, prompts_router, settings_router, tts_router, users_router  # noqa: E402
 from api.utils import CHUNK_SIZE, get_mime_type  # noqa: E402
 
 
@@ -62,6 +64,10 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.error(f"Failed to initialize database: {e}\n{traceback.format_exc()}")
         raise
+    # 首次启动建初始超级管理员；补齐全语言的内置提示词模板（已有编辑不动）
+    ensure_bootstrap_superadmin()
+    ensure_templates(get_db())
+    purge_expired_sessions()
     # 流式识别引擎不做启动预热：显存可能被 TTS / 离线识别占用，预热会失败并白占显存，
     # 改为首个流式会话（WebSocket start）到来时才懒加载（见 api/asr/streaming.py）。
     # GPU 驻留策略：默认启动不加载模型；空闲 N 分钟（全局配置，默认 5）自动卸载释放显存。
@@ -134,6 +140,25 @@ async def general_exception_handler(request: Request, exc: Exception):
     )
 
 
+# ============== 登录鉴权 ==============
+
+# 只有登录接口匿名可访问；其余 /api/* 都要求有效会话。
+# 注意：这里必须在 CORS 之前注册，Starlette 后注册的中间件在外层，
+# 否则 401 响应会绕过 CORS，浏览器只能看到跨域错误而看不到「未登录」。
+PUBLIC_API_PATHS = {"/api/auth/login"}
+
+
+@app.middleware("http")
+async def authenticate_request(request: Request, call_next):
+    """Require a valid session for every /api/* call and expose it as request.state.user."""
+    path = request.url.path
+    if request.method == "OPTIONS" or not path.startswith("/api/") or path in PUBLIC_API_PATHS:
+        return await call_next(request)
+    if not resolve_user_from_request(request):
+        return JSONResponse(status_code=401, content={"detail": "未登录或登录已过期"})
+    return await call_next(request)
+
+
 # CORS middleware for React frontend
 app.add_middleware(
     CORSMiddleware,
@@ -160,6 +185,9 @@ app.include_router(tts_router)
 app.include_router(interpretation_router)
 app.include_router(llm_router)
 app.include_router(languages_router)
+app.include_router(auth_router)
+app.include_router(users_router)
+app.include_router(prompts_router)
 
 
 # ============== Streaming Audio Endpoints ==============

@@ -1,5 +1,6 @@
 import type { ApiResponse, ASRHistory, FileRecord, LongAudioASRResult, PaginatedResponse, Record } from "@/types";
 import axios, { AxiosError } from "axios";
+import { getAuthToken } from "@/services/authToken";
 
 // API基础URL - Electron中指向本地后端
 const API_BASE_URL = "http://localhost:7860/api";
@@ -8,6 +9,26 @@ const api = axios.create({
   baseURL: API_BASE_URL,
   timeout: 600000, // 10 minutes for long audio ASR processing
 });
+
+/** 401 时由 auth store 注册的回调负责清状态并跳登录页 */
+let unauthorizedHandler: (() => void) | null = null;
+export const setUnauthorizedHandler = (handler: (() => void) | null) => {
+  unauthorizedHandler = handler;
+};
+
+api.interceptors.request.use((config) => {
+  const token = getAuthToken();
+  if (token) config.headers.Authorization = `Bearer ${token}`;
+  return config;
+});
+
+api.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    if (error?.response?.status === 401) unauthorizedHandler?.();
+    return Promise.reject(error);
+  }
+);
 
 // Error handling helper
 const handleApiError = (error: unknown): never => {
@@ -1513,13 +1534,18 @@ export interface InterpretationSentence {
 export interface InterpretationItem {
   id: string;
   lesson_id: string;
+  /** interpretation = 逐句解读；qa = 用户提问 */
   category: "interpretation" | "qa";
   sentence_index: number | null;
   sentence_text: string | null;
   start_time: number | null;
+  /** 解读存完整提示词，提问存用户原话 */
   question: string;
   answer: string;
   created_at: string;
+  /** 条目所属的语言版本（解读所依据 / 提问时正在看的字幕版本） */
+  language: string;
+  user_id: string | null;
 }
 
 const waitInterpretationTask = async (taskId: string): Promise<InterpretationItem> => {
@@ -1538,11 +1564,11 @@ const waitInterpretationTask = async (taskId: string): Promise<InterpretationIte
 };
 
 export const interpretationApi = {
-  // language 指定语言版本；不传即原始版本（解读固定用原始版本）
+  // language 指定语言版本；不传即课节原文版本
   getSentences: async (
     lessonId: string,
     language?: string
-  ): Promise<{ sentences: InterpretationSentence[] }> => {
+  ): Promise<{ sentences: InterpretationSentence[]; language: string }> => {
     const response = await api.get(`/interpretation/lessons/${lessonId}/sentences`, {
       params: language ? { language } : undefined,
     });
@@ -1551,15 +1577,28 @@ export const interpretationApi = {
 
   interpretSentence: async (
     lessonId: string,
-    params: { provider_id: string; model_id: string; sentence_index: number; priority?: number }
+    params: {
+      provider_id: string;
+      model_id: string;
+      sentence_index: number;
+      /** 要解读的语言版本；解读结果强制用该语言 */
+      language?: string;
+      priority?: number;
+    }
   ): Promise<InterpretationItem> => {
     const response = await api.post(`/interpretation/lessons/${lessonId}/interpret/tasks`, params);
     if (!response.data?.task_id) return response.data;
     return waitInterpretationTask(response.data.task_id);
   },
 
-  listItems: async (lessonId: string): Promise<{ items: InterpretationItem[] }> => {
-    const response = await api.get(`/interpretation/lessons/${lessonId}/items`);
+  // language 只过滤逐句解读，用户提问始终返回
+  listItems: async (
+    lessonId: string,
+    language?: string
+  ): Promise<{ items: InterpretationItem[] }> => {
+    const response = await api.get(`/interpretation/lessons/${lessonId}/items`, {
+      params: language !== undefined ? { language } : undefined,
+    });
     return response.data;
   },
 
@@ -1584,12 +1623,167 @@ export const interpretationApi = {
       model_id: string;
       question: string;
       sentence_index?: number | null;
+      /** 提问时所在的语言版本 */
+      language?: string;
+      /** 回答语言；不传用当前账号的默认语言 */
+      answer_language?: string;
       priority?: number;
     }
   ): Promise<InterpretationItem> => {
     const response = await api.post(`/interpretation/lessons/${lessonId}/qa/tasks`, params);
     if (!response.data?.task_id) return response.data;
     return waitInterpretationTask(response.data.task_id);
+  },
+};
+
+// ==================== 账号与权限 API ====================
+
+export type UserRole = "user" | "advanced" | "admin" | "superadmin";
+
+export interface AuthUser {
+  id: string;
+  username: string;
+  display_name: string;
+  role: UserRole;
+  role_label: string;
+  /** 账号默认语言：界面国际化与提问作答都用它 */
+  default_language: string;
+  enabled: boolean;
+  created_at: string;
+  last_login_at: string | null;
+  permissions: string[];
+}
+
+export interface RoleMeta {
+  value: UserRole;
+  label: string;
+  permissions: string[];
+}
+
+export interface AuthMeta {
+  roles: RoleMeta[];
+  permissions: { value: string; label: string }[];
+  superadmin_role: UserRole;
+}
+
+export const authApi = {
+  login: async (
+    username: string,
+    password: string
+  ): Promise<{ token: string; user: AuthUser }> => {
+    const response = await api.post("/auth/login", { username, password });
+    return response.data;
+  },
+
+  me: async (): Promise<AuthUser> => {
+    const response = await api.get("/auth/me");
+    return response.data.user;
+  },
+
+  logout: async (): Promise<void> => {
+    await api.post("/auth/logout");
+  },
+
+  changePassword: async (
+    oldPassword: string,
+    newPassword: string
+  ): Promise<{ token: string; user: AuthUser }> => {
+    const response = await api.patch("/auth/password", {
+      old_password: oldPassword,
+      new_password: newPassword,
+    });
+    return response.data;
+  },
+
+  updateProfile: async (params: {
+    display_name?: string;
+    default_language?: string;
+  }): Promise<AuthUser> => {
+    const response = await api.patch("/auth/me", params);
+    return response.data.user;
+  },
+
+  meta: async (): Promise<AuthMeta> => {
+    const response = await api.get("/auth/meta");
+    return response.data;
+  },
+};
+
+export const userApi = {
+  list: async (): Promise<{ users: AuthUser[]; current_user_id: string }> => {
+    const response = await api.get("/users");
+    return response.data;
+  },
+
+  create: async (params: {
+    username: string;
+    password: string;
+    role: UserRole;
+    display_name?: string;
+    default_language?: string;
+  }): Promise<AuthUser> => {
+    const response = await api.post("/users", params);
+    return response.data;
+  },
+
+  update: async (
+    userId: string,
+    params: {
+      display_name?: string;
+      role?: UserRole;
+      default_language?: string;
+      enabled?: boolean;
+      password?: string;
+    }
+  ): Promise<AuthUser> => {
+    const response = await api.patch(`/users/${userId}`, params);
+    return response.data;
+  },
+
+  remove: async (userId: string): Promise<void> => {
+    await api.delete(`/users/${userId}`);
+  },
+};
+
+// ==================== 提示词模板 API ====================
+
+export interface PromptPlaceholder {
+  name: string;
+  desc: string;
+}
+
+export interface PromptTemplate {
+  id: string;
+  key: "interpret" | "qa";
+  key_label: string;
+  language: string;
+  language_label: string;
+  title: string;
+  content: string;
+  is_builtin: boolean;
+  updated_at: string;
+  updated_by: string | null;
+  placeholders: PromptPlaceholder[];
+}
+
+export const promptApi = {
+  list: async (): Promise<{ templates: PromptTemplate[] }> => {
+    const response = await api.get("/prompts");
+    return response.data;
+  },
+
+  save: async (
+    key: string,
+    language: string,
+    params: { content: string; title?: string }
+  ): Promise<PromptTemplate> => {
+    const response = await api.put(`/prompts/${key}/${language}`, params);
+    return response.data;
+  },
+
+  reset: async (key: string, language: string): Promise<PromptTemplate> => {
+    const response = await api.post(`/prompts/${key}/${language}/reset`);
+    return response.data;
   },
 };
 

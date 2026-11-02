@@ -2,6 +2,8 @@ import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
 import type { FileRecord, ASRHistory } from '@/types'
 import type { ThemeMode } from '@/theme/antdTheme'
+import { authApi, setUnauthorizedHandler, type AuthUser } from '@/services/api'
+import { clearAuthToken, getAuthToken, setAuthToken } from '@/services/authToken'
 
 interface AppState {
   // 当前选中的文件
@@ -71,6 +73,73 @@ export const useFileStore = create<FileState>((set) => ({
   setFiles: (files) => set({ files }),
   setPage: (page, totalPages, total) => set({ currentPage: page, totalPages, total }),
 }))
+
+// 账号与权限状态：token 单独存 localStorage，避免和主题等持久化混在一起
+interface AuthState {
+  token: string | null
+  user: AuthUser | null
+  /** 首次 /me 校验是否已完成，路由守卫用它避免闪一下登录页 */
+  ready: boolean
+  login: (username: string, password: string) => Promise<void>
+  logout: () => Promise<void>
+  refresh: () => Promise<void>
+  /** 改密后后端会换发新 token，用它同步 store */
+  applySession: (token: string, user: AuthUser) => void
+  clear: () => void
+  /** 权限点判断，例如 can('ask') / can('edit_prompt') */
+  can: (permission: string) => boolean
+}
+
+export const useAuthStore = create<AuthState>((set, get) => ({
+  token: getAuthToken(),
+  user: null,
+  ready: false,
+
+  login: async (username, password) => {
+    const res = await authApi.login(username, password)
+    setAuthToken(res.token)
+    set({ token: res.token, user: res.user, ready: true })
+  },
+
+  logout: async () => {
+    try {
+      await authApi.logout()
+    } catch {
+      // 本地登出优先：即使请求失败也要清掉本地会话
+    }
+    clearAuthToken()
+    set({ token: null, user: null, ready: true })
+  },
+
+  refresh: async () => {
+    if (!get().token) {
+      set({ ready: true })
+      return
+    }
+    try {
+      const user = await authApi.me()
+      set({ user, ready: true })
+    } catch {
+      clearAuthToken()
+      set({ token: null, user: null, ready: true })
+    }
+  },
+
+  applySession: (token, user) => {
+    setAuthToken(token)
+    set({ token, user, ready: true })
+  },
+
+  clear: () => {
+    clearAuthToken()
+    set({ token: null, user: null, ready: true })
+  },
+
+  can: (permission) => get().user?.permissions.includes(permission) ?? false,
+}))
+
+// 任何接口返回 401 都立即清会话，路由守卫随之把用户送回登录页
+setUnauthorizedHandler(() => useAuthStore.getState().clear())
 
 // 识别记录状态
 interface HistoryState {

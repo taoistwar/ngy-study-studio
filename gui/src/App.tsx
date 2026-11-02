@@ -1,4 +1,7 @@
-import { Routes, Route, Navigate } from 'react-router-dom'
+import { useEffect } from 'react'
+import type { ReactNode } from 'react'
+import { Routes, Route, Navigate, useLocation } from 'react-router-dom'
+import { Spin } from 'antd'
 import Layout from './components/Layout'
 import Home from './pages/Home'
 import FileManager from './pages/FileManager'
@@ -26,11 +29,50 @@ import TranslateLyrics from './pages/TranslateLyrics'
 import DubFromFile from './pages/DubFromFile'
 import Settings from './pages/Settings'
 import About from './pages/About'
+import Login from './pages/Login'
+import Users from './pages/Users'
+import Prompts from './pages/Prompts'
+import { useAuthStore } from '@/stores'
+
+/** 未登录一律送回登录页；首次 /me 校验完成前只显示 loading，避免闪一下登录页 */
+function RequireAuth({ children }: { children: ReactNode }) {
+  const token = useAuthStore((s) => s.token)
+  const ready = useAuthStore((s) => s.ready)
+  const location = useLocation()
+
+  if (!ready) {
+    return (
+      <div className="min-h-screen flex items-center justify-center">
+        <Spin size="large" />
+      </div>
+    )
+  }
+  if (!token) {
+    return <Navigate to="/login" replace state={{ from: location.pathname }} />
+  }
+  return <>{children}</>
+}
 
 export default function App() {
+  const token = useAuthStore((s) => s.token)
+  const refresh = useAuthStore((s) => s.refresh)
+
+  // 刷新页面后用本地 token 换回最新账号与权限（角色可能已被管理员调整）
+  useEffect(() => {
+    void refresh()
+  }, [refresh, token])
+
   return (
     <Routes>
-      <Route path="/" element={<Layout />}>
+      <Route path="/login" element={<Login />} />
+      <Route
+        path="/"
+        element={
+          <RequireAuth>
+            <Layout />
+          </RequireAuth>
+        }
+      >
         <Route index path="/" element={<Home />} />
         <Route path="/courses" element={<CourseManagement />} />
         <Route path="/courses/:courseId" element={<CourseDetail />} />
@@ -56,9 +98,12 @@ export default function App() {
         <Route path="/realtime" element={<Realtime />} />
         <Route path="/streaming" element={<StreamingAsr />} />
         <Route path="/history" element={<History />} />
+        <Route path="/users" element={<Users />} />
+        <Route path="/prompts" element={<Prompts />} />
         <Route path="/settings" element={<Settings />} />
         <Route path="/about" element={<About />} />
       </Route>
+      <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
   )
 }

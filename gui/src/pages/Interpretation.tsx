@@ -9,6 +9,7 @@ import {
   Alert,
   Spin,
   Empty,
+  Tag,
 } from "antd";
 import { PlayCircleOutlined } from "@ant-design/icons";
 import type { ColumnsType } from "antd/es/table";
@@ -23,6 +24,8 @@ import {
   type InterpretationSentence,
   type InterpretationItem,
 } from "@/services/api";
+import { languageLabel, useLanguages } from "@/services/languages";
+import { useAuthStore } from "@/stores";
 
 const { Title, Paragraph, Text } = Typography;
 
@@ -65,6 +68,9 @@ function setStoredSelection(sel: StoredSelection) {
 
 export default function Interpretation() {
   const navigate = useNavigate();
+  const languages = useLanguages();
+  const permissions = useAuthStore((s) => s.user?.permissions ?? []);
+  const canInterpret = permissions.includes("interpret");
   const [searchParams] = useSearchParams();
   const lessonIdFromUrl = searchParams.get("lessonId");
   const [initialStored] = useState(getStoredSelection);
@@ -76,6 +82,8 @@ export default function Interpretation() {
   const [lessons, setLessons] = useState<Lesson[]>([]);
   const [lessonsLoading, setLessonsLoading] = useState(false);
   const [selectedLesson, setSelectedLesson] = useState<Lesson | null>(null);
+  /** 要解读的语言版本；空字符串表示原文 */
+  const [language, setLanguage] = useState("");
   const [sentences, setSentences] = useState<InterpretationSentence[]>([]);
   const [items, setItems] = useState<InterpretationItem[]>([]);
   const [providers, setProviders] = useState<LlmProvider[]>([]);
@@ -182,6 +190,7 @@ export default function Interpretation() {
       try {
         const lesson = await lessonApi.get(targetId);
         setSelectedLesson(lesson);
+        setLanguage("");
         setSelectedCourseId(lesson.course_id);
         const course = await courseApi.get(lesson.course_id).catch(() => null);
         setSelectedCourseOption(course ? { id: course.id, name: course.name } : null);
@@ -211,8 +220,11 @@ export default function Interpretation() {
     (async () => {
       try {
         const [sentRes, itemsRes] = await Promise.all([
-          interpretationApi.getSentences(selectedLesson.id),
-          interpretationApi.listItems(selectedLesson.id),
+          interpretationApi.getSentences(selectedLesson.id, language || undefined),
+          interpretationApi.listItems(
+            selectedLesson.id,
+            language || selectedLesson.language || ""
+          ),
         ]);
         setSentences(sentRes.sentences ?? []);
         setItems(itemsRes.items ?? []);
@@ -222,7 +234,7 @@ export default function Interpretation() {
         setLoading(false);
       }
     })();
-  }, [selectedLesson?.id]);
+  }, [selectedLesson?.id, language]);
 
   // 持久化选择状态，刷新后恢复
   useEffect(() => {
@@ -236,6 +248,23 @@ export default function Interpretation() {
 
   const currentProvider = providers.find((p) => p.id === selectedProviderId);
   const modelOptions = (currentProvider?.models ?? []).map((m) => ({ value: m.id, label: m.name || m.id }));
+
+  const originalLanguage = selectedLesson?.language ?? null;
+  /** 解读强制用该版本的语言输出 */
+  const targetLanguage = language || originalLanguage || "";
+  const versionOptions = [
+    {
+      value: "",
+      label: `原文${originalLanguage ? `（${languageLabel(languages, originalLanguage)}）` : ""}`,
+    },
+    ...(selectedLesson?.versions ?? [])
+      .filter(
+        (v) =>
+          v.language !== originalLanguage &&
+          (v.subtitle_file_ids.length > 0 || v.lyrics_file_ids.length > 0)
+      )
+      .map((v) => ({ value: v.language, label: languageLabel(languages, v.language) })),
+  ];
 
   // 下拉选项 = 当前搜索结果 + 已选项（已选项可能不在搜索结果里，需要保留以回显名称）
   const courseOptions = courses.map((c) => ({ value: c.id, label: c.name }));
@@ -260,6 +289,7 @@ export default function Interpretation() {
         provider_id: selectedProviderId,
         model_id: selectedModelId,
         sentence_index: index,
+        language: targetLanguage,
       });
       const res = await interpretationApi.listItems(selectedLesson.id);
       setItems(res.items ?? []);
@@ -291,6 +321,7 @@ export default function Interpretation() {
             provider_id: selectedProviderId,
             model_id: selectedModelId,
             sentence_index: i,
+            language: targetLanguage,
           });
           const res = await interpretationApi.listItems(selectedLesson.id);
           currentItems = res.items ?? [];
@@ -309,7 +340,12 @@ export default function Interpretation() {
   };
 
   const getItemByIndex = (index: number) =>
-    items.find((i) => i.category === "interpretation" && i.sentence_index === index);
+    items.find(
+      (i) =>
+        i.category === "interpretation" &&
+        i.sentence_index === index &&
+        i.language === targetLanguage
+    );
 
   const sentenceColumns: ColumnsType<InterpretationSentence & { interpretation?: string }> = [
     { title: "序号", dataIndex: "index", key: "index", width: 70 },
@@ -328,6 +364,7 @@ export default function Interpretation() {
       key: "action",
       width: 120,
       render: (_, r) => {
+        if (!canInterpret) return <Text type="secondary">只读</Text>;
         const has = !!getItemByIndex(r.index);
         return (
           <Button
@@ -349,7 +386,8 @@ export default function Interpretation() {
       <div>
         <Title level={4}>解读功能</Title>
         <Paragraph type="secondary">
-          从课程中选择一个课节进行解读；使用大模型逐句解读，并在学习模式中查看与追问。
+          选择课节与语言版本后逐句解读：解读强制使用该版本的语言（中文版出中文、英语版出英文）。
+          学习模式里可以查看逐句解读、发提问。
         </Paragraph>
       </div>
 
@@ -395,6 +433,8 @@ export default function Interpretation() {
                     setSelectedLesson(null);
                     return;
                   }
+                  // 换课节后语言版本要重选：不同课节的版本集合不一样
+                  setLanguage("");
                   setSelectedLesson(
                     lessons.find((l) => l.id === id) ?? (selectedLesson?.id === id ? selectedLesson : null)
                   );
@@ -422,45 +462,68 @@ export default function Interpretation() {
             </Button>
           }
         >
+          {!canInterpret && (
+            <Alert
+              className="mb-4"
+              type="info"
+              showIcon
+              message="当前账号只能查看解读结果"
+              description="逐句解读、顺序解读与重新生成需要系统管理员及以上权限；高级用户可以在学习模式里提问。"
+            />
+          )}
           <div className="mb-4 flex flex-wrap gap-4 items-center">
-            <span className="text-gray-600">大模型：</span>
+            <span className="text-gray-600">语言版本：</span>
             <Select
-              value={selectedProviderId || undefined}
-              onChange={(id) => {
-                setSelectedProviderId(id);
-                const p = providers.find((x) => x.id === id);
-                const models = p?.models ?? [];
-                setSelectedModelId(models[0]?.id ?? "");
-              }}
-              options={providers.map((p) => ({ value: p.id, label: p.name }))}
+              value={language}
+              onChange={setLanguage}
+              options={versionOptions}
               style={{ width: 180 }}
             />
-            <Select
-              value={selectedModelId || undefined}
-              onChange={setSelectedModelId}
-              options={modelOptions}
-              style={{ width: 220 }}
-            />
-            {sequentialInterpreting ? (
+            {canInterpret && (
               <>
-                <Button onClick={() => { sequentialCancelRef.current = true; }}>
-                  取消
-                </Button>
-                {sequentialProgress !== null && (
-                  <Text type="secondary">
-                    正在解读 {sequentialProgress + 1}/{sentences.length}
-                  </Text>
+                <span className="text-gray-600">大模型：</span>
+                <Select
+                  value={selectedProviderId || undefined}
+                  onChange={(id) => {
+                    setSelectedProviderId(id);
+                    const p = providers.find((x) => x.id === id);
+                    const models = p?.models ?? [];
+                    setSelectedModelId(models[0]?.id ?? "");
+                  }}
+                  options={providers.map((p) => ({ value: p.id, label: p.name }))}
+                  style={{ width: 180 }}
+                />
+                <Select
+                  value={selectedModelId || undefined}
+                  onChange={setSelectedModelId}
+                  options={modelOptions}
+                  style={{ width: 220 }}
+                />
+                {sequentialInterpreting ? (
+                  <>
+                    <Button onClick={() => { sequentialCancelRef.current = true; }}>
+                      取消
+                    </Button>
+                    {sequentialProgress !== null && (
+                      <Text type="secondary">
+                        正在解读 {sequentialProgress + 1}/{sentences.length}
+                      </Text>
+                    )}
+                  </>
+                ) : (
+                  <Button
+                    type="primary"
+                    onClick={handleSequentialInterpret}
+                    disabled={!selectedProviderId || !selectedModelId || sentences.length === 0}
+                  >
+                    顺序解读
+                  </Button>
                 )}
               </>
-            ) : (
-              <Button
-                type="primary"
-                onClick={handleSequentialInterpret}
-                disabled={!selectedProviderId || !selectedModelId || sentences.length === 0}
-              >
-                顺序解读
-              </Button>
             )}
+            <Tag color="blue">
+              解读语言：{languageLabel(languages, targetLanguage) || "原文"}
+            </Tag>
           </div>
           {loading ? (
             <Spin />

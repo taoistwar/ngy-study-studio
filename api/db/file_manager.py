@@ -22,6 +22,8 @@ from typing import List, Optional, Tuple
 
 import numpy as np
 
+from api.db.accounts import AccountsMixin
+from api.db.prompt_templates import PromptTemplatesMixin
 from api.languages import LANGUAGES
 from api.telemetry import sql_logging_enabled
 
@@ -147,6 +149,9 @@ class InterpretationItemRecord:
     question: str = ""
     answer: str = ""
     created_at: str = ""
+    # 条目所属的语言版本（解读所依据 / 提问时正在看的字幕版本）
+    language: str = ""
+    user_id: Optional[str] = None
 
 
 @dataclass
@@ -277,8 +282,12 @@ def _row_to_lesson_record(r) -> LessonRecord:
 # ============== Database Manager ==============
 
 
-class DatabaseManager:
-    """SQLite database manager for file metadata."""
+class DatabaseManager(AccountsMixin, PromptTemplatesMixin):
+    """SQLite database manager for file metadata.
+
+    账号/会话与提示词模板拆在 ``api.db.accounts`` / ``api.db.prompt_templates``
+    两个 mixin 里，SQL 仍全部落在 db 层。
+    """
 
     def __init__(self, db_path: Path = DB_PATH):
         ensure_dirs()
@@ -547,6 +556,13 @@ class DatabaseManager:
 
         # Migrate interpretation from session-based to course-based (merge items+qa, drop sessions)
         self._migrate_interpretation_to_course(conn)
+
+        # 解读条目区分语言版本：补 language / user_id 列，老数据回填课节原语言
+        self._migrate_interpretation_language(conn)
+
+        # 账号/登录会话与可编辑的提示词模板
+        self._init_accounts(conn)
+        self._init_prompt_templates(conn)
 
         # 大模型限流口径由「按模型」改为「按 provider + base_url」：给 llm_providers 补 rpm 列
         self._migrate_llm_provider_rpm(conn)
@@ -1121,6 +1137,32 @@ class DatabaseManager:
         cursor.execute("DROP TABLE IF EXISTS interpretation_qa")
         cursor.execute("DROP TABLE IF EXISTS interpretation_sessions")
         logger.info("Migrated interpretation to lesson-based schema")
+
+    def _migrate_interpretation_language(self, conn: sqlite3.Connection):
+        """给 interpretation_items 补 language / user_id 列，老数据回填课节原语言。"""
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='interpretation_items'"
+        )
+        if not cursor.fetchone():
+            return
+        cursor.execute("PRAGMA table_info(interpretation_items)")
+        columns = {row[1] for row in cursor.fetchall()}
+        if "language" not in columns:
+            cursor.execute(
+                "ALTER TABLE interpretation_items ADD COLUMN language TEXT NOT NULL DEFAULT ''"
+            )
+            logger.info("Added language column to interpretation_items")
+        if "user_id" not in columns:
+            cursor.execute("ALTER TABLE interpretation_items ADD COLUMN user_id TEXT")
+            logger.info("Added user_id column to interpretation_items")
+        # 老条目没有语言信息：按所属课节的语言回填，保证切换语言版本后不会串味
+        cursor.execute(
+            """UPDATE interpretation_items SET language = COALESCE(
+                   (SELECT language FROM course_lessons WHERE id = interpretation_items.lesson_id), ''
+               )
+               WHERE language IS NULL OR language = ''"""
+        )
 
     def _migrate_from_old_schema(self, conn: sqlite3.Connection):
         """Migrate from old schema with records table."""
@@ -3140,6 +3182,27 @@ class DatabaseManager:
 
     # ---------- Interpretation (course-based) ----------
 
+    _INTERPRETATION_COLUMNS = (
+        "id, lesson_id, category, sentence_index, sentence_text, start_time, "
+        "question, answer, created_at, language, user_id"
+    )
+
+    @staticmethod
+    def _row_to_interpretation_item(row: sqlite3.Row) -> InterpretationItemRecord:
+        return InterpretationItemRecord(
+            id=row["id"],
+            lesson_id=row["lesson_id"],
+            category=row["category"],
+            sentence_index=row["sentence_index"],
+            sentence_text=row["sentence_text"] or "",
+            start_time=float(row["start_time"]) if row["start_time"] is not None else None,
+            question=row["question"] or "",
+            answer=row["answer"] or "",
+            created_at=row["created_at"] or "",
+            language=row["language"] or "",
+            user_id=row["user_id"],
+        )
+
     def add_interpretation_item(
         self,
         lesson_id: str,
@@ -3149,6 +3212,8 @@ class DatabaseManager:
         sentence_index: Optional[int] = None,
         sentence_text: Optional[str] = None,
         start_time: Optional[float] = None,
+        language: str = "",
+        user_id: Optional[str] = None,
     ) -> InterpretationItemRecord:
         """Add one interpretation or Q&A item (category 'interpretation' or 'qa')."""
         uid = str(uuid.uuid4())
@@ -3156,8 +3221,10 @@ class DatabaseManager:
         conn = self._get_conn()
         cursor = conn.cursor()
         cursor.execute(
-            """INSERT INTO interpretation_items (id, lesson_id, category, sentence_index, sentence_text, start_time, question, answer, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            """INSERT INTO interpretation_items
+               (id, lesson_id, category, sentence_index, sentence_text, start_time,
+                question, answer, created_at, language, user_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 uid,
                 lesson_id,
@@ -3168,6 +3235,8 @@ class DatabaseManager:
                 question or "",
                 answer or "",
                 created,
+                language or "",
+                user_id,
             ),
         )
         conn.commit()
@@ -3182,34 +3251,32 @@ class DatabaseManager:
             question=question or "",
             answer=answer or "",
             created_at=created,
+            language=language or "",
+            user_id=user_id,
         )
 
-    def list_interpretation_items(self, lesson_id: str) -> List[InterpretationItemRecord]:
-        """List interpretation items for a lesson (interpretation + qa), ordered by sentence_index, start_time, created_at."""
-        conn = self._get_conn()
-        cursor = conn.cursor()
-        cursor.execute(
-            """SELECT id, lesson_id, category, sentence_index, sentence_text, start_time, question, answer, created_at
-               FROM interpretation_items WHERE lesson_id = ?
-               ORDER BY COALESCE(sentence_index, 999999), COALESCE(start_time, 0), created_at""",
-            (lesson_id,),
+    def list_interpretation_items(
+        self, lesson_id: str, language: Optional[str] = None
+    ) -> List[InterpretationItemRecord]:
+        """List items of a lesson, ordered by sentence_index, start_time, created_at.
+
+        ``language`` limits per-sentence interpretations to one 语言版本; 用户提问
+        (category='qa') 不受版本限制，切换版本后仍能看到之前的问答。
+        """
+        sql = (
+            f"SELECT {self._INTERPRETATION_COLUMNS} FROM interpretation_items WHERE lesson_id = ?"
         )
-        rows = cursor.fetchall()
-        conn.close()
-        return [
-            InterpretationItemRecord(
-                id=r["id"],
-                lesson_id=r["lesson_id"],
-                category=r["category"],
-                sentence_index=r["sentence_index"],
-                sentence_text=r["sentence_text"] or "",
-                start_time=float(r["start_time"]) if r["start_time"] is not None else None,
-                question=r["question"] or "",
-                answer=r["answer"] or "",
-                created_at=r["created_at"] or "",
-            )
-            for r in rows
-        ]
+        params: List[object] = [lesson_id]
+        if language is not None:
+            sql += " AND (category = 'qa' OR language = ?)"
+            params.append(language)
+        sql += " ORDER BY COALESCE(sentence_index, 999999), COALESCE(start_time, 0), created_at"
+        conn = self._get_conn()
+        try:
+            rows = conn.execute(sql, params).fetchall()
+        finally:
+            conn.close()
+        return [self._row_to_interpretation_item(r) for r in rows]
 
     def update_interpretation_item(
         self,
@@ -3233,7 +3300,7 @@ class DatabaseManager:
             )
         conn.commit()
         cursor.execute(
-            """SELECT id, lesson_id, category, sentence_index, sentence_text, start_time, question, answer, created_at
+            f"""SELECT {self._INTERPRETATION_COLUMNS}
                FROM interpretation_items WHERE id = ? AND lesson_id = ?""",
             (item_id, lesson_id),
         )
@@ -3241,17 +3308,7 @@ class DatabaseManager:
         conn.close()
         if not row:
             return None
-        return InterpretationItemRecord(
-            id=row["id"],
-            lesson_id=row["lesson_id"],
-            category=row["category"],
-            sentence_index=row["sentence_index"],
-            sentence_text=row["sentence_text"] or "",
-            start_time=float(row["start_time"]) if row["start_time"] is not None else None,
-            question=row["question"] or "",
-            answer=row["answer"] or "",
-            created_at=row["created_at"] or "",
-        )
+        return self._row_to_interpretation_item(row)
 
     def delete_interpretation_item(self, lesson_id: str, item_id: str) -> bool:
         """Delete interpretation item by id. Returns True if deleted."""
@@ -3265,13 +3322,21 @@ class DatabaseManager:
         conn.close()
         return deleted
 
-    def delete_interpretation_items_by_sentence(self, lesson_id: str, sentence_index: int) -> None:
-        """Delete all interpretation items for a given sentence (e.g. before regenerating)."""
+    def delete_interpretation_items_by_sentence(
+        self, lesson_id: str, sentence_index: int, language: str = ""
+    ) -> None:
+        """Drop the 逐句解读 of one sentence so it can be regenerated.
+
+        只删 ``category='interpretation'`` 且同语言版本的条目：用户提问必须保留，
+        否则「重新生成」会顺手删掉该句下所有追问。
+        """
         conn = self._get_conn()
         cursor = conn.cursor()
         cursor.execute(
-            "DELETE FROM interpretation_items WHERE lesson_id = ? AND sentence_index = ?",
-            (lesson_id, sentence_index),
+            """DELETE FROM interpretation_items
+               WHERE lesson_id = ? AND sentence_index = ?
+                 AND category = 'interpretation' AND language = ?""",
+            (lesson_id, sentence_index, language or ""),
         )
         conn.commit()
         conn.close()

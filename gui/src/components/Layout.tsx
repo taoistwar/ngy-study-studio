@@ -1,7 +1,20 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { Key } from 'react'
 import { Outlet, useLocation, useNavigate } from 'react-router-dom'
-import { Layout as AntLayout, Button, Menu } from 'antd'
+import {
+  Layout as AntLayout,
+  Button,
+  Dropdown,
+  Form,
+  Input,
+  Menu,
+  Modal,
+  Select,
+  Space,
+  Tag,
+  Typography,
+  message,
+} from 'antd'
 import type { MenuProps } from 'antd'
 import {
   HomeOutlined,
@@ -25,11 +38,18 @@ import {
   SettingOutlined,
   MenuFoldOutlined,
   MenuUnfoldOutlined,
+  LogoutOutlined,
+  FileTextOutlined,
+  UserSwitchOutlined,
 } from '@ant-design/icons'
 import ThemeToggle from './ThemeToggle'
 import Logo from './Logo'
+import { authApi } from '@/services/api'
+import { courseLanguageOptions, useLanguages } from '@/services/languages'
+import { useAuthStore } from '@/stores'
 
 const { Sider, Header, Content } = AntLayout
+const { Text } = Typography
 
 const SIDER_WIDTH = 236
 const SIDER_COLLAPSED_WIDTH = 72
@@ -57,8 +77,15 @@ const KEY_TO_PATH: Record<string, string> = {
   'video-merge': '/merge',
   'video-files': '/files',
   '/settings': '/settings',
+  '/users': '/users',
+  '/prompts': '/prompts',
   '/help': '/help',
   '/about': '/about',
+}
+
+/** 菜单 key -> 需要的权限点；没写就是所有登录账号可见 */
+const MENU_PERMISSION: { [key: string]: string } = {
+  '/users': 'manage_users',
 }
 
 const menuItems: MenuProps['items'] = [
@@ -115,6 +142,8 @@ const menuItems: MenuProps['items'] = [
       { key: 'audio-files', icon: <FolderOutlined />, label: '文件管理' },
     ],
   },
+  { key: '/prompts', icon: <FileTextOutlined />, label: '提示词模板' },
+  { key: '/users', icon: <UserSwitchOutlined />, label: '用户管理' },
   { key: '/settings', icon: <SettingOutlined />, label: '全局配置' },
   { key: '/help', icon: <QuestionCircleOutlined />, label: '帮助中心' },
   { key: '/about', icon: <UserOutlined />, label: '关于' },
@@ -127,6 +156,19 @@ type MenuNode = {
 }
 
 const MENU_TREE = menuItems as MenuNode[]
+
+/** 按当前账号的权限点裁剪菜单；父级菜单被裁空后自动消失 */
+function filterMenuByPermission(nodes: MenuNode[], can: (permission: string) => boolean): MenuNode[] {
+  return nodes.flatMap((node) => {
+    const required = MENU_PERMISSION[String(node.key)]
+    if (required && !can(required)) return []
+    if (node.children) {
+      const children = filterMenuByPermission(node.children, can)
+      return children.length > 0 ? [{ ...node, children }] : []
+    }
+    return [node]
+  })
+}
 
 /** 菜单 key -> 中文名，用于面包屑 */
 const MENU_LABELS: Record<string, string> = {}
@@ -201,6 +243,8 @@ const PAGE_META: Array<{ match: string; title: string; subtitle?: string }> = [
   { match: '/tts-records', title: '合成记录', subtitle: '合成任务进度与片段编辑' },
   { match: '/offline-tasks', title: '离线任务', subtitle: '排队、进度与日志' },
   { match: '/settings', title: '全局配置', subtitle: 'GPU 显存策略与应用级开关' },
+  { match: '/users', title: '用户管理', subtitle: '账号、角色与默认语言' },
+  { match: '/prompts', title: '提示词模板', subtitle: '解读与提问的提示词' },
   { match: '/help', title: '帮助中心', subtitle: '使用说明与常见问题' },
   { match: '/about', title: '关于', subtitle: '作者与项目信息' },
 ]
@@ -212,10 +256,31 @@ function resolvePageMeta(pathname: string) {
   return matched ?? { title: 'Study Studio', subtitle: '' }
 }
 
+interface ProfileFormValues {
+  display_name: string
+  default_language: string
+  old_password?: string
+  new_password?: string
+}
+
 export default function Layout() {
   const navigate = useNavigate()
   const location = useLocation()
   const [collapsed, setCollapsed] = useState(false)
+
+  const user = useAuthStore((s) => s.user)
+  const can = useAuthStore((s) => s.can)
+  const logout = useAuthStore((s) => s.logout)
+  const languages = useLanguages()
+  const [profileForm] = Form.useForm<ProfileFormValues>()
+  const [profileOpen, setProfileOpen] = useState(false)
+  const [savingProfile, setSavingProfile] = useState(false)
+
+  const visibleMenuItems = useMemo(
+    () => filterMenuByPermission(MENU_TREE, can) as MenuProps['items'],
+    [can, user],
+  )
+  const languageOptions = courseLanguageOptions(languages)
 
   const selectedKeys = useMemo(
     () => [resolveSelectedKey(location.pathname)],
@@ -251,6 +316,62 @@ export default function Layout() {
     navigate(path)
   }
 
+  const openProfile = () => {
+    profileForm.setFieldsValue({
+      display_name: user?.display_name ?? '',
+      default_language: user?.default_language ?? 'zh',
+      old_password: '',
+      new_password: '',
+    })
+    setProfileOpen(true)
+  }
+
+  const handleProfileSave = async () => {
+    const values = await profileForm.validateFields()
+    setSavingProfile(true)
+    try {
+      if (values.new_password) {
+        const res = await authApi.changePassword(values.old_password ?? '', values.new_password)
+        useAuthStore.getState().applySession(res.token, res.user)
+        message.success('密码已修改，其它设备上的登录已失效')
+      }
+      await authApi.updateProfile({
+        display_name: values.display_name,
+        default_language: values.default_language,
+      })
+      await useAuthStore.getState().refresh()
+      message.success('账号设置已保存')
+      setProfileOpen(false)
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : '保存失败')
+    } finally {
+      setSavingProfile(false)
+    }
+  }
+
+  const handleLogout = async () => {
+    await logout()
+    navigate('/login', { replace: true })
+  }
+
+  const accountMenu: MenuProps['items'] = [
+    {
+      key: 'info',
+      disabled: true,
+      label: (
+        <div className="py-1">
+          <div>{user?.display_name || user?.username}</div>
+          <Text type="secondary" className="text-xs">
+            {user?.role_label}
+          </Text>
+        </div>
+      ),
+    },
+    { type: 'divider' },
+    { key: 'profile', icon: <UserOutlined />, label: '账号设置' },
+    { key: 'logout', icon: <LogoutOutlined />, label: '退出登录', danger: true },
+  ]
+
   return (
     <AntLayout hasSider style={{ minHeight: '100vh' }}>
       <Sider
@@ -277,7 +398,7 @@ export default function Layout() {
         <Menu
           mode="inline"
           selectedKeys={selectedKeys}
-          items={menuItems}
+          items={visibleMenuItems}
           onClick={handleMenuClick}
           triggerSubMenuAction="hover"
           className="app-sider-menu"
@@ -321,7 +442,30 @@ export default function Layout() {
             })}
           </nav>
           <div style={{ flex: 1 }} />
-          <ThemeToggle />
+          <Space size={4}>
+            <ThemeToggle />
+            <Dropdown
+              trigger={['click']}
+              placement="bottomRight"
+              menu={{
+                items: accountMenu,
+                onClick: ({ key }) => {
+                  if (key === 'profile') openProfile()
+                  if (key === 'logout') void handleLogout()
+                },
+              }}
+            >
+              <Button type="text" className="app-user-button">
+                <Space size={6}>
+                  <UserOutlined />
+                  <span className="hidden sm:inline">{user?.display_name || user?.username}</span>
+                  <Tag color="blue" className="!mr-0">
+                    {user?.role_label}
+                  </Tag>
+                </Space>
+              </Button>
+            </Dropdown>
+          </Space>
         </Header>
 
         <Content className="app-content">
@@ -330,6 +474,41 @@ export default function Layout() {
           </div>
         </Content>
       </AntLayout>
+
+      <Modal
+        title="账号设置"
+        open={profileOpen}
+        onCancel={() => setProfileOpen(false)}
+        onOk={handleProfileSave}
+        confirmLoading={savingProfile}
+        okText="保存"
+        cancelText="取消"
+        forceRender
+      >
+        <Form form={profileForm} layout="vertical">
+          <Form.Item name="display_name" label="显示名" rules={[{ required: true, message: '请输入显示名' }]}>
+            <Input placeholder="界面上显示的名字" />
+          </Form.Item>
+          <Form.Item
+            name="default_language"
+            label="默认语言"
+            extra="界面国际化与提问作答使用该语言；逐句解读按所看语言版本强制对应语言。"
+          >
+            <Select options={languageOptions} />
+          </Form.Item>
+          <Form.Item name="old_password" label="原密码" extra="不修改密码时留空">
+            <Input.Password placeholder="原密码" autoComplete="current-password" />
+          </Form.Item>
+          <Form.Item
+            name="new_password"
+            label="新密码"
+            rules={[{ min: 6, message: '新密码至少 6 位' }]}
+            dependencies={['old_password']}
+          >
+            <Input.Password placeholder="至少 6 位，留空表示不修改" autoComplete="new-password" />
+          </Form.Item>
+        </Form>
+      </Modal>
     </AntLayout>
   )
 }
