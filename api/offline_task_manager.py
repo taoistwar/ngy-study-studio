@@ -31,6 +31,11 @@ class TaskCancelled(Exception):
     """Raised by handlers when a running task has been asked to stop."""
 
 
+# 保留最近多少条状态文案：任务结束后 message 会被最终文案覆盖，
+# 留下执行记录才能回看卡在哪一步（如「正在翻译 … 60/581 句」）
+MESSAGE_LOG_LIMIT = 20
+
+
 class TaskState(dict):
     """Mutable task progress dict that is persisted to SQLite as it changes."""
 
@@ -43,7 +48,19 @@ class TaskState(dict):
 
     def __setitem__(self, key, value):
         dict.__setitem__(self, key, value)
+        if key == "message" and isinstance(value, str) and value.strip():
+            self._record_message(value)
         self.save(force=key in ("status", "result", "error"))
+
+    def _record_message(self, message: str) -> None:
+        """把状态文案追加到执行记录，随 state 一起落库。"""
+        log = dict.get(self, "message_log")
+        if not isinstance(log, list):
+            log = []
+        if log and isinstance(log[-1], dict) and log[-1].get("message") == message:
+            return
+        entry = {"at": datetime.now(timezone.utc).isoformat(), "message": message}
+        dict.__setitem__(self, "message_log", [*log, entry][-MESSAGE_LOG_LIMIT:])
 
     def save(self, force: bool = False) -> None:
         now = time.monotonic()

@@ -38,6 +38,23 @@ function formatTime(value?: string | null): string {
   return value ? dayjs(value).format("YYYY-MM-DD HH:mm:ss") : "—";
 }
 
+interface TaskMessageLogEntry {
+  at: string;
+  message: string;
+}
+
+/** 执行记录来自任务 state.message_log，只在详情接口返回。 */
+function readMessageLog(state?: { [key: string]: unknown }): TaskMessageLogEntry[] {
+  const raw = state?.message_log;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(
+    (item): item is TaskMessageLogEntry =>
+      typeof item === "object" &&
+      item !== null &&
+      typeof (item as TaskMessageLogEntry).message === "string"
+  );
+}
+
 /** 两个时间点之间的耗时，用于展示排队等待与执行耗时。 */
 function formatSpan(from?: string | null, to?: string | null): string {
   if (!from || !to) return "—";
@@ -115,6 +132,8 @@ export default function TaskDetailDrawer({ task, open, onClose }: TaskDetailDraw
     ? view.type_label || TYPE_OPTIONS.find((item) => item.value === view.type)?.label || view.type
     : "";
 
+  const messageLog =
+    detail && task && detail.id === task.id ? readMessageLog(detail.state) : [];
   const payloadEntries = Object.entries(view?.payload ?? {}).filter(([key]) => !isTraceField(key));
   const rawResultErrors = view?.result?.errors;
   const resultErrors = Array.isArray(rawResultErrors)
@@ -122,7 +141,7 @@ export default function TaskDetailDrawer({ task, open, onClose }: TaskDetailDraw
     : [];
   const resultEntries = Object.entries(view?.result ?? {}).filter(([key]) => key !== "errors");
   const hasResult = resultEntries.length > 0 || resultErrors.length > 0;
-  const stateEntries = Object.entries(view?.state ?? {});
+  const stateEntries = Object.entries(view?.state ?? {}).filter(([key]) => key !== "message_log");
 
   return (
     <Drawer
@@ -141,10 +160,12 @@ export default function TaskDetailDrawer({ task, open, onClose }: TaskDetailDraw
             <Space size={6} className="mt-2" wrap>
               {statusMeta && <Tag color={statusMeta.color}>{statusMeta.label}</Tag>}
               <Tag>{typeLabel}</Tag>
-              <Text type="secondary" className="text-xs">
-                {view.message || "—"}
-              </Text>
             </Space>
+          </div>
+
+          <div className="mb-3 rounded bg-gray-50 px-3 py-2">
+            <div className="text-xs text-gray-500 mb-1">当前进度</div>
+            <div className="text-sm break-all">{view.message || "—"}</div>
           </div>
 
           {loadError && (
@@ -181,6 +202,27 @@ export default function TaskDetailDrawer({ task, open, onClose }: TaskDetailDraw
                 </div>
               }
             />
+          )}
+
+          {messageLog.length > 0 && (
+            <>
+              <div className="mb-1 flex items-center justify-between">
+                <span className="font-medium">执行记录</span>
+                <Text type="secondary" className="text-xs">
+                  最近 {messageLog.length} 条
+                </Text>
+              </div>
+              <div className="mb-3 max-h-56 overflow-auto rounded border border-gray-100 px-2 py-1">
+                {[...messageLog].reverse().map((entry, index) => (
+                  <div key={`${entry.at}-${index}`} className="flex gap-2 py-0.5 text-xs">
+                    <Text type="secondary" className="shrink-0 tabular-nums">
+                      {dayjs(entry.at).format("MM-DD HH:mm:ss")}
+                    </Text>
+                    <span className="break-all">{entry.message}</span>
+                  </div>
+                ))}
+              </div>
+            </>
           )}
 
           <Descriptions

@@ -64,6 +64,9 @@ def _parse_statuses(raw: Optional[str]) -> Optional[List[str]]:
 def _summary(task: dict) -> dict:
     """List response: keep task-specific state but drop potentially huge result."""
     state = task.get("state") or {}
+    if "message_log" in state:
+        # 执行记录只在详情接口返回，列表每 2.5 秒轮询不必背这份数据
+        state = {key: value for key, value in state.items() if key != "message_log"}
     return {
         "id": task["id"],
         "type": task["type"],
