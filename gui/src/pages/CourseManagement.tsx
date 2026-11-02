@@ -187,13 +187,19 @@ export default function CourseManagement() {
       const v = await form.validateFields();
       setSubmitting(true);
       if (editingCourseId) {
-        await courseApi.update(editingCourseId, {
+        const res = await courseApi.update(editingCourseId, {
           name: v.name,
           introduction: v.introduction,
           language: v.language || undefined,
           folder_id: v.folder_id ?? null,
         });
-        message.success("已更新课程");
+        const moved = res.moved_file_count ?? 0;
+        const folderName = res.folder_id ? folderPaths[res.folder_id] : "";
+        message.success(
+          moved > 0
+            ? `已更新课程，${moved} 个文件已移到${folderName ? `「${folderName}」` : "新目录"}`
+            : "已更新课程"
+        );
       } else {
         await courseApi.create({
           name: v.name,
@@ -387,7 +393,7 @@ export default function CourseManagement() {
           <Form.Item
             name="folder_id"
             label="文件目录"
-            tooltip="课程下上传的视频/音频/字幕/歌词，以及识别生成的字幕、歌词都归到这个目录"
+            tooltip="课程下上传的视频/音频/字幕/歌词，以及识别生成的字幕、歌词都归到这个目录；修改目录时，本课程已有的这些文件会一起移动过去"
             rules={[{ required: true, message: "请选择文件管理中的目录" }]}
             extra={
               folderOptions.length === 0

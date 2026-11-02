@@ -2,6 +2,7 @@
 Course system API: courses (一门课), chapters (章节), lessons (课节).
 """
 
+import logging
 from typing import List, Optional
 
 
@@ -14,6 +15,8 @@ from api.offline_task_manager import enqueue_task
 from api.router.lesson_versions import version_to_item
 
 router = APIRouter(prefix="/api/courses", tags=["courses"])
+
+logger = logging.getLogger(__name__)
 
 
 # ---------- Courses (课程) ----------
@@ -48,6 +51,39 @@ def _course_to_item(c) -> dict:
         "folder_id": c.folder_id,
         "created_at": c.created_at,
     }
+
+
+def _collect_course_file_ids(db, course_id: str) -> List[str]:
+    """收集一门课名下的所有文件 id，用于课程换目录时整批搬走。
+
+    课节直接挂的媒体/字幕/歌词、各语言版本的字幕/歌词/配音，加上由这些文件
+    派生出来的文件（提取的音频、识别出的 .srt/.lrc、拆分的片段等）都算本课程的文件。
+    """
+    lessons = db.list_course_lessons(course_id=course_id)
+    seeds: List[str] = []
+    for lesson in lessons:
+        seeds.extend(lesson.media_file_ids)
+        seeds.extend(lesson.subtitle_file_ids)
+        seeds.extend(lesson.lyrics_file_ids)
+    versions_map = db.list_lesson_versions_for([lesson.id for lesson in lessons])
+    for versions in versions_map.values():
+        for version in versions:
+            seeds.extend(version.subtitle_file_ids)
+            seeds.extend(version.lyrics_file_ids)
+            seeds.extend(version.dub_file_ids)
+
+    ordered = list(dict.fromkeys(fid for fid in seeds if fid))
+    seen = set(ordered)
+    frontier = ordered
+    # 派生链可能有多层（视频 → 提取音频 → 字幕/歌词），逐层向下找
+    while frontier:
+        children = [
+            fid for fid in dict.fromkeys(db.list_child_file_ids(frontier)) if fid not in seen
+        ]
+        seen.update(children)
+        ordered.extend(children)
+        frontier = children
+    return ordered
 
 
 @router.get("")
@@ -112,9 +148,20 @@ async def get_course(course_id: str):
 
 @router.patch("/{course_id}")
 async def update_course(course_id: str, req: UpdateCourseRequest):
-    """Update a course."""
+    """Update a course.
+
+    改了文件目录时，把该课程已有的视频/音频/字幕/歌词等文件一起搬到新目录，
+    返回的 ``moved_file_count`` 是实际搬动的文件数。
+    """
     db = get_db()
     _validate_folder(db, req.folder_id)
+    before = db.get_course(course_id)
+    if not before:
+        raise HTTPException(status_code=404, detail="课程不存在")
+
+    # 清空目录只是解绑，不搬文件；只有指定了新目录且与原来不同才整批搬
+    folder_changed = req.folder_id is not None and req.folder_id != before.folder_id
+
     c = db.update_course(
         course_id,
         name=req.name,
@@ -124,7 +171,17 @@ async def update_course(course_id: str, req: UpdateCourseRequest):
     )
     if not c:
         raise HTTPException(status_code=404, detail="课程不存在")
-    return _course_to_item(c)
+
+    moved = 0
+    if folder_changed:
+        moved = db.move_files_to_folder(_collect_course_file_ids(db, course_id), req.folder_id)
+        logger.info(
+            "课程 %s 的文件目录改为 %s，移动文件 %d 个", course_id, req.folder_id, moved
+        )
+
+    item = _course_to_item(c)
+    item["moved_file_count"] = moved
+    return item
 
 
 @router.delete("/{course_id}")

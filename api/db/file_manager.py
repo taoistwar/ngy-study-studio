@@ -34,6 +34,9 @@ DATA_DIR = Path(__file__).parent.parent.parent / "data"
 FILES_DIR = DATA_DIR / "files"
 DB_PATH = DATA_DIR / "asr_app.db"
 
+# 批量按 id 查询/更新时单条 SQL 最多绑定的 id 数（老版本 SQLite 变量上限 999）
+_ID_CHUNK_SIZE = 500
+
 
 def ensure_dirs():
     """Ensure data directories exist."""
@@ -2256,6 +2259,46 @@ class DatabaseManager(AccountsMixin, PromptTemplatesMixin):
         conn.close()
         return updated
 
+    def move_files_to_folder(self, file_ids: List[str], folder_id: Optional[str] = None) -> int:
+        """Move many files into one folder in batches.
+
+        Args:
+            file_ids: File IDs to move; duplicates are ignored
+            folder_id: Target folder ID (None for root)
+
+        Returns:
+            Number of files actually moved (already in the target folder not counted).
+        """
+        ids = [fid for fid in dict.fromkeys(file_ids) if fid]
+        if not ids:
+            return 0
+
+        # 目标为根目录时只搬有目录的；指定目录时跳过已在该目录的文件
+        if folder_id is None:
+            where_extra = " AND folder_id IS NOT NULL"
+            extra_param: Optional[str] = None
+        else:
+            where_extra = " AND (folder_id IS NULL OR folder_id != ?)"
+            extra_param = folder_id
+
+        moved = 0
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        for start in range(0, len(ids), _ID_CHUNK_SIZE):
+            chunk = ids[start : start + _ID_CHUNK_SIZE]
+            placeholders = ",".join("?" * len(chunk))
+            params: List[Optional[str]] = [folder_id, *chunk]
+            if extra_param is not None:
+                params.append(extra_param)
+            cursor.execute(
+                f"UPDATE files SET folder_id = ? WHERE id IN ({placeholders}){where_extra}",
+                params,
+            )
+            moved += cursor.rowcount
+        conn.commit()
+        conn.close()
+        return moved
+
     # ============== File Relationship Operations ==============
 
     def get_child_files(self, parent_file_id: str) -> List[FileRecord]:
@@ -2297,6 +2340,29 @@ class DatabaseManager(AccountsMixin, PromptTemplatesMixin):
         files = [self._row_to_file(row) for row in cursor.fetchall()]
         conn.close()
         return files
+
+    def list_child_file_ids(self, parent_file_ids: List[str]) -> List[str]:
+        """List ids of files derived from the given parents (any file_category).
+
+        Args:
+            parent_file_ids: Parent file IDs to look up
+        """
+        parents = [fid for fid in dict.fromkeys(parent_file_ids) if fid]
+        if not parents:
+            return []
+
+        found: List[str] = []
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        for start in range(0, len(parents), _ID_CHUNK_SIZE):
+            chunk = parents[start : start + _ID_CHUNK_SIZE]
+            placeholders = ",".join("?" * len(chunk))
+            cursor.execute(
+                f"SELECT id FROM files WHERE ref_id IN ({placeholders})", chunk
+            )
+            found.extend(row["id"] for row in cursor.fetchall())
+        conn.close()
+        return found
 
     def set_file_parent(
         self,

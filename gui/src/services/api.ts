@@ -1246,6 +1246,12 @@ export interface Course {
   created_at: string;
 }
 
+/** 更新课程的结果：改文件目录时后端会把课程已有文件一起搬到新目录 */
+export interface CourseUpdateResult extends Course {
+  /** 本次实际移动的文件数，目录未变时为 0 */
+  moved_file_count?: number;
+}
+
 export interface CourseChapter {
   id: string;
   course_id: string;
@@ -1380,7 +1386,7 @@ export const courseApi = {
   update: async (
     courseId: string,
     params: { name?: string; introduction?: string; language?: string; folder_id?: string | null }
-  ): Promise<Course> => {
+  ): Promise<CourseUpdateResult> => {
     const response = await api.patch(`/courses/${courseId}`, params);
     return response.data;
   },
