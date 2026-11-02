@@ -37,7 +37,6 @@ const zhTW: Messages = {
   "nav.courses": "課程",
   "nav.interpretation": "解讀",
   "nav.fileManager": "檔案管理",
-  "nav.llm": "大模型",
   "nav.providers": "提供方管理",
   "nav.models": "模型管理",
   "nav.media": "媒體處理",

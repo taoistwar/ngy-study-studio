@@ -37,7 +37,6 @@ const ru: Messages = {
   "nav.courses": "Курсы",
   "nav.interpretation": "Разбор",
   "nav.fileManager": "Файлы",
-  "nav.llm": "Модели",
   "nav.providers": "Провайдеры",
   "nav.models": "Каталог моделей",
   "nav.media": "Медиа",

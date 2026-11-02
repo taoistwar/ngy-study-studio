@@ -37,7 +37,6 @@ const en: Messages = {
   "nav.courses": "Courses",
   "nav.interpretation": "Interpretation",
   "nav.fileManager": "Files",
-  "nav.llm": "Models",
   "nav.providers": "Providers",
   "nav.models": "Model catalog",
   "nav.media": "Media tools",

@@ -40,7 +40,6 @@ const zhCN: Messages = {
   "nav.courses": "课程",
   "nav.interpretation": "解读",
   "nav.fileManager": "文件管理",
-  "nav.llm": "大模型",
   "nav.providers": "提供方管理",
   "nav.models": "模型管理",
   "nav.media": "媒体处理",

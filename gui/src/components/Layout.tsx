@@ -106,15 +106,6 @@ const MENU_SPEC: MenuSpec[] = [
     ],
   },
   {
-    key: 'llm',
-    labelKey: 'nav.llm',
-    icon: <RobotOutlined />,
-    children: [
-      { key: '/llm/providers', labelKey: 'nav.providers', icon: <ApiOutlined /> },
-      { key: '/llm/models', labelKey: 'nav.models', icon: <RobotOutlined /> },
-    ],
-  },
-  {
     key: 'media',
     labelKey: 'nav.media',
     icon: <AppstoreOutlined />,
@@ -151,6 +142,8 @@ const MENU_SPEC: MenuSpec[] = [
     labelKey: 'nav.system',
     icon: <SettingOutlined />,
     children: [
+      { key: '/llm/providers', labelKey: 'nav.providers', icon: <ApiOutlined /> },
+      { key: '/llm/models', labelKey: 'nav.models', icon: <RobotOutlined /> },
       { key: '/prompts', labelKey: 'nav.prompts', icon: <FileTextOutlined /> },
       {
         key: '/users',

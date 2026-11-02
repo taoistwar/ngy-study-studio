@@ -37,7 +37,6 @@ const ko: Messages = {
   "nav.courses": "강의",
   "nav.interpretation": "해설",
   "nav.fileManager": "파일 관리",
-  "nav.llm": "대형 모델",
   "nav.providers": "제공자 관리",
   "nav.models": "모델 관리",
   "nav.media": "미디어 처리",

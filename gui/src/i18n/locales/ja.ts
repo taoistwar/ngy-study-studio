@@ -37,7 +37,6 @@ const ja: Messages = {
   "nav.courses": "コース",
   "nav.interpretation": "解説",
   "nav.fileManager": "ファイル管理",
-  "nav.llm": "大規模モデル",
   "nav.providers": "プロバイダー管理",
   "nav.models": "モデル管理",
   "nav.media": "メディア処理",
