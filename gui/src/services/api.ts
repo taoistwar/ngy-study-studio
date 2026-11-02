@@ -1457,6 +1457,21 @@ export const lessonApi = {
     const response = await api.get(`/courses/lessons/${lessonId}/versions`);
     return response.data;
   },
+  // 删除某个转换语言版本：同时清掉该版本生成的字幕/歌词/配音文件与对应解读
+  deleteVersion: async (
+    lessonId: string,
+    language: string
+  ): Promise<{
+    ok: boolean;
+    language: string;
+    deleted_files: number;
+    deleted_interpretation_items: number;
+  }> => {
+    const response = await api.delete(
+      `/courses/lessons/${lessonId}/versions/${encodeURIComponent(language)}`
+    );
+    return response.data;
+  },
   create: async (
     courseId: string,
     params: {

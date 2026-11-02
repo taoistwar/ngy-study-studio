@@ -144,7 +144,7 @@ def _handle_lesson_subtitle(state: dict, payload: dict) -> None:
 
 def _handle_lesson_convert(state: dict, payload: dict) -> None:
     """Translate a lesson's media into the target language and write the language version."""
-    from api.router.courses import _run_convert_job
+    from api.router.lesson_versions import _run_convert_job
 
     with get_tracer(__name__).start_as_current_span("lesson.convert") as span:
         span.set_attribute("lesson.id", payload.get("lesson_id") or "")

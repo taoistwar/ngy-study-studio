@@ -34,7 +34,7 @@ warnings.filterwarnings("ignore", message=".*__audioread_load.*Deprecated")
 from api.auth import ensure_bootstrap_superadmin, purge_expired_sessions, resolve_user_from_request  # noqa: E402
 from api.db.file_manager import FILES_DIR, get_db  # noqa: E402
 from api.prompts import ensure_templates  # noqa: E402
-from api.router import asr_router, auth_router, courses_router, files_router, help_router, history_router, interpretation_router, languages_router, llm_router, merge_router, offline_tasks_router, prompts_router, settings_router, tts_router, users_router  # noqa: E402
+from api.router import asr_router, auth_router, courses_router, files_router, help_router, history_router, interpretation_router, languages_router, lesson_versions_router, llm_router, merge_router, offline_tasks_router, prompts_router, settings_router, tts_router, users_router  # noqa: E402
 from api.utils import CHUNK_SIZE, get_mime_type  # noqa: E402
 
 
@@ -175,6 +175,7 @@ app.mount("/static/files", StaticFiles(directory=str(FILES_DIR)), name="files")
 # Mount REST API routers
 app.include_router(files_router)
 app.include_router(courses_router)
+app.include_router(lesson_versions_router)
 app.include_router(asr_router)
 app.include_router(history_router)
 app.include_router(help_router)

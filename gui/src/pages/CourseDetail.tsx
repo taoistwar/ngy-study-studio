@@ -37,6 +37,7 @@ import {
   type Course,
   type CourseChapterTreeItem,
   type Lesson,
+  type LessonLanguageVersion,
 } from "@/services/api";
 import { languageLabel, useLanguages } from "@/services/languages";
 import LessonFormModal from "@/components/course/LessonFormModal";
@@ -407,6 +408,31 @@ export default function CourseDetail() {
     }
   };
 
+  // 删除课节的一个转换语言版本：入口是语言列 Tag 上的关闭按钮
+  const confirmDeleteVersion = (lesson: Lesson, version: LessonLanguageVersion) => {
+    const label = languageLabel(languages, version.language);
+    Modal.confirm({
+      title: `删除${label}版本？`,
+      content: "会同时删掉该版本生成的字幕/歌词/配音文件和对应解读，删除后不可恢复。",
+      okText: "删除",
+      cancelText: "取消",
+      okButtonProps: { danger: true },
+      onOk: async () => {
+        try {
+          const res = await lessonApi.deleteVersion(lesson.id, version.language);
+          message.success(
+            res.deleted_files
+              ? `已删除${label}版本，清理 ${res.deleted_files} 个文件`
+              : `已删除${label}版本`
+          );
+          void fetchLessons(lessonPagination.current);
+        } catch (e) {
+          message.error(e instanceof Error ? e.message : "删除语言版本失败");
+        }
+      },
+    });
+  };
+
   const lessonChapterOptions = toChapterOptions(chapterTree);
 
   // 编辑章节时，父级下拉要排除自己和自己的后代，否则会拖成环
@@ -503,9 +529,11 @@ export default function CourseDetail() {
       dataIndex: "language",
       width: 180,
       render: (v: string | null, record) => {
+        // 原始版本 = 课节语言（缺省取课程默认语言），它对应课节自己的字幕/歌词，不给删除入口
+        const originalLanguage = v ?? course?.language ?? null;
         const extras = (record.versions ?? []).filter(
           (x) =>
-            x.language !== v &&
+            x.language !== originalLanguage &&
             (x.subtitle_file_ids.length > 0 ||
               x.lyrics_file_ids.length > 0 ||
               (x.dub_file_ids?.length ?? 0) > 0)
@@ -514,7 +542,16 @@ export default function CourseDetail() {
           <Space size={4} wrap>
             {v ? <Tag color="blue">{languageLabel(languages, v)}</Tag> : <Text type="secondary">未设置</Text>}
             {extras.map((x) => (
-              <Tag key={x.id} color="green">
+              <Tag
+                key={x.id}
+                color="green"
+                closable
+                onClose={(e) => {
+                  // 阻止 Tag 自己隐藏，改弹确认框，确认成功后再刷新列表
+                  e.preventDefault();
+                  confirmDeleteVersion(record, x);
+                }}
+              >
                 {languageLabel(languages, x.language)}
                 {(x.dub_file_ids?.length ?? 0) > 0 ? " · 配音" : ""}
               </Tag>

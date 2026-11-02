@@ -4170,6 +4170,43 @@ class DatabaseManager(AccountsMixin, PromptTemplatesMixin):
         conn.close()
         return _row_to_lesson_version_record(row)
 
+    def delete_lesson_version(
+        self, lesson_id: str, language: str
+    ) -> Optional[LessonVersionRecord]:
+        """删除某语言版本行并返回被删记录；不存在返回 None。
+
+        只删版本行：关联文件由调用方按 metadata.converted 判断后清理，
+        避免误删用户上传的原文件。
+        """
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        row = cursor.execute(
+            """SELECT id, lesson_id, language, subtitle_file_ids, lyrics_file_ids,
+                      dub_file_ids, created_at
+               FROM lesson_language_versions WHERE lesson_id = ? AND language = ?""",
+            (lesson_id, language),
+        ).fetchone()
+        if row is None:
+            conn.close()
+            return None
+        cursor.execute("DELETE FROM lesson_language_versions WHERE id = ?", (row["id"],))
+        conn.commit()
+        conn.close()
+        return _row_to_lesson_version_record(row)
+
+    def delete_interpretation_items_by_language(self, lesson_id: str, language: str) -> int:
+        """删掉某语言版本下的全部解读条目（含追问），返回删除条数。"""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "DELETE FROM interpretation_items WHERE lesson_id = ? AND language = ?",
+            (lesson_id, language or ""),
+        )
+        deleted = cursor.rowcount
+        conn.commit()
+        conn.close()
+        return deleted
+
     def get_course_chapter_path(self, chapter_id: str) -> List[CourseChapterRecord]:
         """Get breadcrumb path from root to chapter (inclusive)."""
         path: List[CourseChapterRecord] = []

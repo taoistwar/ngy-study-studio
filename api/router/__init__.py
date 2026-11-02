@@ -10,6 +10,7 @@ from .help import router as help_router
 from .history import router as history_router
 from .interpretation import router as interpretation_router
 from .languages import router as languages_router
+from .lesson_versions import router as lesson_versions_router
 from .llm import router as llm_router
 from .merge import router as merge_router
 from .offline_tasks import router as offline_tasks_router
@@ -27,6 +28,7 @@ __all__ = [
     "history_router",
     "interpretation_router",
     "languages_router",
+    "lesson_versions_router",
     "llm_router",
     "merge_router",
     "offline_tasks_router",
