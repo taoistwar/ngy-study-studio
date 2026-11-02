@@ -4,11 +4,13 @@
 哪一句、什么时间、原文是什么、译文是什么、属于哪个说话人。页面里改完译文
 或说话人后，可以重新导出字幕，不必整条任务重跑。
 
-工程文件放在 data/convert/<task_id>.json（data/ 不入库）。
+工程文件放在 data/convert/<task_id>.json（data/ 不入库）。翻译每完成一批就
+回填一次，任务失败后重试能从已译的句子接着翻，不必从第一句重来。
 """
 
 import json
 import logging
+import shutil
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,7 +28,14 @@ def project_path(task_id: str) -> Path:
     return PROJECT_DIR / f"{task_id}.json"
 
 
+def media_cache_dir(task_id: str, media_id: str) -> Path:
+    """逐句配音片段缓存目录：重试配音时只补没合成过的句子。"""
+    return PROJECT_DIR / task_id / media_id
+
+
 def load(task_id: str) -> Optional[dict]:
+    if not task_id:
+        return None
     path = project_path(task_id)
     if not path.exists():
         return None
@@ -50,6 +59,18 @@ def save(task_id: str, data: dict) -> None:
         tmp.replace(project_path(task_id))
 
 
+def purge(task_id: str) -> None:
+    """删任务时一并清掉工程记录和逐句配音缓存。"""
+    if not task_id:
+        return
+    path = project_path(task_id)
+    if path.exists():
+        path.unlink()
+    folder = PROJECT_DIR / task_id
+    if folder.exists():
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 def _new_project(task_id: str, lesson_id: str, language: str, bilingual: bool) -> dict:
     return {
         "task_id": task_id,
@@ -61,6 +82,47 @@ def _new_project(task_id: str, lesson_id: str, language: str, bilingual: bool) -
     }
 
 
+def _find_media(project: dict, media_id: str) -> Optional[dict]:
+    for item in project.get("media", []):
+        if item.get("media_id") == media_id:
+            return item
+    return None
+
+
+def _merge_rows(
+    old_rows: List[dict],
+    cues: List[dict],
+    translated: Optional[List[str]] = None,
+    speakers: Optional[List[Optional[int]]] = None,
+) -> List[dict]:
+    """按 index + 原文对齐旧行：原文没变就沿用旧译文/说话人，变了就清空重来。"""
+    previous = {int(row.get("index", -1)): row for row in old_rows}
+    rows: List[dict] = []
+    for index, cue in enumerate(cues):
+        text = (cue.get("text") or "").strip()
+        old = previous.get(index) or {}
+        same_text = (old.get("original") or "") == text
+        if translated is not None and index < len(translated):
+            target = (translated[index] or "").strip()
+        else:
+            target = (old.get("translated") or "") if same_text else ""
+        if speakers is not None and index < len(speakers):
+            speaker = speakers[index]
+        else:
+            speaker = old.get("speaker") if same_text else None
+        rows.append(
+            {
+                "index": index,
+                "start": float(cue.get("start") or 0.0),
+                "end": float(cue.get("end") or 0.0),
+                "original": text,
+                "translated": target,
+                "speaker": speaker,
+            }
+        )
+    return rows
+
+
 def record_media(
     task_id: str,
     lesson_id: str,
@@ -68,38 +130,101 @@ def record_media(
     bilingual: bool,
     media,
     cues: List[dict],
-    translated: List[str],
-    speakers: Optional[List[int]] = None,
+    translated: Optional[List[str]] = None,
+    speakers: Optional[List[Optional[int]]] = None,
 ) -> dict:
-    """写入一个媒体的逐句工程数据（同一媒体重复调用会覆盖）。"""
+    """写入一个媒体的逐句工程数据（同一媒体重复调用会覆盖，已译的句子按原文保留）。"""
     project = load(task_id) or _new_project(task_id, lesson_id, language, bilingual)
     project["lesson_id"] = lesson_id or project.get("lesson_id", "")
     project["language"] = language or project.get("language", "")
     project["bilingual"] = bool(bilingual)
 
-    rows = []
-    for index, cue in enumerate(cues):
-        rows.append(
-            {
-                "index": index,
-                "start": float(cue.get("start") or 0.0),
-                "end": float(cue.get("end") or 0.0),
-                "original": (cue.get("text") or "").strip(),
-                "translated": (translated[index] if index < len(translated) else "").strip(),
-                "speaker": (speakers[index] if speakers and index < len(speakers) else None),
-            }
-        )
-
+    previous = _find_media(project, media.id) or {}
     entry = {
         "media_id": media.id,
         "name": media.original_filename,
         "file_type": media.file_type,
-        "cues": rows,
+        "cues": _merge_rows(previous.get("cues") or [], cues, translated, speakers),
+        "done": bool(previous.get("done")),
+        "outputs": previous.get("outputs") or {},
     }
     project["media"] = [item for item in project.get("media", []) if item.get("media_id") != media.id]
     project["media"].append(entry)
     save(task_id, project)
     return project
+
+
+def ensure_media(
+    task_id: str, lesson_id: str, language: str, bilingual: bool, media, cues: List[dict]
+) -> dict:
+    """先把 cue 骨架落盘：译文中途逐批回填，重试时据此续跑。"""
+    return record_media(task_id, lesson_id, language, bilingual, media, cues)
+
+
+def save_translations(task_id: str, media_id: str, start_index: int, texts: List[str]) -> int:
+    """把一批译文写进工程（翻译中途也留进度），返回实际写入的句数。"""
+    project = load(task_id)
+    if not project:
+        return 0
+    entry = _find_media(project, media_id)
+    if not entry:
+        return 0
+    rows = {int(row.get("index", -1)): row for row in entry.get("cues") or []}
+    updated = 0
+    for offset, text in enumerate(texts):
+        row = rows.get(start_index + offset)
+        if not row:
+            continue
+        row["translated"] = (text or "").strip()
+        updated += 1
+    if updated:
+        save(task_id, project)
+    return updated
+
+
+def translated_so_far(
+    task_id: str, media_id: str, cues: List[dict], language: str = ""
+) -> List[str]:
+    """取上次已翻译的句子，返回与 cues 等长的列表（没译的为空串）。
+
+    语言对不上、或原文变了的句子不算数，避免拿旧译文糊到新内容上。
+    """
+    result = [""] * len(cues)
+    project = load(task_id)
+    if not project:
+        return result
+    if language and project.get("language") and project["language"] != language:
+        return result
+    entry = _find_media(project, media_id)
+    if not entry:
+        return result
+    rows = {int(row.get("index", -1)): row for row in entry.get("cues") or []}
+    for index, cue in enumerate(cues):
+        row = rows.get(index)
+        if not row or (row.get("original") or "") != (cue.get("text") or "").strip():
+            continue
+        result[index] = row.get("translated") or ""
+    return result
+
+
+def media_entry(task_id: str, media_id: str) -> Optional[dict]:
+    """某个媒体在工程里的记录；没有就返回 None。"""
+    project = load(task_id)
+    return _find_media(project, media_id) if project else None
+
+
+def save_media_done(task_id: str, media_id: str, outputs: dict) -> None:
+    """标记媒体已完成并记下产物 id，重试时直接沿用、不再重跑。"""
+    project = load(task_id)
+    if not project:
+        return
+    entry = _find_media(project, media_id)
+    if not entry:
+        return
+    entry["done"] = True
+    entry["outputs"] = outputs or {}
+    entry["finished_at"] = datetime.now(timezone.utc).isoformat()
+    save(task_id, project)
 
 
 def update_segment(task_id: str, media_id: str, index: int, translated: str) -> Optional[dict]:

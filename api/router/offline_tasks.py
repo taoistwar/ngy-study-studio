@@ -5,6 +5,7 @@ from typing import List, Optional
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from api.convert_project import purge as purge_convert_project
 from api.db.file_manager import get_db
 from api.offline_task_manager import (
     get_settings,
@@ -204,4 +205,6 @@ async def retry_offline_task(task_id: str):
 async def delete_offline_task(task_id: str):
     if not get_db().delete_offline_task(task_id):
         raise HTTPException(status_code=400, detail="任务不存在或仍在排队/执行中，无法删除")
+    # 任务没了，逐句工程和配音片段缓存也没必要留着
+    purge_convert_project(task_id)
     return {"ok": True}

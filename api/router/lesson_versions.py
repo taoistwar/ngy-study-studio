@@ -13,7 +13,16 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from api.convert_files import write_converted_file
-from api.convert_project import record_media
+from api.convert_project import (
+    ensure_media,
+    media_cache_dir,
+    media_entry,
+    record_media,
+    save_media_done,
+    save_translations,
+    translated_so_far,
+)
+from api.convert_translate import translate_cues, translation_usable
 from api.db.file_manager import get_db
 from api.languages import CONVERTIBLE_CODES, label as language_label, normalize_code
 from api.llm import translate
@@ -208,50 +217,6 @@ def _segments_to_cues(segments: Optional[List[dict]]) -> List[dict]:
     return cues
 
 
-# 译文缺失容忍度：超过这个比例就认为模型没按格式返回，宁可不产出也不写「原文副本」
-_MAX_EMPTY_TRANSLATION_RATIO = 0.3
-
-
-def _translation_usable(translated: List[str]) -> bool:
-    """空译文占比不超过阈值才算有效翻译。"""
-    if not translated:
-        return False
-    empty = sum(1 for t in translated if not (t or "").strip())
-    return empty <= len(translated) * _MAX_EMPTY_TRANSLATION_RATIO
-
-
-def _translate_cues(
-    provider,
-    model_id: str,
-    lang_code: str,
-    cues: List[dict],
-    on_batch=None,
-    check_cancelled=None,
-) -> List[str]:
-    """逐批翻译 cue 文本，返回与 cues 等长的译文列表。"""
-    batch_size = translate.TRANSLATE_BATCH_SIZE
-    translated = [""] * len(cues)
-    total = len(cues)
-    for i in range(0, total, batch_size):
-        # 翻译是逐批的 HTTP 调用，长视频会拖很久；每批前响应一次取消
-        if callable(check_cancelled):
-            check_cancelled()
-        batch = cues[i : i + batch_size]
-        # 大模型调用自带 RPM 限流 + 失败重试，重试等待期间也响应取消
-        out = translate.translate_lines(
-            provider,
-            model_id,
-            lang_code,
-            [c["text"] for c in batch],
-            cancel_check=check_cancelled,
-        )
-        for j in range(len(batch)):
-            translated[i + j] = (out[j] if j < len(out) else "").strip()
-        if callable(on_batch):
-            on_batch(min(i + batch_size, total), total)
-    return translated
-
-
 def _recognize_media(state, media, is_video: bool):
     """媒体没有原文字幕/歌词时先跑一次识别，返回 (cues, 新生成的原文文件 id)。"""
     from api.router.asr import RecognizeRequest, _run_offline_job
@@ -279,6 +244,7 @@ def _build_media_dub(
     translated: List[str],
     lang_code: str,
     keep_background: bool = True,
+    task_id: str = "",
 ) -> List[str]:
     """给一个媒体生成目标语言配音，返回产出文件 id（混音版在前）。"""
     from api.tts.course_dub import build_dub_audio, build_dubbed_media
@@ -296,6 +262,8 @@ def _build_media_dub(
         lang_code,
         on_progress=_progress,
         check_cancelled=lambda: _check_cancelled(state),
+        # 逐句合成结果缓存起来：任务失败重试时只补没合成的句子
+        cache_dir=media_cache_dir(task_id, media.id) if task_id else None,
     )
     if not audio_file:
         return [], [], []
@@ -310,9 +278,39 @@ def _build_media_dub(
     return ids, suspects, speakers
 
 
+def _reuse_finished_media(db, converted: dict, is_video: bool, outputs: dict) -> bool:
+    """上次已经做完的媒体：产物还在就直接沿用，不再重跑识别/翻译/配音。"""
+    key = "subtitle" if is_video else "lyrics"
+    main_id = outputs.get(key)
+    if not main_id or not db.get_file(main_id):
+        return False
+    converted[key].append(main_id)
+    for fid in outputs.get("dub") or []:
+        if db.get_file(fid):
+            converted["dub"].append(fid)
+    return True
+
+
+def _resume_translations(
+    task_id: str, lesson_id: str, lang_code: str, bilingual: bool, media, cues: List[dict]
+) -> List[str]:
+    """落 cue 骨架并取回上次已译的句子；工程读写失败就当没有进度。"""
+    blank = [""] * len(cues)
+    if not task_id:
+        return blank
+    try:
+        ensure_media(task_id, lesson_id, lang_code, bilingual, media, cues)
+        return translated_so_far(task_id, media.id, cues, lang_code)
+    except Exception:
+        logger.exception("读取转换进度失败：%s", media.original_filename)
+        return blank
+
+
 def _run_convert_job(state: dict, payload: dict) -> None:
     """课节转换：复用原文字幕/歌词（或先识别）→ 翻译 → 写入目标语言版本。"""
     db = get_db()
+    # 任务 id 用来定位转换工程（译文断点、逐句配音缓存都在 data/convert/<task_id>）
+    task_id = getattr(state, "_task_id", "") or ""
     lesson_id = payload["lesson_id"]
     target_language = normalize_code(payload.get("target_language")) or ""
     if target_language not in CONVERTIBLE_CODES:
@@ -401,6 +399,16 @@ def _run_convert_job(state: dict, payload: dict) -> None:
             state["done"] = idx
             state["progress"] = round(idx / len(media_files) * 100, 1)
             try:
+                # 上次已经整体做完的媒体（重试场景）直接沿用产物，跳过识别/翻译/配音
+                previous = media_entry(task_id, media.id) if task_id else None
+                if (
+                    previous
+                    and previous.get("done")
+                    and _reuse_finished_media(db, converted, is_video, previous.get("outputs") or {})
+                ):
+                    state["message"] = f"沿用上次已完成的{label}…（{media.original_filename}）"
+                    continue
+
                 # 课节已有原文字幕/歌词时直接翻译，省掉一次分钟级的识别
                 original_ids = (
                     lesson.subtitle_file_ids if is_video else lesson.lyrics_file_ids
@@ -423,25 +431,49 @@ def _run_convert_job(state: dict, payload: dict) -> None:
                 name = media.original_filename
                 batch_size = translate.TRANSLATE_BATCH_SIZE
                 total_batches = max((len(cues) + batch_size - 1) // batch_size, 1)
-
-                def _on_batch(done: int, total: int, _label=label, _name=name) -> None:
-                    # 按分片报进度：每批（默认 12 句）一条记录，便于回看翻译过程
-                    batch_no = min((done + batch_size - 1) // batch_size, total_batches)
-                    start = max(done - batch_size + 1, 1)
+                # 断点续跑：上次译到哪就从哪里接着翻
+                initial = _resume_translations(
+                    task_id, lesson_id, lang_code, bilingual, media, cues
+                )
+                done_before = sum(1 for text in initial if text.strip())
+                if done_before:
                     state["message"] = (
-                        f"字幕翻译 分片 {batch_no}/{total_batches}"
-                        f"（第 {start}-{done}/{total} 句）…（{_label}｜{_name}）"
+                        f"接着翻译{label}…（已译 {done_before}/{len(cues)} 句，"
+                        f"{media.original_filename}）"
                     )
 
-                translated = _translate_cues(
+                def _on_batch(
+                    start: int,
+                    texts: List[str],
+                    total: int,
+                    _label=label,
+                    _name=name,
+                    _media=media,
+                ) -> None:
+                    # 按分片报进度：每批（默认 12 句）一条记录，便于回看翻译过程
+                    batch_no = min(start // batch_size + 1, total_batches)
+                    state["message"] = (
+                        f"字幕翻译 分片 {batch_no}/{total_batches}"
+                        f"（第 {start + 1}-{min(start + len(texts), total)}/{total} 句）"
+                        f"…（{_label}｜{_name}）"
+                    )
+                    if not task_id:
+                        return
+                    try:
+                        save_translations(task_id, _media.id, start, texts)
+                    except Exception:
+                        logger.exception("保存翻译进度失败：%s", _name)
+
+                translated = translate_cues(
                     provider,
                     model_id,
                     lang_code,
                     cues,
                     _on_batch,
                     check_cancelled=lambda: _check_cancelled(state),
+                    initial=initial,
                 )
-                if not _translation_usable(translated):
+                if not translation_usable(translated):
                     empty = sum(1 for t in translated if not t.strip())
                     raise RuntimeError(
                         f"翻译结果异常：{empty}/{len(translated)} 句为空，未写入该语言版本"
@@ -454,7 +486,7 @@ def _run_convert_job(state: dict, payload: dict) -> None:
                 # 这是辅助记录，写失败不能影响转换本身。
                 try:
                     record_media(
-                        getattr(state, "_task_id", ""),
+                        task_id,
                         lesson_id,
                         lang_code,
                         bilingual,
@@ -465,6 +497,7 @@ def _run_convert_job(state: dict, payload: dict) -> None:
                 except Exception:
                     logger.exception("写入转换工程失败：%s", media.original_filename)
 
+                dub_outputs: List[str] = []
                 if dubbed:
                     state.set_stage("dub", "语音生成")
                     state["message"] = (
@@ -478,13 +511,15 @@ def _run_convert_job(state: dict, payload: dict) -> None:
                         translated,
                         lang_code,
                         keep_background=keep_background,
+                        task_id=task_id,
                     )
                     converted["dub"].extend(dub_ids)
+                    dub_outputs = list(dub_ids)
                     dub_suspects.extend(dub_findings)
                     # 配音后补上每句的说话人，详情页可据此改判
                     try:
                         record_media(
-                            getattr(state, "_task_id", ""),  # TaskState 上挂着任务 id
+                            task_id,
                             lesson_id,
                             lang_code,
                             bilingual,
@@ -495,6 +530,20 @@ def _run_convert_job(state: dict, payload: dict) -> None:
                         )
                     except Exception:
                         logger.exception("更新转换工程说话人失败：%s", media.original_filename)
+
+                # 这个媒体彻底做完了：记下产物，重试时整段跳过
+                if task_id:
+                    try:
+                        save_media_done(
+                            task_id,
+                            media.id,
+                            {
+                                "subtitle" if is_video else "lyrics": record.id,
+                                "dub": dub_outputs,
+                            },
+                        )
+                    except Exception:
+                        logger.exception("记录媒体完成状态失败：%s", media.original_filename)
             except TaskCancelled:
                 raise
             except Exception as e:

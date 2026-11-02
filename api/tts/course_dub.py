@@ -6,6 +6,7 @@
 没有做「人声/背景音分离」，产出的是纯配音音轨；背景音乐需要时后续再叠加。
 """
 
+import json
 import logging
 import tempfile
 from pathlib import Path
@@ -99,6 +100,53 @@ def _build_prompts(refs: dict[int, np.ndarray], sr: int) -> dict[int, object]:
     return prompts
 
 
+CACHE_INDEX = "index.json"
+
+
+class _SegmentCache:
+    """逐句配音片段缓存：任务失败重试时只补没合成过的句子。
+
+    索引里记着每句的译文和说话人，译文改了或换人判定的句子会自动重合成，
+    不会拿上一次的声音糊到新内容上。
+    """
+
+    def __init__(self, root: Optional[Path]):
+        self.root = Path(root) if root else None
+        self.items: dict[str, dict] = {}
+        if not self.root:
+            return
+        self.root.mkdir(parents=True, exist_ok=True)
+        path = self.root / CACHE_INDEX
+        if not path.exists():
+            return
+        try:
+            self.items = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            logger.warning("配音片段索引损坏，重新合成：%s", path)
+
+    def get(self, cue_index: int, text: str, label: int) -> Optional[tuple]:
+        item = self.items.get(str(cue_index))
+        if not item or item.get("text") != text or item.get("label") != label:
+            return None
+        path = self.root / str(item.get("file") or "")
+        if not path.exists():
+            return None
+        return path.read_bytes(), int(item.get("sr") or DEFAULT_SR)
+
+    def put(self, cue_index: int, text: str, label: int, wav_bytes: bytes, sr: int) -> None:
+        if not self.root:
+            return
+        name = f"cue_{cue_index:05d}.wav"
+        try:
+            (self.root / name).write_bytes(wav_bytes)
+            self.items[str(cue_index)] = {"file": name, "text": text, "label": label, "sr": sr}
+            (self.root / CACHE_INDEX).write_text(
+                json.dumps(self.items, ensure_ascii=False), encoding="utf-8"
+            )
+        except Exception:
+            logger.warning("写入配音片段缓存失败：%s", self.root, exc_info=True)
+
+
 def build_dub_audio(
     db,
     media: FileRecord,
@@ -108,6 +156,7 @@ def build_dub_audio(
     *,
     on_progress: Optional[Callable[[str], None]] = None,
     check_cancelled: Optional[Callable[[], None]] = None,
+    cache_dir: Optional[Path] = None,
 ) -> Optional[FileRecord]:
     """生成目标语言配音音轨并入库；没有可合成的句子时返回 (None, [], [])。
 
@@ -132,6 +181,8 @@ def build_dub_audio(
         raise RuntimeError(f"媒体文件不存在：{media.original_filename}")
 
     tts_language = to_tts_name(lang_code)
+    # 逐句合成结果落到工程目录，失败重试时不必从头再合成一遍
+    cache = _SegmentCache(cache_dir)
     with tempfile.TemporaryDirectory(prefix="lesson_dub_") as temp_dir:
         audio, sr = _load_media_audio(media_path, temp_dir)
         if len(audio) == 0:
@@ -170,28 +221,38 @@ def build_dub_audio(
 
         segments = []
         failed = 0
+        reused = 0
         total = len(items)
-        for index, ((_cue_index, cue, text), label) in enumerate(zip(items, labels), start=1):
+        for index, ((cue_index, cue, text), label) in enumerate(zip(items, labels), start=1):
             if callable(check_cancelled):
                 check_cancelled()
-            prompt = prompts.get(label) or next(iter(prompts.values()), None)
-            if prompt is None:
-                raise RuntimeError("没有可用的音色参考")
-            try:
-                wav_bytes, wav_sr = generate_speech_clone(
-                    text=text,
-                    language=tts_language,
-                    voice_clone_prompt=[prompt],
-                )
-            except Exception as exc:  # 单句失败不影响整段
-                failed += 1
-                logger.warning("第 %d 句配音失败（说话人 %d）：%s", index, label, exc)
-                continue
-            segments.append((float(cue["start"]), wav_bytes, wav_sr))
+            start = float(cue["start"])
+            cached = cache.get(cue_index, text, label)
+            if cached:
+                # 上次已经合成过这句（译文和说话人都没变），直接用缓存
+                wav_bytes, wav_sr = cached
+                reused += 1
+            else:
+                prompt = prompts.get(label) or next(iter(prompts.values()), None)
+                if prompt is None:
+                    raise RuntimeError("没有可用的音色参考")
+                try:
+                    wav_bytes, wav_sr = generate_speech_clone(
+                        text=text,
+                        language=tts_language,
+                        voice_clone_prompt=[prompt],
+                    )
+                except Exception as exc:  # 单句失败不影响整段
+                    failed += 1
+                    logger.warning("第 %d 句配音失败（说话人 %d）：%s", index, label, exc)
+                    continue
+                cache.put(cue_index, text, label, wav_bytes, wav_sr)
+            segments.append((start, wav_bytes, wav_sr))
             # 每 5 句报一次进度：581 句的任务不至于刷出几百条执行记录
             if callable(on_progress) and (index % 5 == 0 or index == total):
+                note = f"，沿用上次 {reused} 句" if reused else ""
                 on_progress(
-                    f"语音生成 第 {index}/{total} 句（{len(set(labels))} 位说话人）…"
+                    f"语音生成 第 {index}/{total} 句（{len(set(labels))} 位说话人{note}）…"
                 )
 
         if not segments:
@@ -214,13 +275,14 @@ def build_dub_audio(
                 "kind": "dub",
                 "speakers": len(set(labels)),
                 "failed_segments": failed,
+                "reused_segments": reused,
                 "suspect_count": len(suspects),
                 "suspect_segments": suspects[:10],
             },
         )
         _log(
             f"配音音轨完成：{filename}（{len(segments)}/{total} 句，"
-            f"{len(set(labels))} 位说话人，失败 {failed} 句，"
+            f"沿用上次 {reused} 句，{len(set(labels))} 位说话人，失败 {failed} 句，"
             f"疑似换人/重叠 {len(suspects)} 句）"
         )
         for item in suspects[:10]:

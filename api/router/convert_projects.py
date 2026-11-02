@@ -55,6 +55,18 @@ async def export_project(task_id: str):
     if not project:
         raise HTTPException(status_code=404, detail="没有找到该任务的转换过程记录")
 
+    # 任务失败时工程里只有部分译文，导出的字幕会缺句，先挡住
+    missing = sum(
+        1
+        for item in project.get("media", [])
+        for row in item.get("cues", [])
+        if not (row.get("translated") or "").strip()
+    )
+    if missing:
+        raise HTTPException(
+            status_code=400, detail=f"还有 {missing} 句没翻译完，等任务跑完再导出"
+        )
+
     db = get_db()
     lesson = db.get_course_lesson(project.get("lesson_id", ""))
     if not lesson:
