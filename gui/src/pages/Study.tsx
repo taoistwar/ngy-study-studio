@@ -52,6 +52,7 @@ export default function Study() {
   const resumeRef = useRef<{ time: number; playing: boolean } | null>(null);
 
   const permissions = useAuthStore((s) => s.user?.permissions ?? []);
+  const currentUserId = useAuthStore((s) => s.user?.id);
   const defaultLanguage = useAuthStore((s) => s.user?.default_language ?? "zh");
   const can = (permission: string) => permissions.includes(permission);
   const canAsk = can("ask");
@@ -355,7 +356,8 @@ export default function Study() {
     if (!lessonId) return;
     Modal.confirm({
       title: item.category === "qa" ? t("study.deleteQa") : t("study.deleteInterpretation"),
-      content: t("study.deleteConfirm"),
+      content:
+        item.category === "qa" ? t("study.deleteQaConfirm") : t("study.deleteConfirm"),
       okText: t("common.delete"),
       okType: "danger",
       cancelText: t("common.cancel"),
@@ -632,7 +634,14 @@ export default function Study() {
             {qaItems.length === 0 ? (
               <EmptyHint text={t("study.noQa")} />
             ) : (
-              qaItems.map((entry) => <QaBlock key={entry.id} item={entry} />)
+              qaItems.map((entry) => (
+                <QaBlock
+                  key={entry.id}
+                  item={entry}
+                  canDelete={canEdit || (canAsk && entry.user_id === currentUserId)}
+                  onDelete={handleDeleteItem}
+                />
+              ))
             )}
           </div>
         </Card>

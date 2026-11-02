@@ -190,6 +190,7 @@ const ru: Messages = {
   "study.deleteInterpretation": "Удалить разбор",
   "study.deleteQa": "Удалить вопрос",
   "study.deleteConfirm": "Удалить эту запись?",
+  "study.deleteQaConfirm": "Удаление вопроса также удалит ответ. Продолжить?",
   "study.askFailed": "Не удалось задать вопрос",
   "study.interpretFailed": "Не удалось выполнить разбор",
   "study.needModel": "Сначала выберите провайдера и модель",

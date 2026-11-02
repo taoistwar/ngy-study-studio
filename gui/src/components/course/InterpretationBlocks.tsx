@@ -137,8 +137,16 @@ export function InterpretationBlock({
   );
 }
 
-/** 用户提问卡片：绿色标识，问 / 答分开显示 */
-export function QaBlock({ item }: { item: InterpretationItem }) {
+/** 用户提问卡片：绿色标识，问 / 答分开显示；本人提问可删除（回答随之删除） */
+export function QaBlock({
+  item,
+  canDelete,
+  onDelete,
+}: {
+  item: InterpretationItem;
+  canDelete?: boolean;
+  onDelete?: (item: InterpretationItem) => void;
+}) {
   const { t } = useI18n();
   const { markdown } = parseInterpretation(item.answer);
   return (
@@ -147,9 +155,22 @@ export function QaBlock({ item }: { item: InterpretationItem }) {
         <Tag color="green" className="!mr-0">
           {t("blocks.qa")}
         </Tag>
-        <Text type="secondary" className="text-xs">
-          {new Date(item.created_at).toLocaleString()}
-        </Text>
+        <Space size="small">
+          <Text type="secondary" className="text-xs">
+            {new Date(item.created_at).toLocaleString()}
+          </Text>
+          {canDelete && onDelete && (
+            <Button
+              type="link"
+              size="small"
+              danger
+              icon={<DeleteOutlined />}
+              onClick={() => onDelete(item)}
+            >
+              {t("common.delete")}
+            </Button>
+          )}
+        </Space>
       </div>
       <div className="flex gap-2">
         <Text type="secondary" className="flex-shrink-0">

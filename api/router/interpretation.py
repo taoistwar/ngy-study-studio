@@ -11,7 +11,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
-from api.auth import require_permission
+from api.auth import has_permission, require_permission
 from api.db.accounts import UserRecord
 from api.db.file_manager import get_db
 from api.interpretation import (
@@ -120,11 +120,23 @@ async def update_interpretation_item(
 async def delete_interpretation_item(
     lesson_id: str,
     item_id: str,
-    _: UserRecord = Depends(require_permission("edit")),
+    user: UserRecord = Depends(require_permission("ask")),
 ):
-    """Delete one item (普通用户/高级用户不可用)."""
+    """Delete one item.
+
+    系统管理员及以上（有 ``edit``）可删任意条目；高级用户只能删自己提的问答，
+    问题与回答同属一条记录，删掉即一起删除。
+    """
     db = get_db()
     _load_lesson(db, lesson_id)
+    item = db.get_interpretation_item(lesson_id, item_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="解读项不存在")
+    if not has_permission(user.role, "edit"):
+        if item.category != "qa":
+            raise HTTPException(status_code=403, detail="只能删除自己的提问")
+        if not item.user_id or item.user_id != user.id:
+            raise HTTPException(status_code=403, detail="只能删除自己的提问")
     if not db.delete_interpretation_item(lesson_id, item_id):
         raise HTTPException(status_code=404, detail="解读项不存在")
     return {"ok": True}

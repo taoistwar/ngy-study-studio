@@ -190,6 +190,7 @@ const en: Messages = {
   "study.deleteInterpretation": "Delete interpretation",
   "study.deleteQa": "Delete question",
   "study.deleteConfirm": "Delete this item?",
+  "study.deleteQaConfirm": "Deleting the question also removes its answer. Continue?",
   "study.askFailed": "Failed to ask",
   "study.interpretFailed": "Interpretation failed",
   "study.needModel": "Select a provider and a model first",

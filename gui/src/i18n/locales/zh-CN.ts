@@ -197,6 +197,7 @@ const zhCN: Messages = {
   "study.deleteInterpretation": "删除解读",
   "study.deleteQa": "删除提问",
   "study.deleteConfirm": "确定要删除这一条吗？",
+  "study.deleteQaConfirm": "删除提问会同时删除对应的回答，确定继续吗？",
   "study.askFailed": "提问失败",
   "study.interpretFailed": "解读失败",
   "study.needModel": "请先选择大模型和模型",

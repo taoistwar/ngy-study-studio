@@ -190,6 +190,7 @@ const ja: Messages = {
   "study.deleteInterpretation": "解説を削除",
   "study.deleteQa": "質問を削除",
   "study.deleteConfirm": "この項目を削除しますか？",
+  "study.deleteQaConfirm": "質問を削除すると回答も削除されます。続行しますか？",
   "study.askFailed": "質問に失敗しました",
   "study.interpretFailed": "解説に失敗しました",
   "study.needModel": "先にプロバイダーとモデルを選択してください",

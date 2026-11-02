@@ -190,6 +190,7 @@ const zhTW: Messages = {
   "study.deleteInterpretation": "刪除解讀",
   "study.deleteQa": "刪除提問",
   "study.deleteConfirm": "確定要刪除這一筆嗎？",
+  "study.deleteQaConfirm": "刪除提問會同時刪除對應的回答，確定繼續嗎？",
   "study.askFailed": "提問失敗",
   "study.interpretFailed": "解讀失敗",
   "study.needModel": "請先選擇大模型與模型",

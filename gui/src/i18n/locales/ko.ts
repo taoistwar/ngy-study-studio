@@ -190,6 +190,7 @@ const ko: Messages = {
   "study.deleteInterpretation": "해설 삭제",
   "study.deleteQa": "질문 삭제",
   "study.deleteConfirm": "이 항목을 삭제할까요?",
+  "study.deleteQaConfirm": "질문을 삭제하면 해당 답변도 함께 삭제됩니다. 계속할까요?",
   "study.askFailed": "질문에 실패했습니다",
   "study.interpretFailed": "해설에 실패했습니다",
   "study.needModel": "먼저 제공자와 모델을 선택하세요",

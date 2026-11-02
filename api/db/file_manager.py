@@ -3255,6 +3255,21 @@ class DatabaseManager(AccountsMixin, PromptTemplatesMixin):
             user_id=user_id,
         )
 
+    def get_interpretation_item(
+        self, lesson_id: str, item_id: str
+    ) -> Optional[InterpretationItemRecord]:
+        """Load one item of a lesson; None when it does not exist."""
+        conn = self._get_conn()
+        try:
+            row = conn.execute(
+                f"""SELECT {self._INTERPRETATION_COLUMNS}
+                   FROM interpretation_items WHERE id = ? AND lesson_id = ?""",
+                (item_id, lesson_id),
+            ).fetchone()
+        finally:
+            conn.close()
+        return self._row_to_interpretation_item(row) if row else None
+
     def list_interpretation_items(
         self, lesson_id: str, language: Optional[str] = None
     ) -> List[InterpretationItemRecord]:
