@@ -219,6 +219,19 @@ def build_dub_audio(
                 f"正在合成配音（{len(items)} 句，{len(set(labels))} 位说话人）…"
             )
 
+        # 每句只在自己那一格里出声：最迟在下一句开始前结束。
+        # 长句（偶发的超长生成）若不裁，会叠到下一句上，末尾还会把音轨拖到视频之后。
+        media_duration = float(getattr(media, "duration", 0.0) or 0.0)
+        slots: List[tuple] = []
+        for pos, (_cue_index, cue, _text) in enumerate(items):
+            start = float(cue["start"])
+            end = float(cue["end"] or start)
+            if pos + 1 < len(items):
+                end = max(end, float(items[pos + 1][1]["start"]))
+            if media_duration > start:
+                end = min(end, media_duration)
+            slots.append((start, max(end, start)))
+
         segments = []
         failed = 0
         reused = 0
@@ -247,7 +260,7 @@ def build_dub_audio(
                     logger.warning("第 %d 句配音失败（说话人 %d）：%s", index, label, exc)
                     continue
                 cache.put(cue_index, text, label, wav_bytes, wav_sr)
-            segments.append((start, wav_bytes, wav_sr))
+            segments.append((start, slots[index - 1][1], wav_bytes, wav_sr))
             # 每 5 句报一次进度：581 句的任务不至于刷出几百条执行记录
             if callable(on_progress) and (index % 5 == 0 or index == total):
                 note = f"，沿用上次 {reused} 句" if reused else ""
