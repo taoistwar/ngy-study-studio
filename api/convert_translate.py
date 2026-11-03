@@ -143,11 +143,51 @@ def translate_cues(
         )
         for j in range(len(batch)):
             translated[start + j] = (out[j] if j < len(out) else "").strip()
+        _fill_missing_lines(
+            provider,
+            model_id,
+            lang_code,
+            batch,
+            translated,
+            start,
+            check_cancelled,
+            limit_backoff,
+        )
         if callable(on_batch):
             on_batch(
                 batch_no, start, translated[start : start + len(batch)], total, total_batches
             )
     return translated
+
+
+def _fill_missing_lines(
+    provider,
+    model_id: str,
+    lang_code: str,
+    batch: List[dict],
+    translated: List[str],
+    start: int,
+    check_cancelled,
+    limit_backoff: Optional[RateLimitBackoff],
+) -> None:
+    """模型偶尔少返回末尾几行，单独把这几句再请求一次（最多一次，避免无谓消耗）。
+
+    整批都为空时不补，交给 ``_translate_batch`` 的拆批逻辑处理。
+    """
+    missing = [j for j in range(len(batch)) if not (translated[start + j] or "").strip()]
+    if not missing or len(missing) >= len(batch):
+        return
+    out = _translate_batch(
+        provider,
+        model_id,
+        lang_code,
+        [batch[j]["text"] for j in missing],
+        check_cancelled,
+        limit_backoff,
+    )
+    for j, text in zip(missing, out):
+        if (text or "").strip():
+            translated[start + j] = text.strip()
 
 
 def _translate_batch(
