@@ -128,6 +128,44 @@ class TtsVoicesMixin:
             created_at=now,
         )
 
+    def update_tts_voice(
+        self,
+        voice_id: str,
+        name: Optional[str] = None,
+        ref_audio_file_id: Optional[str] = None,
+        ref_text: Optional[str] = None,
+        instruct: Optional[str] = None,
+    ) -> bool:
+        """Update a cloned/designed voice. Only provided (not None) fields are updated."""
+        updates = []
+        params: List[Optional[str]] = []
+        if name is not None:
+            updates.append("name = ?")
+            params.append(name.strip())
+        if ref_audio_file_id is not None:
+            updates.append("ref_audio_file_id = ?")
+            params.append(ref_audio_file_id)
+        if ref_text is not None:
+            updates.append("ref_text = ?")
+            params.append(ref_text.strip())
+        if instruct is not None:
+            updates.append("instruct = ?")
+            params.append(instruct.strip())
+        if not updates:
+            return True
+
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        params.append(voice_id)
+        cursor.execute(
+            f"UPDATE tts_voices SET {', '.join(updates)} WHERE id = ?",
+            params,
+        )
+        updated = cursor.rowcount > 0
+        conn.commit()
+        conn.close()
+        return updated
+
     def delete_tts_voice(self, voice_id: str) -> bool:
         """Delete a TTS voice. Only cloned or designed voices can be deleted. Returns True if deleted."""
         conn = self._get_conn()

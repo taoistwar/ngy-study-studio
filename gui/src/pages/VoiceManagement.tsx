@@ -15,6 +15,7 @@ import {
 import {
   PlusOutlined,
   DeleteOutlined,
+  EditOutlined,
   BulbOutlined,
   MoreOutlined,
   SoundOutlined,
@@ -29,7 +30,9 @@ import {
   type TTSPreviewText,
   type TTSPreviewStatusItem,
 } from "@/services/api";
-import VoiceEditorModal from "@/components/tts/voice/VoiceEditorModal";
+import VoiceEditorModal, {
+  type VoiceEditorMode,
+} from "@/components/tts/voice/VoiceEditorModal";
 
 const { Title, Paragraph } = Typography;
 
@@ -52,9 +55,11 @@ export default function VoiceManagement() {
   const [error, setError] = useState<string>("");
   const [deleteVoiceLoading, setDeleteVoiceLoading] = useState<string | null>(null);
 
-  // 添加音色弹窗
+  // 新增/编辑音色弹窗
   const [editorOpen, setEditorOpen] = useState(false);
+  const [editorMode, setEditorMode] = useState<VoiceEditorMode>("create");
   const [editorVoiceType, setEditorVoiceType] = useState<VoiceKind>("cloned");
+  const [editorVoice, setEditorVoice] = useState<TTSVoice | null>(null);
 
   const [voiceSearch, setVoiceSearch] = useState("");
   const [generateVoicePreviewLoading, setGenerateVoicePreviewLoading] = useState<string | null>(null);
@@ -104,13 +109,16 @@ export default function VoiceManagement() {
     loadVoices();
   }, []);
 
-  const openVoiceEditor = (voiceType: VoiceKind) => {
+  const openVoiceEditor = (mode: VoiceEditorMode, voiceType: VoiceKind, voice: TTSVoice | null = null) => {
+    setEditorMode(mode);
     setEditorVoiceType(voiceType);
+    setEditorVoice(voice);
     setEditorOpen(true);
   };
 
   const closeVoiceEditor = () => {
     setEditorOpen(false);
+    setEditorVoice(null);
   };
 
   const handleDeleteVoice = async (id: string) => {
@@ -272,8 +280,9 @@ export default function VoiceManagement() {
       width: 240,
       render: (_, record: TTSVoice) => {
         if (record.type === "builtin") {
-          return <span className="text-gray-400 text-sm">不可删除</span>;
+          return <span className="text-gray-400 text-sm">内置音色不可编辑</span>;
         }
+        const voiceKind: VoiceKind = record.type === "designed" ? "designed" : "cloned";
         const moreItems: MenuProps["items"] = [
           {
             key: "batch-preview",
@@ -292,6 +301,14 @@ export default function VoiceManagement() {
         ];
         return (
           <span className="flex items-center gap-1">
+            <Button
+              type="text"
+              size="small"
+              icon={<EditOutlined />}
+              onClick={() => openVoiceEditor("edit", voiceKind, record)}
+            >
+              编辑
+            </Button>
             <Button
               type="text"
               danger
@@ -322,7 +339,8 @@ export default function VoiceManagement() {
     <div className="max-w-4xl mx-auto">
       <Title level={3}>音色管理</Title>
       <Paragraph className="text-gray-500">
-        管理 TTS 可用音色：内置音色不可修改；可通过语音设计或参考音频克隆添加音色，未被使用过的设计/克隆音色可删除。
+        管理 TTS 可用音色：内置音色不可修改；可通过语音设计或参考音频克隆添加音色，
+        克隆/设计音色支持编辑与删除，删除仅音色未被使用过时可用。
       </Paragraph>
 
       {error && (
@@ -341,14 +359,14 @@ export default function VoiceManagement() {
           <Button
             type="primary"
             icon={<BulbOutlined />}
-            onClick={() => openVoiceEditor("designed")}
+            onClick={() => openVoiceEditor("create", "designed")}
           >
             添加设计音色
           </Button>
           <Button
             type="primary"
             icon={<PlusOutlined />}
-            onClick={() => openVoiceEditor("cloned")}
+            onClick={() => openVoiceEditor("create", "cloned")}
           >
             添加克隆音色
           </Button>
@@ -392,10 +410,12 @@ export default function VoiceManagement() {
         />
       </Card>
 
-      {/* 添加音色 */}
+      {/* 新增/编辑音色 */}
       <VoiceEditorModal
         open={editorOpen}
+        mode={editorMode}
         voiceType={editorVoiceType}
+        voice={editorVoice}
         onCancel={closeVoiceEditor}
         onSaved={() => {
           closeVoiceEditor();

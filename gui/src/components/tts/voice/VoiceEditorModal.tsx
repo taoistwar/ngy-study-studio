@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Alert, Button, Input, Modal, Radio, Spin, Table, Typography } from "antd";
 import { EditOutlined, FileOutlined, FolderOutlined } from "@ant-design/icons";
-import { historyApi, ttsApi } from "@/services/api";
+import { fileApi, historyApi, ttsApi, type TTSVoice } from "@/services/api";
 import type { ASRHistory, FileRecord } from "@/types";
 import RefAudioPickerModal, { type RefSourceType } from "./RefAudioPickerModal";
 import { formatDateTime, formatDuration, formatSize } from "./format";
@@ -9,22 +9,30 @@ import { formatDateTime, formatDuration, formatSize } from "./format";
 const { Text } = Typography;
 const { TextArea } = Input;
 
+export type VoiceEditorMode = "create" | "edit";
+
 interface VoiceEditorModalProps {
   open: boolean;
+  mode: VoiceEditorMode;
   /** cloned：参考音频 + 参考文本；designed：语音描述 */
   voiceType: "cloned" | "designed";
+  /** 编辑时传入被编辑的音色 */
+  voice?: TTSVoice | null;
   onCancel: () => void;
-  /** 添加成功回调：调用方负责关闭弹窗并刷新列表 */
+  /** 保存成功回调：调用方负责关闭弹窗并刷新列表 */
   onSaved: () => void;
 }
 
-/** 添加音色的弹窗，克隆与设计两种音色共用。 */
+/** 新增/编辑音色的弹窗，克隆与设计两种音色共用。 */
 export default function VoiceEditorModal({
   open,
+  mode,
   voiceType,
+  voice,
   onCancel,
   onSaved,
 }: VoiceEditorModalProps) {
+  const isEdit = mode === "edit" && !!voice;
   const isClone = voiceType === "cloned";
 
   const [name, setName] = useState("");
@@ -41,13 +49,28 @@ export default function VoiceEditorModal({
   useEffect(() => {
     if (!open) return;
     setError("");
-    setName("");
-    setInstruct("");
-    setRefText("");
+    setName(voice?.name ?? "");
+    setInstruct(voice?.instruct ?? "");
+    setRefText(voice?.ref_text ?? "");
     setRefFile(null);
     setSourceType("original");
     setPickerOpen(false);
-  }, [open]);
+  }, [open, voice]);
+
+  // 编辑克隆音色时，把已保存的参考音频还原成文件信息展示
+  useEffect(() => {
+    if (!open || !voice?.ref_audio_file_id) return;
+    let cancelled = false;
+    fileApi
+      .get(voice.ref_audio_file_id)
+      .then((record) => {
+        if (!cancelled) setRefFile(record);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [open, voice]);
 
   useEffect(() => {
     if (!open || !refFile) {
@@ -78,7 +101,8 @@ export default function VoiceEditorModal({
       setError("请输入音色名称");
       return;
     }
-    if (voiceType === "cloned" && !refFile) {
+    // 编辑时允许不改参考音频（后端保留原值）
+    if (voiceType === "cloned" && !refFile && !isEdit) {
       setError("请选择参考音频文件");
       return;
     }
@@ -90,7 +114,14 @@ export default function VoiceEditorModal({
     setError("");
     setSaving(true);
     try {
-      if (voiceType === "cloned" && refFile) {
+      if (isEdit && voice) {
+        await ttsApi.updateVoice(
+          voice.id,
+          voiceType === "cloned"
+            ? { name: trimmedName, ref_audio_file_id: refFile?.id, ref_text: refText.trim() }
+            : { name: trimmedName, instruct: instruct.trim() }
+        );
+      } else if (voiceType === "cloned" && refFile) {
         await ttsApi.cloneVoice({
           name: trimmedName,
           ref_audio_file_id: refFile.id,
@@ -101,22 +132,23 @@ export default function VoiceEditorModal({
       }
       onSaved();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "添加音色失败");
+      setError(err instanceof Error ? err.message : isEdit ? "保存失败" : "添加音色失败");
     } finally {
       setSaving(false);
     }
   };
 
-  const canSubmit = isClone ? !!name.trim() && !!refFile : !!name.trim() && !!instruct.trim();
+  const title = `${isEdit ? "编辑" : "添加"}${isClone ? "克隆" : "设计"}音色`;
+  const canSubmit = isClone ? !!name.trim() && (isEdit || !!refFile) : !!name.trim() && !!instruct.trim();
 
   return (
     <>
       <Modal
-        title={`添加${isClone ? "克隆" : "设计"}音色`}
+        title={title}
         open={open}
         onCancel={onCancel}
         onOk={handleSave}
-        okText="添加"
+        okText={isEdit ? "保存" : "添加"}
         cancelText="取消"
         width={isClone ? 720 : 560}
         confirmLoading={saving}
@@ -168,6 +200,11 @@ export default function VoiceEditorModal({
                     <span className="text-gray-500 ml-2">
                       时长 {formatDuration(refFile.duration)} · 大小 {formatSize(refFile.file_size)}
                     </span>
+                  </div>
+                )}
+                {isEdit && (
+                  <div className="text-gray-500 text-xs mt-2">
+                    修改参考音频只影响之后生成的音频，已生成的音频不会被改写。
                   </div>
                 )}
               </div>

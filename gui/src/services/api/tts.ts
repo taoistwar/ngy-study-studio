@@ -156,6 +156,20 @@ export const ttsApi = {
     return response.data;
   },
 
+  // 编辑克隆/设计音色：克隆改名称/参考音频/参考文本，设计改名称/语音描述
+  updateVoice: async (
+    voiceId: string,
+    params: {
+      name?: string;
+      ref_audio_file_id?: string;
+      ref_text?: string;
+      instruct?: string;
+    }
+  ): Promise<TTSVoice> => {
+    const response = await api.put(`/tts/voices/${voiceId}`, params);
+    return response.data;
+  },
+
   deleteVoice: async (voiceId: string): Promise<void> => {
     await api.delete(`/tts/voices/${voiceId}`);
   },
