@@ -108,6 +108,10 @@ def apply_speed_to_wav(wav_bytes: bytes, speed: float) -> bytes:
 # 因此统一按 TTS_CHUNK_MAX_CHARS 字左右切成小段，逐段合成后再首尾拼成一条音频。
 TTS_CHUNK_MAX_CHARS = 100
 
+# 单段生成的 token 上限：12Hz 码率下 1024 token ≈ 85 秒音频，远大于 100 字所需的量，
+# 既不会截断正常语句，又能挡住复读式无限生成（实测有句子卡 20 分钟）。
+_TTS_MAX_NEW_TOKENS = 1024
+
 # max_chars 是目标值而不是硬上限：句子完整性优先。为了让一句话（或一个从句）不被拦腰断到下一段，
 # 允许超到 SOFT_RATIO；过短的尾巴（一个词、半句话）宁可并回上一段，也不单独成段。
 _TTS_CHUNK_SOFT_RATIO = 1.25
@@ -453,6 +457,9 @@ _DEFAULT_CLONE_GENERATE: dict[str, Any] = {
     "top_p": 0.95,
     "do_sample": True,
     "repetition_penalty": 1.05,
+    # 兜底上限：一段 100 字的分段按 12Hz 码率通常只要几百 token，
+    # 偶发的复读式生成会一直输出到默认上限，一句就卡十几分钟。
+    "max_new_tokens": _TTS_MAX_NEW_TOKENS,
 }
 
 
