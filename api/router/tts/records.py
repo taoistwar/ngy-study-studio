@@ -535,6 +535,49 @@ async def regenerate_synthesis_segment(record_id: str, index: int):
     return _refresh_record_summary(record_id) or record
 
 
+@router.delete("/records/{record_id}/segments/{index}")
+async def delete_synthesis_segment(record_id: str, index: int):
+    """删除某一段：后续片段重新编号，旧的整段音频作废，需手工重新拼接。"""
+    db = get_db()
+    record = db.get_tts_synthesis_record(record_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="合成记录不存在")
+    segments = list(record["segments"])
+    if not 0 <= index < len(segments):
+        raise HTTPException(status_code=400, detail="片段序号超出范围")
+    if len(segments) <= 1:
+        raise HTTPException(status_code=400, detail="至少保留一个片段，如不需要请删除整条合成记录")
+
+    unit = _segment_unit(record)
+    segment = segments[index]
+    if segment.get("status") == "processing":
+        raise HTTPException(status_code=409, detail=f"第 {index + 1} {unit}正在合成，请稍后再试")
+    # 该段若还排着任务，先取消，避免删完后旧任务又写回一个错位片段
+    task_id = segment.get("task_id")
+    if task_id:
+        task = db.get_offline_task(task_id)
+        if task and task["status"] == "pending":
+            db.cancel_offline_task(task_id)
+
+    remaining = [seg for position, seg in enumerate(segments) if position != index]
+    for position, seg in enumerate(remaining):
+        seg["index"] = position
+    # 输入文本同步去掉这一段的文字，复制/下载文本才与片段列表一致
+    separator = "\n" if _is_dub_record(record) else "\n\n"
+    text = separator.join(seg.get("text") or "" for seg in remaining)
+    db.update_tts_synthesis_record(
+        record_id,
+        segments=remaining,
+        text=text,
+        result_file_id=None,
+        status="pending",
+        message=f"已删除第 {index + 1} {unit}，请重新生成整段音频",
+        error=None,
+    )
+    wake_worker()
+    return _refresh_record_summary(record_id) or record
+
+
 @router.post("/records/{record_id}/compose")
 async def compose_synthesis_record(record_id: str):
     """手工把记录里所有片段拼成整段音频（纯 CPU，不占 GPU）。"""

@@ -192,6 +192,16 @@ export const ttsRecordApi = {
     }
   },
 
+  /** 删除某一段：后续片段重新编号，整段音频需手工重新生成 */
+  deleteSegment: async (recordId: string, index: number): Promise<TtsSynthesisRecordDetail> => {
+    try {
+      const response = await api.delete(`/tts/records/${recordId}/segments/${index}`);
+      return response.data;
+    } catch (error) {
+      return handleApiError(error);
+    }
+  },
+
   /** 手工把各段拼成整段音频 */
   compose: async (recordId: string): Promise<TtsSynthesisRecordDetail> => {
     try {

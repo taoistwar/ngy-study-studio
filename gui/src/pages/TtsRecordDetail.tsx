@@ -289,7 +289,7 @@ export default function TtsRecordDetail() {
     {
       title: "操作",
       key: "actions",
-      width: 180,
+      width: 230,
       render: (_value, segment) => (
         <Space size={4} wrap>
           <Button
@@ -319,6 +319,31 @@ export default function TtsRecordDetail() {
           >
             重做
           </Button>
+          <Popconfirm
+            title={`删除第 ${segment.index + 1} ${unit}？`}
+            description="删除后需要重新生成整段音频"
+            okText="删除"
+            cancelText="取消"
+            okButtonProps={{ danger: true }}
+            onConfirm={() =>
+              runAction(
+                `delete-segment-${segment.index}`,
+                () => ttsRecordApi.deleteSegment(record.id, segment.index),
+                `第 ${segment.index + 1} ${unit}已删除，请重新生成整段音频`
+              )
+            }
+          >
+            <Button
+              size="small"
+              type="link"
+              danger
+              icon={<DeleteOutlined />}
+              loading={actionKey === `delete-segment-${segment.index}`}
+              disabled={segment.status === "processing" || record.segments.length <= 1}
+            >
+              删除
+            </Button>
+          </Popconfirm>
         </Space>
       ),
     },
