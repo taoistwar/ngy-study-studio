@@ -1,0 +1,160 @@
+"""字幕/歌词内容读取与整句翻译。"""
+
+import json
+import tempfile
+from pathlib import Path
+from typing import List
+
+from fastapi import APIRouter, HTTPException
+
+from api.db.file_manager import get_db
+from api.llm import translate
+from api.utils.subtitle_parser import parse_lrc, parse_srt
+
+from .models import TranslateRequest
+
+router = APIRouter()
+
+
+def _load_lyrics_or_subtitle_content(db, file_id: str):
+    """Load file and parse to lines. Raises HTTPException if not lyrics/subtitles."""
+    file = db.get_file(file_id)
+    if not file:
+        raise HTTPException(status_code=404, detail="文件不存在")
+    if file.file_type not in ("lyrics", "subtitles"):
+        raise HTTPException(status_code=400, detail="仅支持歌词(lyrics)或字幕(subtitles)类型文件")
+    path = db.get_full_file_path(file.file_path)
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="文件内容不存在")
+    content = path.read_text(encoding="utf-8", errors="replace")
+    if not content:
+        return file, [], "lrc", content
+    ext = (path.suffix or "").lower()
+    is_srt = ext == ".srt"
+    parsed = parse_srt(content) if is_srt else parse_lrc(content)
+    lines = [{"time": p["time"], "text": p["text"]} for p in parsed]
+    fmt = "srt" if is_srt else "lrc"
+    return file, lines, fmt, content
+
+
+# 翻译提示词与切批规则在 api/llm/translate.py，与课节语言版本共用
+
+
+def _write_lrc_from_lines(lines: List[dict], output_path: Path) -> None:
+    """Write LRC file from list of {time, text}."""
+    with open(output_path, "w", encoding="utf-8") as f:
+        for seg in lines:
+            t = seg["time"]
+            minutes = int(t // 60)
+            secs = t % 60
+            ts = f"{minutes:02d}:{secs:05.2f}"
+            text = (seg.get("text") or "").strip()
+            f.write(f"[{ts}]{text}\n")
+
+
+def _write_srt_from_lines(lines: List[dict], output_path: Path) -> None:
+    """Write SRT from list of {time, text}. Use time as start, next time - 0.001 as end."""
+
+    def fmt_ts(seconds: float) -> str:
+        h = int(seconds // 3600)
+        m = int((seconds % 3600) // 60)
+        s = int(seconds % 60)
+        ms = int((seconds % 1) * 1000)
+        return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+    with open(output_path, "w", encoding="utf-8") as f:
+        for idx, seg in enumerate(lines):
+            start = seg["time"]
+            if idx + 1 < len(lines):
+                end = max(start + 0.01, lines[idx + 1]["time"] - 0.001)
+            else:
+                end = start + 5.0
+            text = (seg.get("text") or "").strip()
+            f.write(f"{idx + 1}\n")
+            f.write(f"{fmt_ts(start)} --> {fmt_ts(end)}\n")
+            f.write(f"{text}\n\n")
+
+
+@router.get("/{file_id}/content")
+async def get_file_content(file_id: str):
+    """Get parsed content for lyrics/subtitles file. Returns content, lines, format."""
+    db = get_db()
+    file, lines, fmt, content = _load_lyrics_or_subtitle_content(db, file_id)
+    return {"content": content, "lines": lines, "format": fmt}
+
+
+@router.post("/{file_id}/translate")
+async def translate_file(file_id: str, req: TranslateRequest):
+    """Translate lyrics/subtitles to target languages using LLM. Returns new file ids and names."""
+    db = get_db()
+    file, lines, fmt, _ = _load_lyrics_or_subtitle_content(db, file_id)
+    if not lines:
+        raise HTTPException(status_code=400, detail="文件无有效句子")
+
+    provider = db.get_llm_provider(req.provider_id)
+    if not provider:
+        raise HTTPException(status_code=404, detail="大模型提供方不存在")
+    models = []
+    try:
+        models = json.loads(provider.models_json) if provider.models_json else []
+    except Exception:
+        pass
+    model_obj = next((m for m in models if m.get("id") == req.model_id), None)
+    if not model_obj:
+        raise HTTPException(status_code=400, detail="未找到指定模型")
+
+    if not req.target_languages:
+        raise HTTPException(status_code=400, detail="请至少选择一种目标语言")
+
+    for lang in req.target_languages:
+        if lang == req.source_language:
+            raise HTTPException(
+                status_code=400,
+                detail="目标语言不能与源语言相同，请更换目标语言或源语言",
+            )
+
+    stem = Path(file.original_filename).stem
+    ext = ".lrc" if fmt == "lrc" else ".srt"
+    folder_id = getattr(file, "folder_id", None)
+    created = []
+
+    def _save(generated_lines: List[dict], filename: str) -> None:
+        """写临时文件再入库，避免直接覆盖存储目录里的同名文件。"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            out_path = Path(temp_dir) / filename
+            if fmt == "lrc":
+                _write_lrc_from_lines(generated_lines, out_path)
+            else:
+                _write_srt_from_lines(generated_lines, out_path)
+            record = db.add_file(
+                source_path=str(out_path),
+                original_filename=filename,
+                file_type=file.file_type,
+                file_category="convert",
+                folder_id=folder_id,
+            )
+        created.append({"id": record.id, "original_filename": record.original_filename})
+
+    for lang in req.target_languages:
+        lines_target_only = []
+        lines_bilingual = []  # 仅当 req.bilingual 时使用
+        # 一批字幕一次请求：按句数 + 字数切批，句数多时请求次数成倍减少
+        for _start, batch in translate.plan_batches(lines):
+            line_texts = [b["text"] for b in batch]
+            out_texts = translate.translate_lines(provider, req.model_id, lang, line_texts)
+            for j, orig in enumerate(batch):
+                trans = out_texts[j] if j < len(out_texts) else ""
+                lines_target_only.append({"time": orig["time"], "text": trans})
+                if req.bilingual:
+                    src = orig.get("text") or ""
+                    line_text = f"{src} / {trans}" if (src and trans) else (trans or src)
+                    lines_bilingual.append({"time": orig["time"], "text": line_text})
+
+        # 1) 仅目标语言
+        _save(lines_target_only, f"{stem}_{lang}{ext}")
+
+        # 2) 双语（源 + 目标），仅当勾选双语时
+        if req.bilingual:
+            _save(lines_bilingual, f"{stem}_{lang}_bilingual{ext}")
+
+    return {"files": created}
