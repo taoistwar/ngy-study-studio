@@ -53,14 +53,15 @@ def translate_lines(
 ) -> List[str]:
     """Translate a batch of subtitle/lyrics lines, padded/truncated to input length.
 
-    输入输出都带四位序号，译文按序号回填：模型少返回几行（尤其在中间漏行）时，
-    只会留下空句交给调用方补翻，不会把后面的译文错配到前面的句子上。
+    输出要求带「序号 + 原文 + 译文」，并校验原文列与输入逐字一致：
+    模型漏行、并句或重新编号时，对不上的行直接留空交给调用方补翻，
+    而不是把后面的译文错配到前面的句子上。
     """
     lang_label = prompt_name(lang_code)
     input_block = "\n".join(f"{i + 1:04d}\t{text}" for i, text in enumerate(line_texts))
     user_content = f"""你是一名专业翻译。将以下歌词/字幕句子翻译成{lang_label}。
-要求：输入每行以四位序号开头，输出也必须逐行带回同样的序号，格式为「0001\\t译文」；
-序号与输入一一对应、顺序不变，不要合并或增删行，不要输出时间戳或任何解释。
+要求：每行输出三段，用制表符分隔——四位序号、原文、译文，例如「0001\\t所以你看，\\tSo you see,」。
+原文列必须原样照抄输入，不要改写；序号与输入一一对应，不要合并或增删行，不要输出时间戳或任何解释。
 
 输入（每行一句）：
 {input_block}"""
@@ -76,6 +77,9 @@ def translate_lines(
     # 去除大模型可能返回的 <think>...</think> 块
     result = re.sub(r"<think>.*?</think>", "", result, flags=re.DOTALL)
     out_lines = [s.strip() for s in result.strip().split("\n") if s.strip()]
+    aligned = _parse_aligned_lines(out_lines, line_texts)
+    if aligned:
+        return [aligned.get(i + 1, "") for i in range(len(line_texts))]
     numbered = _parse_numbered_lines(out_lines, len(line_texts))
     if numbered:
         return [numbered.get(i + 1, "") for i in range(len(line_texts))]
@@ -83,6 +87,23 @@ def translate_lines(
     while len(out_lines) < len(line_texts):
         out_lines.append("")
     return out_lines[: len(line_texts)]
+
+
+def _parse_aligned_lines(out_lines: List[str], line_texts: List[str]) -> dict:
+    """解析「序号\\t原文\\t译文」，只保留原文与输入逐字一致的行（防止并句/重编号错配）。"""
+    aligned = {}
+    for raw in out_lines:
+        parts = raw.split("\t")
+        if len(parts) < 3 or not re.match(r"^\d{4}$", parts[0].strip()):
+            continue
+        index = int(parts[0])
+        if not 1 <= index <= len(line_texts):
+            continue
+        if parts[1].strip() != (line_texts[index - 1] or "").strip():
+            # 原文对不上：这行不可信，留空让调用方补翻
+            continue
+        aligned[index] = "\t".join(parts[2:]).strip()
+    return aligned
 
 
 def _parse_numbered_lines(out_lines: List[str], expected: int) -> dict:
