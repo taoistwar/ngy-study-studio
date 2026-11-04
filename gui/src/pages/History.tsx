@@ -9,7 +9,6 @@ import {
   Input,
   Space,
   Tag,
-  Popconfirm,
   DatePicker,
   Row,
   Col,
@@ -22,145 +21,40 @@ import {
   Tabs,
 } from 'antd'
 import {
-  DeleteOutlined,
-  EyeOutlined,
   SearchOutlined,
   ReloadOutlined,
   PlayCircleOutlined,
   PauseCircleOutlined,
   SoundOutlined,
   DownloadOutlined,
-  FileOutlined,
-  VideoCameraOutlined,
-  AudioOutlined,
   LoadingOutlined,
   WarningOutlined,
   StepForwardOutlined,
   StepBackwardOutlined,
   EditOutlined,
 } from '@ant-design/icons'
-import type { ColumnsType } from 'antd/es/table'
 import dayjs from 'dayjs'
 import { historyApi, fileApi } from '@/services/api'
-import { languageLabel, useLanguages } from '@/services/languages'
+import { useLanguages } from "@/services/languages"
 import type { ASRHistory, FileRecord } from '@/types'
+import { buildHistoryColumns } from '@/components/history/historyColumns'
+import { LyricLineEditModal } from '@/components/history/LyricLineEditModal'
+import {
+  formatDuration,
+  formatFileSize,
+  formatLrcTime,
+  formatSrtTime,
+  getFileCategory,
+  getFileTypeIcon,
+  parseLRC,
+  parseSRT,
+  type AudioState,
+  type LyricLine,
+} from '@/components/history/historyUtils'
 
 const { Title, Text } = Typography
 const { TextArea } = Input
 const { RangePicker } = DatePicker
-
-interface AudioState {
-  isPlaying: boolean
-  currentTime: number
-  duration: number
-  volume: number
-  isLoading: boolean
-  error: string | null
-}
-
-function formatFileSize(bytes: number): string {
-  if (bytes === 0) return '0 B'
-  const k = 1024
-  const sizes = ['B', 'KB', 'MB', 'GB']
-  const i = Math.floor(Math.log(bytes) / Math.log(k))
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i]
-}
-
-function formatDuration(seconds: number | null): string {
-  if (!seconds) return '-'
-  const mins = Math.floor(seconds / 60)
-  const secs = Math.floor(seconds % 60)
-  return `${mins}:${secs.toString().padStart(2, '0')}`
-}
-
-function getFileTypeIcon(mimeType: string | undefined): React.ReactNode {
-  if (!mimeType) return <FileOutlined />
-  if (mimeType.startsWith('audio/')) return <AudioOutlined />
-  if (mimeType.startsWith('video/')) return <VideoCameraOutlined />
-  return <FileOutlined />
-}
-
-function getFileCategory(mimeType: string | undefined): 'audio' | 'video' | 'other' {
-  if (!mimeType) return 'other'
-  if (mimeType.startsWith('audio/')) return 'audio'
-  if (mimeType.startsWith('video/')) return 'video'
-  return 'other'
-}
-
-interface LyricLine {
-  time: number
-  text: string
-}
-
-function parseLRC(lrcContent: string): LyricLine[] {
-  const lines: LyricLine[] = []
-  const lrcLines = lrcContent.split('\n')
-  const timeRegex = /\[(\d{2}):(\d{2})\.(\d{2,3})\]/
-
-  for (const line of lrcLines) {
-    const match = line.match(timeRegex)
-    if (match) {
-      const minutes = parseInt(match[1], 10)
-      const seconds = parseInt(match[2], 10)
-      const milliseconds = parseInt(match[3].padEnd(3, '0'), 10)
-      const time = minutes * 60 + seconds + milliseconds / 1000
-      const text = line.replace(timeRegex, '').trim()
-      if (text) {
-        lines.push({ time, text })
-      }
-    }
-  }
-
-  return lines.sort((a, b) => a.time - b.time)
-}
-
-function parseSRT(srtContent: string): LyricLine[] {
-  const lines: LyricLine[] = []
-  const blocks = srtContent.trim().split(/\n\s*\n/)
-
-  for (const block of blocks) {
-    const lines_in_block = block.trim().split('\n')
-    if (lines_in_block.length < 2) continue
-
-    // 查找时间行 (格式: 00:00:00,000 --> 00:00:00,000)
-    const timeLine = lines_in_block.find(line => line.includes('-->'))
-    if (!timeLine) continue
-
-    const timeMatch = timeLine.match(/(\d{2}):(\d{2}):(\d{2}),(\d{3})/)
-    if (!timeMatch) continue
-
-    const hours = parseInt(timeMatch[1], 10)
-    const minutes = parseInt(timeMatch[2], 10)
-    const seconds = parseInt(timeMatch[3], 10)
-    const milliseconds = parseInt(timeMatch[4], 10)
-    const time = hours * 3600 + minutes * 60 + seconds + milliseconds / 1000
-
-    // 获取字幕文本（时间行之后的所有行）
-    const timeLineIndex = lines_in_block.indexOf(timeLine)
-    const text = lines_in_block.slice(timeLineIndex + 1).join(' ').trim()
-
-    if (text) {
-      lines.push({ time, text })
-    }
-  }
-
-  return lines.sort((a, b) => a.time - b.time)
-}
-
-function formatLrcTime(seconds: number): string {
-  const mins = Math.floor(seconds / 60)
-  const secs = Math.floor(seconds % 60)
-  const ms = Math.floor((seconds % 1) * 100)
-  return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}.${ms.toString().padStart(2, '0')}`
-}
-
-function formatSrtTime(seconds: number): string {
-  const hours = Math.floor(seconds / 3600)
-  const mins = Math.floor((seconds % 3600) / 60)
-  const secs = Math.floor(seconds % 60)
-  const ms = Math.floor((seconds % 1) * 1000)
-  return `${hours.toString().padStart(2, '0')}:${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')},${ms.toString().padStart(3, '0')}`
-}
 
 export default function History() {
   const languages = useLanguages()
@@ -572,86 +466,80 @@ export default function History() {
     }
   }
 
-  const columns: ColumnsType<ASRHistory> = [
-    {
-      title: '时间',
-      dataIndex: 'created_at',
-      key: 'created_at',
-      width: 180,
-      render: (text: string) => new Date(text).toLocaleString(),
-    },
-    {
-      title: '文件名',
-      dataIndex: 'original_filename',
-      key: 'original_filename',
-      width: 300,
-      ellipsis: true,
-      render: (text: string | null) => text || '-',
-    },
-    {
-      title: '来源',
-      dataIndex: 'source_type',
-      key: 'source_type',
-      width: 100,
-      render: (text: string) => (
-        <Tag color={text === 'realtime' ? 'green' : 'blue'}>
-          {text === 'realtime' ? '录音' : '离线'}
-        </Tag>
-      ),
-    },
-    {
-      title: '模型',
-      dataIndex: 'model_name',
-      key: 'model_name',
-      width: 150,
-    },
-    {
-      title: '语言',
-      dataIndex: 'language',
-      key: 'language',
-      width: 100,
-      render: (text: string) => languageLabel(languages, text) || '自动检测',
-    },
-    {
-      title: '识别结果预览',
-      dataIndex: 'text_preview',
-      key: 'text_preview',
-      width: 120,
-      ellipsis: true,
-      render: (text: string) => {
-        if (!text) return '-'
-        return text.length > 10 ? text.substring(0, 10) + '...' : text
-      },
-    },
-    {
-      title: '操作',
-      key: 'action',
-      width: 150,
-      fixed: 'right',
-      render: (_, record) => (
-        <Space>
-          <Button
-            type="link"
-            size="small"
-            icon={<EyeOutlined />}
-            onClick={() => handleViewDetail(record)}
-          >
-            查看
-          </Button>
-          <Popconfirm
-            title="确定删除此记录?"
-            onConfirm={() => handleDelete(record.id)}
-            okText="确定"
-            cancelText="取消"
-          >
-            <Button type="link" size="small" danger icon={<DeleteOutlined />}>
-              删除
-            </Button>
-          </Popconfirm>
-        </Space>
-      ),
-    },
-  ]
+  const columns = buildHistoryColumns({
+    languages,
+    onViewDetail: (record) => handleViewDetail(record),
+    onDelete: (id) => handleDelete(id),
+  })
+
+  const resetLyricEdit = () => {
+    setLyricEditModalVisible(false)
+    setEditingLyricLine(null)
+    setEditingLyricLineIndex(-1)
+    setEditingLyricText('')
+  }
+
+  const saveLyricLine = async () => {
+    if (!selectedHistory || editingLyricLineIndex === -1) return
+    const newLyrics = [...parsedLyrics]
+    newLyrics[editingLyricLineIndex] = {
+      ...newLyrics[editingLyricLineIndex],
+      text: editingLyricText,
+    }
+    const lrcContent = newLyrics
+      .map((line) => `[${formatLrcTime(line.time)}]${line.text}`)
+      .join('\n')
+
+    setSaving(true)
+    try {
+      await historyApi.updateLyrics(selectedHistory.id, lrcContent)
+      message.success('歌词保存成功')
+      setEditingLyrics(lrcContent)
+      setParsedLyrics(parseLRC(lrcContent))
+      resetLyricEdit()
+    } catch {
+      message.error('歌词保存失败')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const resetSubtitleEdit = () => {
+    setSubtitleEditModalVisible(false)
+    setEditingSubtitleLine(null)
+    setEditingSubtitleLineIndex(-1)
+    setEditingSubtitleText('')
+  }
+
+  const saveSubtitleLine = async () => {
+    if (!selectedHistory || editingSubtitleLineIndex === -1) return
+    const newSubtitles = [...parsedSubtitles]
+    newSubtitles[editingSubtitleLineIndex] = {
+      ...newSubtitles[editingSubtitleLineIndex],
+      text: editingSubtitleText,
+    }
+
+    // 重新生成 SRT 内容：每行的结束时间取下一条的起始时间
+    let srtContent = ''
+    newSubtitles.forEach((line, idx) => {
+      const startTime = formatSrtTime(line.time)
+      const endTime = formatSrtTime(newSubtitles[idx + 1]?.time || line.time + 3)
+      srtContent += `${idx + 1}\n${startTime} --> ${endTime}\n${line.text}\n\n`
+    })
+
+    setSaving(true)
+    try {
+      await historyApi.updateSubtitle(selectedHistory.id, srtContent)
+      message.success('字幕保存成功')
+      setEditingSubtitle(srtContent)
+      setParsedSubtitles(parseSRT(srtContent))
+      resetSubtitleEdit()
+    } catch {
+      message.error('字幕保存失败')
+    } finally {
+      setSaving(false)
+    }
+  }
 
   return (
     <div>
@@ -1254,149 +1142,27 @@ export default function History() {
         ) : null}
       </Modal>
 
-      {/* 歌词行编辑 Modal */}
-      <Modal
-        title="修改歌词"
+      <LyricLineEditModal
         open={lyricEditModalVisible}
-        onCancel={() => {
-          setLyricEditModalVisible(false)
-          setEditingLyricLine(null)
-          setEditingLyricLineIndex(-1)
-          setEditingLyricText('')
-        }}
-        footer={[
-          <Button
-            key="cancel"
-            onClick={() => {
-              setLyricEditModalVisible(false)
-              setEditingLyricLine(null)
-              setEditingLyricLineIndex(-1)
-              setEditingLyricText('')
-            }}
-          >
-            取消
-          </Button>,
-          <Button
-            key="save"
-            type="primary"
-            loading={saving}
-            onClick={async () => {
-              if (!selectedHistory || editingLyricLineIndex === -1) return
+        title="修改歌词"
+        time={editingLyricLine?.time}
+        text={editingLyricText}
+        saving={saving}
+        onTextChange={setEditingLyricText}
+        onSave={saveLyricLine}
+        onClose={resetLyricEdit}
+      />
 
-              const newLyrics = [...parsedLyrics]
-              newLyrics[editingLyricLineIndex] = { ...newLyrics[editingLyricLineIndex], text: editingLyricText }
-
-              const lrcContent = newLyrics
-                .map(line => `[${formatLrcTime(line.time)}]${line.text}`)
-                .join('\n')
-
-              setSaving(true)
-              try {
-                await historyApi.updateLyrics(selectedHistory.id, lrcContent)
-                message.success('歌词保存成功')
-                setEditingLyrics(lrcContent)
-                setParsedLyrics(parseLRC(lrcContent))
-                setLyricEditModalVisible(false)
-                setEditingLyricLine(null)
-                setEditingLyricLineIndex(-1)
-                setEditingLyricText('')
-              } catch (error) {
-                message.error('歌词保存失败')
-              } finally {
-                setSaving(false)
-              }
-            }}
-          >
-            保存
-          </Button>,
-        ]}
-      >
-        <div className="mb-4">
-          <div className="text-sm text-gray-500 mb-2">
-            时间: {editingLyricLine ? formatLrcTime(editingLyricLine.time) : ''}
-          </div>
-          <TextArea
-            value={editingLyricText}
-            onChange={(e) => setEditingLyricText(e.target.value)}
-            rows={3}
-            className="font-mono"
-          />
-        </div>
-      </Modal>
-
-      {/* 字幕行编辑 Modal */}
-      <Modal
-        title="修改字幕"
+      <LyricLineEditModal
         open={subtitleEditModalVisible}
-        onCancel={() => {
-          setSubtitleEditModalVisible(false)
-          setEditingSubtitleLine(null)
-          setEditingSubtitleLineIndex(-1)
-          setEditingSubtitleText('')
-        }}
-        footer={[
-          <Button
-            key="cancel"
-            onClick={() => {
-              setSubtitleEditModalVisible(false)
-              setEditingSubtitleLine(null)
-              setEditingSubtitleLineIndex(-1)
-              setEditingSubtitleText('')
-            }}
-          >
-            取消
-          </Button>,
-          <Button
-            key="save"
-            type="primary"
-            loading={saving}
-            onClick={async () => {
-              if (!selectedHistory || editingSubtitleLineIndex === -1) return
-
-              const newSubtitles = [...parsedSubtitles]
-              newSubtitles[editingSubtitleLineIndex] = { ...newSubtitles[editingSubtitleLineIndex], text: editingSubtitleText }
-
-              // 生成 SRT 格式内容
-              let srtContent = ''
-              newSubtitles.forEach((line, idx) => {
-                const startTime = formatSrtTime(line.time)
-                const endTime = formatSrtTime(newSubtitles[idx + 1]?.time || line.time + 3)
-                srtContent += `${idx + 1}\n${startTime} --> ${endTime}\n${line.text}\n\n`
-              })
-
-              setSaving(true)
-              try {
-                await historyApi.updateSubtitle(selectedHistory.id, srtContent)
-                message.success('字幕保存成功')
-                setEditingSubtitle(srtContent)
-                setParsedSubtitles(parseSRT(srtContent))
-                setSubtitleEditModalVisible(false)
-                setEditingSubtitleLine(null)
-                setEditingSubtitleLineIndex(-1)
-                setEditingSubtitleText('')
-              } catch (error) {
-                message.error('字幕保存失败')
-              } finally {
-                setSaving(false)
-              }
-            }}
-          >
-            保存
-          </Button>,
-        ]}
-      >
-        <div className="mb-4">
-          <div className="text-sm text-gray-500 mb-2">
-            时间: {editingSubtitleLine ? formatLrcTime(editingSubtitleLine.time) : ''}
-          </div>
-          <TextArea
-            value={editingSubtitleText}
-            onChange={(e) => setEditingSubtitleText(e.target.value)}
-            rows={3}
-            className="font-mono"
-          />
-        </div>
-      </Modal>
+        title="修改字幕"
+        time={editingSubtitleLine?.time}
+        text={editingSubtitleText}
+        saving={saving}
+        onTextChange={setEditingSubtitleText}
+        onSave={saveSubtitleLine}
+        onClose={resetSubtitleEdit}
+      />
     </div>
   )
 }
