@@ -1,5 +1,6 @@
 """音色接口：内置/克隆/设计音色的查询、新增、编辑与删除。"""
 
+import logging
 import uuid
 from typing import Optional
 
@@ -9,6 +10,7 @@ from pydantic import BaseModel
 from api.db.file_manager import get_db
 
 router = APIRouter(prefix="/api/tts", tags=["tts"])
+logger = logging.getLogger(__name__)
 
 
 class TTSCloneVoiceRequest(BaseModel):
@@ -29,8 +31,16 @@ class TTSUpdateVoiceRequest(BaseModel):
     instruct: Optional[str] = None
 
 
-def _voice_payload(voice) -> dict:
-    """Serialize a voice record for the HTTP layer."""
+def _voice_payload(voice, db=None) -> dict:
+    """Serialize a voice record for the HTTP layer.
+
+    ``ref_audio_missing`` 标出参考音频被删掉（外键置 NULL）的克隆音色：
+    列表里要能看出来，否则要到合成时才报「参考音频文件不存在」。
+    """
+    ref_audio_missing = False
+    if db is not None and voice.type == "cloned":
+        ref_id = voice.ref_audio_file_id
+        ref_audio_missing = not ref_id or db.get_file(ref_id) is None
     return {
         "id": voice.id,
         "name": voice.name,
@@ -39,6 +49,7 @@ def _voice_payload(voice) -> dict:
         "ref_text": voice.ref_text,
         "instruct": getattr(voice, "instruct", None),
         "created_at": voice.created_at,
+        "ref_audio_missing": ref_audio_missing,
     }
 
 
@@ -47,7 +58,7 @@ async def list_voices():
     """List all TTS voices (builtin + cloned) for dropdown."""
     db = get_db()
     voices = db.list_tts_voices()
-    return {"voices": [_voice_payload(v) for v in voices]}
+    return {"voices": [_voice_payload(v, db) for v in voices]}
 
 
 @router.get("/speakers")
@@ -158,9 +169,36 @@ async def update_voice(voice_id: str, req: TTSUpdateVoiceRequest):
     return _voice_payload(db.get_tts_voice(voice_id))
 
 
+def _voice_usage_reasons(db, voice_id: str) -> list:
+    """列出该音色所有仍在使用的地方，避免删掉后让排队任务/合成记录悬空。"""
+    reasons = []
+    files = db.count_files_by_tts_voice_id(voice_id)
+    if files:
+        reasons.append(f"{files} 个已生成音频")
+    records = db.count_synthesis_records_by_voice_id(voice_id)
+    if records:
+        reasons.append(f"{records} 条合成/配音记录")
+    for task in db.list_offline_tasks(statuses=["pending", "processing"]):
+        payload = task.get("payload") or {}
+        if isinstance(payload, str):
+            try:
+                import json
+                payload = json.loads(payload)
+            except ValueError:
+                payload = {}
+        if payload.get("voice_id") == voice_id or voice_id in (payload.get("voice_ids") or []):
+            reasons.append(f"排队中的任务「{task.get('title') or task.get('id')}」")
+            break
+    return reasons
+
+
 @router.delete("/voices/{voice_id}")
 async def delete_voice(voice_id: str):
-    """Delete a cloned voice. Only allowed when it has no usage (no files generated with this voice)."""
+    """删除克隆/设计音色：有已生成音频、合成记录或排队任务时一律拒绝。
+
+    删除成功后顺带清理该音色独有的预览音频，否则它们会在文件表里变成
+    UI 看不到、也删不掉的孤儿（预览文件不在文件列表里展示）。
+    """
     db = get_db()
     voice = db.get_tts_voice(voice_id)
     if not voice:
@@ -168,13 +206,23 @@ async def delete_voice(voice_id: str):
     if voice.type not in ("cloned", "designed"):
         raise HTTPException(status_code=400, detail="只能删除克隆音色或设计音色，内置音色不可删除")
 
-    count = db.count_files_by_tts_voice_id(voice_id)
-    if count > 0:
+    reasons = _voice_usage_reasons(db, voice_id)
+    if reasons:
         raise HTTPException(
             status_code=400,
-            detail=f"该音色已被使用（{count} 次），无法删除。仅当无使用记录时可删除。",
+            detail="该音色仍被使用（" + "、".join(reasons) + "），请先处理后再删除",
         )
 
+    preview_file_ids = {f for _text_id, f in db.list_preview_files_by_voice(voice_id)}
     if not db.delete_tts_voice(voice_id):
         raise HTTPException(status_code=400, detail="删除失败")
-    return {"ok": True}
+
+    still_used = {f for _voice, _text, f in db.list_all_preview_status()}
+    removed = 0
+    for file_id in preview_file_ids - still_used:
+        try:
+            db.delete_file(file_id, delete_children=False)
+            removed += 1
+        except Exception as exc:
+            logger.warning("清理音色预览音频失败 %s: %s", file_id, exc)
+    return {"ok": True, "removed_previews": removed}

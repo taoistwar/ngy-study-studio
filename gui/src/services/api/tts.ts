@@ -21,6 +21,8 @@ export interface TTSVoice {
   ref_text?: string | null;
   instruct?: string | null;
   created_at?: string;
+  /** 克隆音色的参考音频已被删除，合成会失败 */
+  ref_audio_missing?: boolean;
 }
 
 export interface TTSPreviewText {
@@ -34,13 +36,17 @@ export interface TTSPreviewStatusItem {
   voice_id: string;
   preview_text_id: string;
   file_id: string;
+  speed?: number | null;
+  language?: string | null;
 }
 
 export interface TTSPreviewGenerateParams {
   mode: "all" | "voice" | "one";
   voice_id?: string;
   preview_text_id?: string;
+  language?: string;
   speed?: number;
+  priority?: number;
 }
 
 export interface TTSPreviewGenerateProgress {

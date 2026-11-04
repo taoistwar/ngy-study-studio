@@ -193,6 +193,18 @@ class TtsVoicesMixin:
         conn.close()
         return count
 
+    def count_synthesis_records_by_voice_id(self, voice_id: str) -> int:
+        """Count synthesis records referencing this voice (voice_id column has no FK)."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT COUNT(*) FROM tts_synthesis_records WHERE voice_id = ?",
+            (voice_id,),
+        )
+        count = cursor.fetchone()[0]
+        conn.close()
+        return count
+
     def list_preview_texts(self) -> List[TtsPreviewTextRecord]:
         """List all TTS preview texts, ordered by sort_order then created_at."""
         conn = self._get_conn()

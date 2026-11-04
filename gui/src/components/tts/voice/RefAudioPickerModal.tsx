@@ -38,8 +38,8 @@ const fileColumns: ColumnsType<FileRecord> = [
   },
 ];
 
-const isAudioOrVideo = (record: FileRecord) =>
-  record.file_type === "audio" || record.file_type === "video";
+// 后端 clone/update 音色只接受 file_type === "audio"，视频文件要在前端就挡住
+const isAudioFile = (record: FileRecord) => record.file_type === "audio";
 
 interface RefAudioPickerModalProps {
   open: boolean;
@@ -117,7 +117,7 @@ export default function RefAudioPickerModal({
   };
 
   const handleMainRowClick = (record: FileRecord) => {
-    if (!isAudioOrVideo(record)) return;
+    if (!isAudioFile(record)) return;
     if (sourceType === "original") {
       onSelect(record);
       return;
@@ -251,7 +251,7 @@ export default function RefAudioPickerModal({
               }}
               onRow={(record) => ({
                 onClick: () => handleMainRowClick(record),
-                className: isAudioOrVideo(record) ? "cursor-pointer" : "opacity-60 cursor-not-allowed",
+                className: isAudioFile(record) ? "cursor-pointer" : "opacity-60 cursor-not-allowed",
               })}
               scroll={{ y: 320 }}
             />

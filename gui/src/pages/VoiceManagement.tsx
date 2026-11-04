@@ -139,7 +139,7 @@ export default function VoiceManagement() {
     setGenerateVoicePreviewLoading(voiceId);
     setError("");
     ttsApi
-      .generatePreviewAudios({ mode: "voice", voice_id: voiceId })
+      .generatePreviewAudios({ mode: "voice", voice_id: voiceId, speed: 1.0, language: "zh" })
       .then((res) => {
         loadPreviewStatus();
         const failed = res.errors?.length
@@ -161,7 +161,7 @@ export default function VoiceManagement() {
     setGenerateOnePreviewLoading(key);
     setError("");
     ttsApi
-      .generatePreviewAudios({ mode: "one", voice_id: voiceId, preview_text_id: previewTextId })
+      .generatePreviewAudios({ mode: "one", voice_id: voiceId, preview_text_id: previewTextId, speed: 1.0, language: "zh" })
       .then((res) => {
         loadPreviewStatus();
         if (res.errors?.length) setError(res.errors.map((e) => e.error).join("; "));
@@ -187,6 +187,8 @@ export default function VoiceManagement() {
           mode: "one",
           voice_id: selectPreviewVoice.id,
           preview_text_id: previewTextId,
+          speed: 1.0,
+          language: "zh",
         });
         const itemErrors = res.errors ?? [];
         if (itemErrors.length) {

@@ -76,6 +76,7 @@ def _handle_tts_preview(state: dict, payload: dict) -> None:
         payload.get("voice_ids") or [],
         payload.get("preview_text_ids") or [],
         float(payload.get("speed") or 1.0),
+        payload.get("language") or "Chinese",
     )
 
 

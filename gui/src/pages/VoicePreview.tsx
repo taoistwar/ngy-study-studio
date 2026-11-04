@@ -11,6 +11,7 @@ import {
   Slider,
   Progress,
 } from "antd";
+import { useTtsLanguageOptions } from "@/components/tts/ttsOptions";
 import {
   PlusOutlined,
   DeleteOutlined,
@@ -67,6 +68,8 @@ export default function VoicePreview() {
   const [previewGenerateProgress, setPreviewGenerateProgress] =
     useState<TTSPreviewGenerateProgress | null>(null);
   const [speed, setSpeed] = useState(1.0);
+  const [language, setLanguage] = useState("zh");
+  const languageOptions = useTtsLanguageOptions();
   const [selectedVoiceId, setSelectedVoiceId] = useState<string | null>(null);
 
   const loadVoices = () => {
@@ -74,9 +77,11 @@ export default function VoicePreview() {
       .getVoices()
       .then((res) => {
         setVoices(res.voices);
-        setSelectedVoiceId((prev) =>
-          res.voices.length > 0 && prev === null ? res.voices[0].id : prev
-        );
+        setSelectedVoiceId((prev) => {
+          if (res.voices.length === 0) return null;
+          if (prev && res.voices.some((voice) => voice.id === prev)) return prev;
+          return res.voices[0].id;
+        });
       })
       .catch(() => {});
   };
@@ -155,7 +160,7 @@ export default function VoicePreview() {
     setPreviewGenerateProgress(null);
     let lastGenerated = 0;
     ttsApi
-      .generatePreviewAudios({ mode: "all", speed }, (p) => {
+      .generatePreviewAudios({ mode: "all", speed, language }, (p) => {
         setPreviewGenerateProgress(p);
         // 每完成一条就刷新一次状态，让已生成的预览立即出现在表格里
         if (p.generated !== lastGenerated) {
@@ -179,7 +184,9 @@ export default function VoicePreview() {
     const key = `${voiceId}-${previewTextId}`;
     setGenerateOneLoading(key);
     ttsApi
-      .generatePreviewAudios({ mode: "one", voice_id: voiceId, preview_text_id: previewTextId, speed })
+      .generatePreviewAudios({
+        mode: "one", voice_id: voiceId, preview_text_id: previewTextId, speed, language
+      })
       .then((res) => {
         loadPreviewStatus();
         if (res.errors?.length) setError(res.errors.map((e) => e.error).join("; "));
@@ -271,6 +278,16 @@ export default function VoicePreview() {
           </div>
           <div className="text-gray-400 text-xs">
             变速保持音高不变；已有预览不会被批量生成覆盖，改了语速后请点该行的「生成」重新生成
+          </div>
+          <div className="mt-3 flex items-center gap-2">
+            <span className="text-sm font-medium">预览语言：</span>
+            <Select
+              value={language}
+              onChange={setLanguage}
+              options={languageOptions}
+              style={{ width: 140 }}
+            />
+            <span className="text-gray-400 text-xs">与正式合成保持一致，英文文本请选英语</span>
           </div>
         </div>
         <div className="mb-4 flex flex-wrap items-center gap-2">
