@@ -1,29 +1,18 @@
-import { useState, useEffect, type ReactNode } from "react";
+import { useState, useEffect } from "react";
 import {
   Card,
   Upload,
   Button,
   Select,
   Typography,
-  Spin,
-  Input,
-  Alert,
   Radio,
-  Table,
   Descriptions,
   Tag,
-  Collapse,
-  Modal,
   Slider,
-  Empty,
-  Tree,
-  Progress,
 } from "antd";
 import {
   InboxOutlined,
   AudioOutlined,
-  CheckCircleOutlined,
-  CloseCircleOutlined,
   FileOutlined,
   FolderOutlined,
   FolderOpenOutlined,
@@ -31,12 +20,14 @@ import {
 import type { UploadFile } from "antd/es/upload/interface";
 import type { ColumnsType } from "antd/es/table";
 import { asrApi, fileApi, type ASRTaskProgress, type Folder } from "@/services/api";
-import type { FileRecord, LongAudioASRResult, SegmentResult } from "@/types";
+import type { FileRecord, LongAudioASRResult } from "@/types";
+import { RecognitionResultCard } from "@/components/offline-asr/RecognitionResultCard";
+import { ChildFilePickerModal, MainFilePickerModal } from "@/components/offline-asr/SourcePickerModals";
+import { buildFileSelectTreeData } from "@/components/offline-asr/fileSelectTree";
+import { formatDuration, formatSize } from "@/utils/format";
 
 const { Title, Paragraph, Text } = Typography;
 const { Dragger } = Upload;
-const { TextArea } = Input;
-const { Panel } = Collapse;
 
 const MODEL_OPTIONS = [{ value: "Qwen3-ASR-1.7B", label: "Qwen3-ASR-1.7B (推荐)" }];
 
@@ -183,19 +174,6 @@ export default function OfflineASR() {
     setSelectedFile(null);
     setSelectedChildFile(null);
     setProcessType("original");
-  };
-
-  const formatDuration = (seconds: number | null) => {
-    if (!seconds) return "-";
-    const mins = Math.floor(seconds / 60);
-    const secs = Math.floor(seconds % 60);
-    return `${mins}:${secs.toString().padStart(2, "0")}`;
-  };
-
-  const formatSize = (bytes: number) => {
-    if (bytes < 1024) return bytes + " B";
-    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
-    return (bytes / (1024 * 1024)).toFixed(1) + " MB";
   };
 
   const fileTypeColorMap: Record<string, string> = {
@@ -530,20 +508,6 @@ export default function OfflineASR() {
     );
   };
 
-  // 选择原始文件弹窗：左侧目录树数据
-  type FileSelectTreeNode = { key: string; title: ReactNode; children?: FileSelectTreeNode[] };
-  const buildFileSelectTreeData = (folderList: Folder[]): FileSelectTreeNode[] =>
-    folderList.map((folder) => ({
-      key: folder.id,
-      title: (
-        <span className="flex items-center gap-1">
-          <FolderOutlined className="text-yellow-500" />
-          {folder.name}
-        </span>
-      ),
-      children: folder.children?.length ? buildFileSelectTreeData(folder.children) : undefined,
-    }));
-
   const fileSelectTreeData = [
     {
       key: "root",
@@ -557,23 +521,6 @@ export default function OfflineASR() {
     },
   ];
 
-  const renderSegmentResult = (segment: SegmentResult, index: number) => (
-    <div key={segment.file_id} className="p-3 bg-gray-50 rounded mb-2">
-      <div className="flex justify-between items-center mb-2">
-        <Text strong>
-          片段 {index + 1}: {segment.original_filename}
-        </Text>
-        <Tag color={segment.skipped ? "green" : segment.error ? "red" : "blue"}>
-          {segment.skipped ? "已跳过" : segment.error ? "失败" : "新识别"}
-        </Tag>
-      </div>
-      {segment.error ? (
-        <Text type="danger">{segment.error}</Text>
-      ) : (
-        <Text className="whitespace-pre-wrap">{segment.text || "(无文本)"}</Text>
-      )}
-    </div>
-  );
 
   return (
     <div className="max-w-5xl mx-auto">
@@ -685,393 +632,52 @@ export default function OfflineASR() {
         </div>
       </Card>
 
-      <Card title="识别结果">
-        <Spin spinning={status === "loading"} tip={progress?.message || "正在识别中，请稍候..."}>
-          <div className="min-h-[200px]">
-            {status === "idle" && !result && !error && (
-              <div className="text-center text-gray-400 py-12">识别结果将在此显示</div>
-            )}
 
-            {status === "loading" && (
-              <div className="py-8 px-4">
-                <Progress percent={progress?.progress ?? 0} status="active" />
-                <div className="text-center text-gray-500 mt-4">
-                  {progress?.message || "正在准备识别（首次识别要先加载模型，约 1 分钟）…"}
-                </div>
-                {progress && progress.total > 1 && (
-                  <div className="text-center text-gray-400 mt-1 text-xs">
-                    第 {progress.done}/{progress.total} 段 · 已用 {Math.round(progress.elapsed)} 秒
-                  </div>
-                )}
-              </div>
-            )}
+      <RecognitionResultCard
+        status={status}
+        result={result}
+        error={error}
+        progress={progress}
+      />
 
-            {status === "success" && result && (
-              <div>
-                <Alert
-                  message={
-                    result.summary ||
-                    (result.is_split
-                      ? `识别完成！已自动拆分为 ${result.child_count} 个片段，跳过 ${result.skipped_count} 个已有结果`
-                      : "识别完成")
-                  }
-                  type="success"
-                  icon={<CheckCircleOutlined />}
-                  showIcon
-                  className="mb-4"
-                />
-
-                <div className="flex gap-2 flex-wrap">
-                  <Button
-                    type="primary"
-                    onClick={() => {
-                      window.location.href = `/history`;
-                    }}
-                  >
-                    查看识别记录
-                  </Button>
-                  <Button
-                    onClick={() => {
-                      navigator.clipboard.writeText(result.text);
-                    }}
-                  >
-                    复制结果
-                  </Button>
-                  <Button
-                    onClick={() => {
-                      const blob = new Blob([result.text], { type: "text/plain" });
-                      const url = URL.createObjectURL(blob);
-                      const a = document.createElement("a");
-                      a.href = url;
-                      a.download = "result.txt";
-                      a.click();
-                      URL.revokeObjectURL(url);
-                    }}
-                  >
-                    下载结果
-                  </Button>
-                  {(result.lyrics_file_id ?? result.metadata?.lyrics_file_id) && (
-                    <Button
-                      onClick={() => {
-                        const id = result.lyrics_file_id ?? (result.metadata?.lyrics_file_id as string);
-                        window.open(fileApi.getStreamUrl(id) + "?download=true", "_blank");
-                      }}
-                    >
-                      下载歌词文件
-                    </Button>
-                  )}
-                  {(result.subtitle_file_id ?? result.metadata?.subtitle_file_id) && (
-                    <Button
-                      onClick={() => {
-                        const id = result.subtitle_file_id ?? (result.metadata?.subtitle_file_id as string);
-                        window.open(fileApi.getStreamUrl(id) + "?download=true", "_blank");
-                      }}
-                    >
-                      下载字幕文件
-                    </Button>
-                  )}
-                  {(result.text_file_id ?? result.metadata?.text_file_id) && (
-                    <Button
-                      onClick={() => {
-                        const id = result.text_file_id ?? (result.metadata?.text_file_id as string);
-                        window.open(fileApi.getStreamUrl(id) + "?download=true", "_blank");
-                      }}
-                    >
-                      下载文本文件
-                    </Button>
-                  )}
-                </div>
-                <div className="mb-4">
-                  <Text strong className="block mb-2">
-                    识别文本:
-                  </Text>
-                  <TextArea value={result.text} rows={10} readOnly className="font-mono" />
-                </div>
-
-                {result.is_split && result.segments && result.segments.length > 0 && (
-                  <Collapse className="mb-4">
-                    <Panel header={`分段详情 (${result.segments.length} 个片段)`} key="1">
-                      {result.segments.map((seg, idx) => renderSegmentResult(seg, idx))}
-                    </Panel>
-                  </Collapse>
-                )}
-
-                {/* 歌词文件、字幕文件、文本文件展示 */}
-                {(result.lyrics_file_id || result.subtitle_file_id || result.text_file_id || result.metadata?.lyrics_file_id || result.metadata?.subtitle_file_id || result.metadata?.text_file_id) && (
-                  <div className="mb-4 p-4 bg-gray-50 rounded">
-                    <Text strong className="block mb-2">
-                      生成的文件
-                    </Text>
-                    <div className="flex flex-wrap gap-4">
-                      {(result.lyrics_file_id ?? result.metadata?.lyrics_file_id) && (
-                        <div className="flex items-center gap-2">
-                          <FileOutlined />
-                          <Text>歌词文件: {result.lyrics_file ?? (result.metadata?.lyrics_file as string) ?? ".lrc"}</Text>
-                          <Button
-                            type="link"
-                            size="small"
-                            onClick={() => {
-                              const id = result.lyrics_file_id ?? (result.metadata?.lyrics_file_id as string);
-                              window.open(fileApi.getStreamUrl(id) + "?download=true", "_blank");
-                            }}
-                          >
-                            下载
-                          </Button>
-                          <Button
-                            type="link"
-                            size="small"
-                            onClick={() => {
-                              const id = result.lyrics_file_id ?? (result.metadata?.lyrics_file_id as string);
-                              window.location.href = `/files/${id}`;
-                            }}
-                          >
-                            查看
-                          </Button>
-                        </div>
-                      )}
-                      {(result.subtitle_file_id ?? result.metadata?.subtitle_file_id) && (
-                        <div className="flex items-center gap-2">
-                          <FileOutlined />
-                          <Text>字幕文件: {result.subtitle_file ?? (result.metadata?.subtitle_file as string) ?? ".srt"}</Text>
-                          <Button
-                            type="link"
-                            size="small"
-                            onClick={() => {
-                              const id = result.subtitle_file_id ?? (result.metadata?.subtitle_file_id as string);
-                              window.open(fileApi.getStreamUrl(id) + "?download=true", "_blank");
-                            }}
-                          >
-                            下载
-                          </Button>
-                          <Button
-                            type="link"
-                            size="small"
-                            onClick={() => {
-                              const id = result.subtitle_file_id ?? (result.metadata?.subtitle_file_id as string);
-                              window.location.href = `/files/${id}`;
-                            }}
-                          >
-                            查看
-                          </Button>
-                        </div>
-                      )}
-                      {(result.text_file_id ?? result.metadata?.text_file_id) && (
-                        <div className="flex items-center gap-2">
-                          <FileOutlined />
-                          <Text>文本文件: {result.text_file ?? (result.metadata?.text_file as string) ?? ".txt"}</Text>
-                          <Button
-                            type="link"
-                            size="small"
-                            onClick={() => {
-                              const id = result.text_file_id ?? (result.metadata?.text_file_id as string);
-                              window.open(fileApi.getStreamUrl(id) + "?download=true", "_blank");
-                            }}
-                          >
-                            下载
-                          </Button>
-                          <Button
-                            type="link"
-                            size="small"
-                            onClick={() => {
-                              const id = result.text_file_id ?? (result.metadata?.text_file_id as string);
-                              window.location.href = `/files/${id}`;
-                            }}
-                          >
-                            查看
-                          </Button>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                )}
-
-
-
-                <div className="mt-4 text-gray-500 text-sm">
-                  <p>模型: {result.model_name}</p>
-                  <p>语言: {result.language || "自动检测"}</p>
-                  <p>时间: {new Date(result.created_at).toLocaleString()}</p>
-                  {result.is_split && (
-                    <>
-                      <p>拆分片段: {result.child_count}</p>
-                      <p>跳过已有结果: {result.skipped_count}</p>
-                    </>
-                  )}
-                  {result.is_video && (
-                    <>
-                      <p>视频文件: {result.video_filename}</p>
-                      <p>提取的音频文件ID: {result.extracted_audio_file_id}</p>
-                    </>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {status === "error" && error && (
-              <div>
-                <Alert
-                  message="识别失败"
-                  description={error}
-                  type="error"
-                  icon={<CloseCircleOutlined />}
-                  showIcon
-                  className="mb-4"
-                />
-                <div className="mt-4 p-4 bg-gray-50 rounded text-gray-500">
-                  <p>请检查以下内容：</p>
-                  <ul className="list-disc list-inside mt-2">
-                    <li>音频文件格式是否正确</li>
-                    <li>后端服务是否正常运行</li>
-                    <li>模型是否已正确加载</li>
-                  </ul>
-                </div>
-              </div>
-            )}
-          </div>
-        </Spin>
-      </Card>
-
-      <Modal
-        title={processType === "original" ? "选择原始文件" : "选择原始文件（第一步）"}
+      <MainFilePickerModal
         open={fileSelectModalVisible}
+        processType={processType}
         onCancel={() => {
           setFileSelectModalVisible(false);
           setTempSelectedMainFile(null);
         }}
         onOk={handleConfirmFileSelect}
-        okText={processType === "original" ? "确定" : "下一步"}
-        cancelText="取消"
-        width={960}
-        okButtonProps={{ disabled: !tempSelectedMainFile }}
-      >
-        <div className="flex gap-4" style={{ minHeight: 400 }}>
-          {/* 左侧目录树 */}
-          <div
-            className="flex-shrink-0 flex flex-col rounded border border-gray-200 bg-gray-50/50"
-            style={{ width: 220 }}
-          >
-            <div className="px-3 py-2 border-b border-gray-200 font-medium text-sm">目录</div>
-            <div className="flex-1 overflow-auto p-2">
-              <Tree
-                treeData={fileSelectTreeData}
-                selectedKeys={[mainFilesFolderId ?? "root"]}
-                expandedKeys={fileSelectExpandedKeys}
-                onExpand={(keys) => setFileSelectExpandedKeys(keys as string[])}
-                onSelect={(keys) => {
-                  const key = keys[0];
-                  if (!key) return;
-                  setMainFilesFolderId(key === "root" ? null : (key as string));
-                }}
-                blockNode
-                className="text-sm"
-              />
-            </div>
-          </div>
-          {/* 右侧文件列表 */}
-          <div className="flex-1 flex flex-col min-w-0">
-            <div className="mb-3">
-              <Input.Search
-                placeholder="搜索文件名..."
-                value={mainFilesSearch}
-                onChange={(e) => setMainFilesSearch(e.target.value)}
-                allowClear
-              />
-              <div className="mt-1 text-xs text-gray-500">仅支持选择音频、视频文件，其它类型不可选</div>
-            </div>
-            <div className="flex-1 min-h-0">
-              <Table
-                columns={mainFileColumns}
-                dataSource={mainFiles}
-                rowKey="id"
-                size="small"
-                loading={mainFilesLoading}
-                pagination={{
-                  current: mainFilesPagination.current,
-                  pageSize: mainFilesPagination.pageSize,
-                  total: mainFilesPagination.total,
-                  showSizeChanger: false,
-                  showTotal: (total) => `共 ${total} 个文件`,
-                  onChange: (page) => fetchMainFiles(page, mainFilesSearch, mainFilesFolderId),
-                }}
-                onRow={(record) => {
-                  const selectable = isAudioOrVideo(record);
-                  return {
-                    onClick: () => selectable && handleMainFileSelect(record),
-                    className: [
-                      tempSelectedMainFile?.id === record.id ? "bg-blue-50" : "",
-                      !selectable ? "opacity-60 cursor-not-allowed" : "cursor-pointer",
-                    ].filter(Boolean).join(" "),
-                  };
-                }}
-                scroll={{ x: 1100, y: 320 }}
-              />
-            </div>
-            {tempSelectedMainFile && processType === "original" && (
-              <div className="mt-3 p-3 bg-blue-50 rounded">
-                <Text strong>已选择: </Text>
-                <Text>{tempSelectedMainFile.original_filename}</Text>
-                <Text type="secondary" className="ml-4">
-                  时长: {formatDuration(tempSelectedMainFile.duration)} | 大小: {formatSize(tempSelectedMainFile.file_size)}
-                </Text>
-              </div>
-            )}
-          </div>
-        </div>
-      </Modal>
+        treeData={fileSelectTreeData}
+        folderId={mainFilesFolderId}
+        onFolderChange={setMainFilesFolderId}
+        expandedKeys={fileSelectExpandedKeys}
+        onExpandedChange={setFileSelectExpandedKeys}
+        search={mainFilesSearch}
+        onSearchChange={setMainFilesSearch}
+        columns={mainFileColumns}
+        files={mainFiles}
+        loading={mainFilesLoading}
+        pagination={mainFilesPagination}
+        onPageChange={(page) => fetchMainFiles(page, mainFilesSearch, mainFilesFolderId)}
+        selectedFile={tempSelectedMainFile}
+        onSelect={handleMainFileSelect}
+      />
 
-      <Modal
-        title={`选择子文件 - ${tempSelectedMainFile?.original_filename}`}
+      <ChildFilePickerModal
         open={childSelectModalVisible}
+        mainFilename={tempSelectedMainFile?.original_filename}
         onCancel={() => {
           setChildSelectModalVisible(false);
           setChildFilesSearch("");
         }}
-        footer={null}
-        width={900}
-      >
-        <div className="mb-4">
-          <Input.Search
-            placeholder="搜索子文件名..."
-            value={childFilesSearch}
-            onChange={(e) => setChildFilesSearch(e.target.value)}
-            allowClear
-          />
-        </div>
-        {childFilesLoading ? (
-          <div className="text-center py-8">
-            <Spin />
-          </div>
-        ) : filteredChildFiles.length > 0 ? (
-          <Table
-            columns={[
-              ...childFileColumns,
-              {
-                title: "操作",
-                key: "action",
-                width: 100,
-                fixed: "right",
-                render: (_, record) => (
-                  <Button type="primary" size="small" onClick={() => handleChildFileSelect(record)}>
-                    选择
-                  </Button>
-                ),
-              },
-            ]}
-            dataSource={filteredChildFiles}
-            rowKey="id"
-            size="small"
-            pagination={{
-              pageSize: 10,
-              showSizeChanger: true,
-              pageSizeOptions: ["10", "20", "50", "100"],
-              showTotal: (total) => `共 ${total} 个子文件`,
-            }}
-            scroll={{ x: 1100 }}
-          />
-        ) : (
-          <Empty description="该文件没有子文件" />
-        )}
-      </Modal>
+        search={childFilesSearch}
+        onSearchChange={setChildFilesSearch}
+        loading={childFilesLoading}
+        files={filteredChildFiles}
+        columns={childFileColumns}
+        onSelect={handleChildFileSelect}
+      />
     </div>
   );
 }
