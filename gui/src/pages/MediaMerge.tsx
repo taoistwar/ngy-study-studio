@@ -1,9 +1,11 @@
 import { useState, useEffect, useCallback } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Button, Card, Table, message, Progress, Modal, Input, Select, Checkbox, Space, Tag, Tooltip, Badge } from 'antd'
-import { ArrowUpOutlined, ArrowDownOutlined, DeleteOutlined, PlusOutlined, PlayCircleOutlined, StopOutlined, SearchOutlined, FileOutlined, FolderOpenOutlined, RightOutlined } from '@ant-design/icons'
+import { Button, Card, Table, message, Modal, Input, Select, Checkbox, Space, Tag, Tooltip, Badge } from 'antd'
+import { ArrowUpOutlined, ArrowDownOutlined, DeleteOutlined, PlusOutlined, FolderOpenOutlined, } from '@ant-design/icons'
 import { fileApi, mergeApi, MergeRequest } from '../services/api'
 import type { FileRecord } from '../types'
+import { MergeSourcePanel } from '@/components/merge/MergeSourcePanel'
+import { MergeControlCard } from '@/components/merge/MergeControlCard'
 
 const { Option } = Select
 
@@ -571,132 +573,33 @@ export default function MediaMerge() {
       
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* 左侧：文件列表 */}
-        <div className="space-y-4">
-          <Card
-            title="可选文件（原始文件）"
-            className="flex flex-col"
-            style={{ minHeight: 300 }}
-          >
-            <div className="flex flex-wrap items-center gap-2 mb-3">
-              <Input.Search
-                placeholder="按文件名搜索"
-                allowClear
-                value={searchInput}
-                onChange={e => setSearchInput(e.target.value)}
-                onSearch={v => setSearchKeyword(v)}
-                style={{ width: 200 }}
-                enterButton={<Button type="primary" icon={<SearchOutlined />}>搜索</Button>}
-              />
-              <Select
-                value={mediaTypeFilter}
-                onChange={v => setMediaTypeFilter(v)}
-                style={{ width: 100 }}
-                options={[
-                  { value: 'audio', label: '仅音频' },
-                  { value: 'video', label: '仅视频' },
-                ]}
-              />
-            </div>
-            <div className="flex-1 min-h-0 overflow-hidden">
-              <Table
-                dataSource={files}
-                columns={fileColumns}
-                rowKey="id"
-                size="small"
-                tableLayout="fixed"
-                loading={filesLoading}
-                scroll={{ y: 200 }}
-                pagination={{
-                  current: filesPage,
-                  pageSize: MERGE_PAGE_SIZE,
-                  total: filesTotal,
-                  showSizeChanger: false,
-                  showTotal: (t) => `共 ${t} 条`,
-                  onChange: (p) => fetchFiles(p),
-                }}
-                onRow={(record) => ({
-                  onClick: () => handleSelectParentFile(record),
-                  className: selectedParentFile?.id === record.id ? 'bg-blue-50' : 'cursor-pointer',
-                })}
-              />
-            </div>
-          </Card>
-
-          {/* 子文件列表 */}
-          {selectedParentFile && (
-            <Card
-              title={
-                <Space>
-                  <RightOutlined />
-                  <span>子文件 ({childFiles.length})</span>
-                  <Tooltip title={selectedParentFile.original_filename}>
-                    <Tag
-                      color="blue"
-                      style={{
-                        marginInlineEnd: 0,
-                        maxWidth: 240,
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {selectedParentFile.original_filename}
-                    </Tag>
-                  </Tooltip>
-                </Space>
-              }
-              className="flex flex-col"
-              style={{ minHeight: 200 }}
-              extra={
-                <Button size="small" onClick={() => { setSelectedParentFile(null); setChildFiles([]); setRelatedFiles([]) }}>
-                  关闭
-                </Button>
-              }
-            >
-              <div className="flex-1 min-h-0 overflow-hidden">
-                <Table
-                  dataSource={childFiles}
-                  columns={childFileColumns}
-                  rowKey="id"
-                  size="small"
-                  tableLayout="fixed"
-                  loading={childFilesLoading}
-                  scroll={{ y: 120 }}
-                  pagination={false}
-                  locale={{ emptyText: '该文件没有子文件' }}
-                />
-              </div>
-            </Card>
-          )}
-
-          {/* 相关文件列表（同源派生：提取音频、歌词、字幕、译文等） */}
-          {selectedParentFile && (
-            <Card
-              title={
-                <Space>
-                  <RightOutlined />
-                  <span>相关文件 ({relatedFiles.length})</span>
-                </Space>
-              }
-              className="flex flex-col"
-              style={{ minHeight: 180 }}
-            >
-              <div className="flex-1 min-h-0 overflow-hidden">
-                <Table
-                  dataSource={relatedFiles}
-                  columns={relatedFileColumns}
-                  rowKey="id"
-                  size="small"
-                  tableLayout="fixed"
-                  loading={relatedFilesLoading}
-                  scroll={{ y: 120 }}
-                  pagination={false}
-                  locale={{ emptyText: '该文件没有相关文件' }}
-                />
-              </div>
-            </Card>
-          )}
-        </div>
+        <MergeSourcePanel
+          searchInput={searchInput}
+          onSearchInputChange={setSearchInput}
+          onSearch={(value) => setSearchKeyword(value)}
+          mediaTypeFilter={mediaTypeFilter}
+          onMediaTypeFilterChange={setMediaTypeFilter}
+          files={files}
+          fileColumns={fileColumns}
+          filesLoading={filesLoading}
+          filesPage={filesPage}
+          filesTotal={filesTotal}
+          pageSize={MERGE_PAGE_SIZE}
+          onPageChange={(page) => fetchFiles(page)}
+          selectedParentFile={selectedParentFile}
+          onSelectParentFile={handleSelectParentFile}
+          childFiles={childFiles}
+          childFileColumns={childFileColumns}
+          childFilesLoading={childFilesLoading}
+          relatedFiles={relatedFiles}
+          relatedFileColumns={relatedFileColumns}
+          relatedFilesLoading={relatedFilesLoading}
+          onCloseParent={() => {
+            setSelectedParentFile(null)
+            setChildFiles([])
+            setRelatedFiles([])
+          }}
+        />
 
         {/* 右侧：已选文件和合并控制 */}
         <div className="space-y-4">
@@ -761,62 +664,15 @@ export default function MediaMerge() {
           </Card>
 
           {/* 合并控制 */}
-          <Card>
-            <div className="space-y-4">
-              {mergeTask && (
-                <div>
-                  <div className="flex justify-between mb-2">
-                    <span>{mergeTask.message}</span>
-                    <span>{mergeTask.progress}%</span>
-                  </div>
-                  <Progress 
-                    percent={mergeTask.progress} 
-                    status={mergeTask.status === 'failed' ? 'exception' : mergeTask.status === 'completed' ? 'success' : 'active'}
-                  />
-                </div>
-              )}
-
-              {/* 合并成功：显示结果并链接到合并后的文件 */}
-              {mergeTask?.status === 'completed' && (mergeTask.outputFileId ?? mergeTask.output_file_id) && (
-                <div className="rounded border border-green-200 bg-green-50 px-3 py-2">
-                  <span className="text-green-800 font-medium">合并结果：</span>
-                  <Button
-                    type="link"
-                    icon={<FileOutlined />}
-                    className="p-0 h-auto text-green-700 font-medium"
-                    onClick={() => navigate(`/files/${mergeTask.outputFileId ?? mergeTask.output_file_id}`)}
-                  >
-                    查看合并后的文件
-                  </Button>
-                </div>
-              )}
-              
-              <div className="flex gap-4">
-                <Button
-                  type="primary"
-                  size="large"
-                  icon={<PlayCircleOutlined />}
-                  onClick={handleStartMerge}
-                  loading={loading}
-                  disabled={isMerging || selectedFiles.length < 2}
-                  className="flex-1"
-                >
-                  开始合并
-                </Button>
-                
-                {isMerging && (
-                  <Button
-                    danger
-                    size="large"
-                    icon={<StopOutlined />}
-                    onClick={handleCancelMerge}
-                  >
-                    取消
-                  </Button>
-                )}
-              </div>
-            </div>
-          </Card>
+          <MergeControlCard
+            task={mergeTask}
+            isMerging={isMerging}
+            starting={loading}
+            canStart={selectedFiles.length >= 2}
+            onStart={handleStartMerge}
+            onCancel={handleCancelMerge}
+            onOpenOutput={(fileId) => navigate(`/files/${fileId}`)}
+          />
         </div>
       </div>
     </div>
