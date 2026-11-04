@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from "react";
+import { useState, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   Table,
@@ -6,23 +6,14 @@ import {
   Typography,
   message,
   Modal,
-  Upload,
   Space,
   Tag,
   Popconfirm,
-  Slider,
   Select,
-  Divider,
   Spin,
-  InputNumber,
-  Row,
-  Col,
   Dropdown,
-  Alert,
   Tree,
   Input,
-  Form,
-  Radio,
 } from "antd";
 import type { MenuProps } from "antd";
 import {
@@ -46,27 +37,20 @@ import {
   ApartmentOutlined,
 } from "@ant-design/icons";
 import type { ColumnsType } from "antd/es/table";
-import type { RcFile, UploadFile } from "antd/es/upload/interface";
-import { fileApi, asrApi, type ASRTaskProgress, type Folder } from "@/services/api";
+import { fileApi, type ASRTaskProgress, type Folder } from "@/services/api";
 import type { FileRecord } from "@/types";
-import Waveform from "@/components/Waveform";
-import { formatTime } from "@/utils/audio";
+import { ConvertModal } from "@/components/filemanager/ConvertModal";
+import { RecognizeModal } from "@/components/filemanager/RecognizeModal";
+import { SplitModal } from "@/components/filemanager/SplitModal";
+import { UploadModal } from "@/components/filemanager/UploadModal";
+import { FolderNameModal } from "@/components/filemanager/FolderNameModal";
+import { FolderPickerModal } from "@/components/filemanager/FolderPickerModal";
+import { ParentPickerModal } from "@/components/filemanager/ParentPickerModal";
+import { TrimModal } from "@/components/filemanager/TrimModal";
 
-const { Title, Text } = Typography;
-const { Dragger } = Upload;
+const { Title } = Typography;
 
 const FILE_MANAGER_LAST_FOLDER_KEY = "file-manager-last-folder-id";
-
-const MODEL_OPTIONS = [
-  { value: "Qwen3-ASR-1.7B", label: "Qwen3-ASR-1.7B (推荐)" },
-];
-
-const AUDIO_FORMATS = {
-  MP3: { description: "MP3 - 通用格式，体积小" },
-  WAV: { description: "WAV - 无损，体积大" },
-  FLAC: { description: "FLAC - 无损压缩" },
-  OGG: { description: "OGG - 开源格式" },
-};
 
 export default function FileManager() {
   const navigate = useNavigate();
@@ -78,31 +62,14 @@ export default function FileManager() {
     total: 0,
   });
   const [uploadModalVisible, setUploadModalVisible] = useState(false);
-  const [uploadDescriptions, setUploadDescriptions] = useState<Record<string, string>>({});
-  const [fileList, setFileList] = useState<UploadFile[]>([]);
   const [splitModalVisible, setSplitModalVisible] = useState(false);
   const [convertModalVisible, setConvertModalVisible] = useState(false);
-  const [splitDuration, setSplitDuration] = useState(300);
-  const [splitSnapSearchSec, setSplitSnapSearchSec] = useState(2.5);
-  const [targetFormat, setTargetFormat] = useState("MP3");
   const [splitTargetId, setSplitTargetId] = useState<string | null>(null);
   const [convertTargetId, setConvertTargetId] = useState<string | null>(null);
-  const [splitExistingChildren, setSplitExistingChildren] = useState<number>(0);
-  const [splitting, setSplitting] = useState(false);
-  const [converting, setConverting] = useState(false);
-  const [uploading, setUploading] = useState(false);
-  const [uploadError, setUploadError] = useState<React.ReactNode>(null);
   const [recognizing, setRecognizing] = useState(false);
   const [recognizeProgress, setRecognizeProgress] = useState<ASRTaskProgress | null>(null);
   const [trimModalVisible, setTrimModalVisible] = useState(false);
-  const [trimTargetId, setTrimTargetId] = useState<string | null>(null);
   const [trimTargetFile, setTrimTargetFile] = useState<FileRecord | null>(null);
-  const [trimStartTime, setTrimStartTime] = useState(0);
-  const [trimEndTime, setTrimEndTime] = useState(0);
-  const [trimming, setTrimming] = useState(false);
-  const audioRef = useRef<HTMLAudioElement>(null);
-  const [audioBuffer, setAudioBuffer] = useState<AudioBuffer | null>(null);
-  const audioContextRef = useRef<AudioContext | null>(null);
 
   // Folder states（从 localStorage 恢复上次选中的目录）
   const [folders, setFolders] = useState<Folder[]>([]);
@@ -122,27 +89,13 @@ export default function FileManager() {
   const [createFolderParentId, setCreateFolderParentId] = useState<
     string | null
   >(null);
-  const [folderForm] = Form.useForm();
   const [editingFolder, setEditingFolder] = useState<Folder | null>(null);
   const [editFolderModalVisible, setEditFolderModalVisible] = useState(false);
-  const [editFolderForm] = Form.useForm();
   const [moveFileModalVisible, setMoveFileModalVisible] = useState(false);
   const [moveTargetFileId, setMoveTargetFileId] = useState<string | null>(null);
   // 设为子文件：从文件列表里挑一个父文件
   const [parentPickerVisible, setParentPickerVisible] = useState(false);
   const [parentTargetIds, setParentTargetIds] = useState<string[]>([]);
-  const [parentCandidates, setParentCandidates] = useState<FileRecord[]>([]);
-  const [parentCandidatesLoading, setParentCandidatesLoading] = useState(false);
-  const [parentCandidateSearch, setParentCandidateSearch] = useState("");
-  const [parentCandidateType, setParentCandidateType] = useState<"audio" | "video" | "all">("audio");
-  const [parentCandidatePagination, setParentCandidatePagination] = useState({
-    current: 1,
-    pageSize: 10,
-    total: 0,
-  });
-  const [selectedParentFile, setSelectedParentFile] = useState<FileRecord | null>(null);
-  const [settingParent, setSettingParent] = useState(false);
-  const [parentCandidateFolderId, setParentCandidateFolderId] = useState<string | null>(null);
   const [moveFolderModalVisible, setMoveFolderModalVisible] = useState(false);
   const [moveTargetFolderId, setMoveTargetFolderId] = useState<string | null>(
     null,
@@ -156,13 +109,6 @@ export default function FileManager() {
   const [recognizeModalVisible, setRecognizeModalVisible] = useState(false);
   const [recognizeTargetFile, setRecognizeTargetFile] =
     useState<FileRecord | null>(null);
-  const [recognizeModel, setRecognizeModel] = useState("Qwen3-ASR-1.7B");
-  const [recognizeGenerateLyrics, setRecognizeGenerateLyrics] = useState(true);
-  const [recognizeGenerateSubtitle, setRecognizeGenerateSubtitle] =
-    useState(true);
-  const [recognizeGenerateText, setRecognizeGenerateText] = useState(true);
-  const [recognizeMaxSplitDuration, setRecognizeMaxSplitDuration] =
-    useState(300);
 
   // Sorting states
   const [sortField, setSortField] = useState<string | undefined>(undefined);
@@ -266,15 +212,6 @@ export default function FileManager() {
     }
   }, [folders, selectedFolderId]);
 
-  useEffect(() => {
-    audioContextRef.current = new AudioContext();
-    return () => {
-      if (audioContextRef.current) {
-        audioContextRef.current.close();
-      }
-    };
-  }, []);
-
   const handleMainFileClick = (record: FileRecord) => {
     navigate(`/files/${record.id}`);
   };
@@ -330,204 +267,14 @@ export default function FileManager() {
     message.success("开始下载");
   };
 
-  const openTrimModal = async (fileId: string, record: FileRecord) => {
-    setTrimTargetId(fileId);
+  const openTrimModal = (_fileId: string, record: FileRecord) => {
     setTrimTargetFile(record);
-    setTrimStartTime(0);
-    setTrimEndTime(record.duration || 0);
     setTrimModalVisible(true);
-    setAudioBuffer(null);
-
-    try {
-      const url = fileApi.getStreamUrl(fileId);
-      const response = await fetch(url);
-      const arrayBuffer = await response.arrayBuffer();
-
-      if (audioContextRef.current) {
-        const buffer =
-          await audioContextRef.current.decodeAudioData(arrayBuffer);
-        setAudioBuffer(buffer);
-      }
-    } catch (error) {
-      console.error("Failed to load audio for waveform:", error);
-    }
   };
 
-  const handleTrim = async () => {
-    if (!trimTargetId || !trimTargetFile) return;
-
-    if (trimStartTime >= trimEndTime) {
-      message.error("开始时间必须小于结束时间");
-      return;
-    }
-
-    setTrimming(true);
-    try {
-      const result = await fileApi.trim(
-        trimTargetId,
-        trimStartTime,
-        trimEndTime,
-      );
-      message.success(result.message || "剪切成功");
-      setTrimModalVisible(false);
-      fetchData(pagination.current, selectedFolderId);
-    } catch (error) {
-      message.error("剪切失败");
-    } finally {
-      setTrimming(false);
-    }
-  };
-
-  const formatToMMSS = (value: number | undefined): string => {
-    if (value === undefined) return "00:00";
-    const mins = Math.floor(value / 60);
-    const secs = Math.floor(value % 60);
-    return `${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`;
-  };
-
-  const parseMMSS = (displayValue: string | undefined): number => {
-    if (!displayValue) return 0;
-    const parts = displayValue.split(":");
-    if (parts.length === 2) {
-      const mins = parseInt(parts[0], 10);
-      const secs = parseInt(parts[1], 10);
-      if (!isNaN(mins) && !isNaN(secs)) {
-        return mins * 60 + secs;
-      }
-    }
-    const num = parseFloat(displayValue);
-    return isNaN(num) ? 0 : num;
-  };
-
-  const handleSelectionChange = (start: number, end: number) => {
-    setTrimStartTime(start);
-    setTrimEndTime(end);
-  };
-
-  const handleStartTimeChange = (value: number | null) => {
-    if (value === null || !trimTargetFile) return;
-    const newStart = Math.max(0, Math.min(value, trimEndTime - 0.1));
-    setTrimStartTime(newStart);
-  };
-
-  const handleEndTimeChange = (value: number | null) => {
-    if (value === null || !trimTargetFile) return;
-    const newEnd = Math.min(
-      trimTargetFile.duration || 0,
-      Math.max(value, trimStartTime + 0.1),
-    );
-    setTrimEndTime(newEnd);
-  };
-
-  const handleUpload = async () => {
-    if (fileList.length === 0) {
-      setUploadError("请选择文件");
-      return;
-    }
-
-    const files = fileList
-      .map((f) => f.originFileObj)
-      .filter((f): f is RcFile => f != null);
-    if (files.length === 0) {
-      setUploadError("请选择有效文件");
-      return;
-    }
-
-    const descriptions = fileList.map((f) => uploadDescriptions[f.uid ?? f.name] ?? "");
-
-    setUploading(true);
-    setUploadError(null);
-
-    try {
-      const { results } = await fileApi.uploadBatch(
-        files,
-        selectedFolderId,
-        descriptions,
-      );
-
-      const failed = results.filter((r) => "error" in r && r.error);
-      const alreadyExists = results.filter((r) => r.already_exists);
-      const succeeded = results.filter((r) => r.id && !("error" in r && r.error));
-
-      if (failed.length > 0) {
-        setUploadError(
-          <span>
-            部分上传失败：
-            {failed.map((r, i) => (
-              <span key={i}>
-                {r.original_filename}: {r.error ?? r.message}
-              </span>
-            ))}
-          </span>,
-        );
-      } else if (alreadyExists.length > 0 && succeeded.length === 0) {
-        setUploadError(
-          <span>
-            {alreadyExists.length} 个文件已存在，已跳过。
-            {alreadyExists[0].id && (
-              <>
-                {" "}
-                <a
-                  onClick={() => navigate(`/files/${alreadyExists[0].id}`)}
-                  style={{ color: "var(--brand)", cursor: "pointer" }}
-                >
-                  查看第一个
-                </a>
-              </>
-            )}
-          </span>,
-        );
-        setUploading(false);
-        return;
-      }
-
-      setUploadModalVisible(false);
-      setFileList([]);
-      setUploadDescriptions({});
-      fetchData(1, selectedFolderId);
-      if (failed.length > 0) {
-        message.error(`上传完成，其中 ${failed.length} 个失败：${failed.map((r) => r.original_filename).join("、")}`);
-      } else {
-        message.success(
-          succeeded.length > 0
-            ? `成功上传 ${succeeded.length} 个文件${alreadyExists.length > 0 ? `，${alreadyExists.length} 个已存在已跳过` : ""}`
-            : "上传完成",
-        );
-      }
-    } catch (error) {
-      const errorMessage = (error as Error).message;
-      setUploadError(`上传失败: ${errorMessage}`);
-    } finally {
-      setUploading(false);
-    }
-  };
-
-  const openSplitModal = async (fileId: string) => {
+  const openSplitModal = (fileId: string) => {
     setSplitTargetId(fileId);
-    try {
-      const childFiles = await fileApi.getChildren(fileId);
-      setSplitExistingChildren(childFiles.length);
-    } catch {
-      setSplitExistingChildren(0);
-    }
     setSplitModalVisible(true);
-  };
-
-  const handleSplit = async () => {
-    if (!splitTargetId) return;
-
-    setSplitting(true);
-    try {
-      const result = await fileApi.split(splitTargetId, splitDuration, splitSnapSearchSec);
-      message.success(result.message || "拆分成功");
-      setSplitModalVisible(false);
-      setSplitExistingChildren(0);
-      fetchData(pagination.current, selectedFolderId);
-    } catch (error) {
-      message.error("拆分失败");
-    } finally {
-      setSplitting(false);
-    }
   };
 
   const openConvertModal = (fileId: string) => {
@@ -535,67 +282,9 @@ export default function FileManager() {
     setConvertModalVisible(true);
   };
 
-  const handleConvert = async () => {
-    if (!convertTargetId) return;
-
-    setConverting(true);
-    try {
-      const result = await fileApi.convert(convertTargetId, targetFormat);
-      message.success(result.message || "转换成功");
-      setConvertModalVisible(false);
-      fetchData(pagination.current, selectedFolderId);
-    } catch (error) {
-      message.error("转换失败");
-    } finally {
-      setConverting(false);
-    }
-  };
-
   const openRecognizeModal = (file: FileRecord) => {
     setRecognizeTargetFile(file);
     setRecognizeModalVisible(true);
-  };
-
-  const handleRecognizeConfirm = async () => {
-    if (!recognizeTargetFile) return;
-
-    setRecognizing(true);
-    setRecognizeProgress(null);
-    setRecognizeModalVisible(false);
-
-    try {
-      const isLongFile =
-        (recognizeTargetFile.children_count ?? 0) === 0 &&
-        (recognizeTargetFile.duration ?? 0) > 600;
-      const maxSplit = isLongFile ? recognizeMaxSplitDuration : undefined;
-      const options = {
-        generateLyrics: recognizeGenerateLyrics,
-        generateSubtitle: recognizeGenerateSubtitle,
-        generateText: recognizeGenerateText,
-      };
-
-      const result = await asrApi.recognizeFile(
-        recognizeTargetFile.id,
-        recognizeModel,
-        maxSplit,
-        options,
-        recognizeTargetFile.file_type as "audio" | "video",
-        (progress) => setRecognizeProgress(progress),
-      );
-
-      message.success(result.summary || "识别完成");
-      if (result.warnings?.length) {
-        message.warning(`部分分段失败：${result.warnings[0]}`);
-      }
-
-      setRecognizeTargetFile(null);
-      fetchData(pagination.current, selectedFolderId);
-    } catch (error) {
-      message.error("识别失败: " + (error as Error).message);
-    } finally {
-      setRecognizing(false);
-      setRecognizeProgress(null);
-    }
   };
 
   const formatDuration = (seconds: number | null) => {
@@ -956,28 +645,26 @@ export default function FileManager() {
   ];
 
   // Folder operations
-  const handleCreateFolder = async (values: { name: string }) => {
+  const handleCreateFolder = async (name: string) => {
     try {
-      await fileApi.createFolder(values.name, createFolderParentId);
+      await fileApi.createFolder(name, createFolderParentId);
       message.success("创建成功");
       setCreateFolderModalVisible(false);
-      folderForm.resetFields();
       fetchFolders();
-    } catch (error) {
+    } catch {
       message.error("创建失败");
     }
   };
 
-  const handleEditFolder = async (values: { name: string }) => {
+  const handleEditFolder = async (name: string) => {
     if (!editingFolder) return;
     try {
-      await fileApi.updateFolder(editingFolder.id, values.name);
+      await fileApi.updateFolder(editingFolder.id, name);
       message.success("更新成功");
       setEditFolderModalVisible(false);
       setEditingFolder(null);
-      editFolderForm.resetFields();
       fetchFolders();
-    } catch (error) {
+    } catch {
       message.error("更新失败");
     }
   };
@@ -1008,70 +695,13 @@ export default function FileManager() {
     }
   };
 
-  const fetchParentCandidates = async (
-    page: number = 1,
-    search: string = parentCandidateSearch,
-    mediaType: "audio" | "video" | "all" = parentCandidateType,
-    folderId: string | null = parentCandidateFolderId,
-    excludeIds: string[] = parentTargetIds,
-  ) => {
-    setParentCandidatesLoading(true);
-    try {
-      const response = await fileApi.getList(page, parentCandidatePagination.pageSize, folderId, {
-        search: search.trim() || undefined,
-        media_type: mediaType === "all" ? undefined : mediaType,
-      });
-      // 不能把自己设成自己的父文件
-      setParentCandidates((response.items as FileRecord[]).filter((f) => !excludeIds.includes(f.id)));
-      setParentCandidatePagination((prev) => ({ ...prev, current: page, total: response.total }));
-    } catch (error) {
-      message.error("加载文件列表失败");
-    } finally {
-      setParentCandidatesLoading(false);
-    }
-  };
-
   const openParentPicker = (targetIds: string[]) => {
     if (targetIds.length === 0) {
       message.warning("请先选择要设置的文件");
       return;
     }
     setParentTargetIds(targetIds);
-    setSelectedParentFile(null);
-    setParentCandidateSearch("");
-    // 默认定位到文件管理当前所在的目录，父文件一般就在同一目录
-    setParentCandidateFolderId(selectedFolderId);
     setParentPickerVisible(true);
-    fetchParentCandidates(1, "", parentCandidateType, selectedFolderId, targetIds);
-  };
-
-  const handleConfirmParent = async () => {
-    if (!selectedParentFile || parentTargetIds.length === 0) return;
-    setSettingParent(true);
-    try {
-      let done = 0;
-      const failures: string[] = [];
-      for (const fileId of parentTargetIds) {
-        try {
-          await fileApi.setParent(fileId, selectedParentFile.id);
-          done += 1;
-        } catch (error) {
-          failures.push((error as Error).message || fileId);
-        }
-      }
-      if (done > 0) {
-        message.success(`已将 ${done} 个文件设为「${selectedParentFile.original_filename}」的子文件`);
-      }
-      if (failures.length > 0) {
-        message.error(`${failures.length} 个文件设置失败：${failures[0]}`);
-      }
-      setParentPickerVisible(false);
-      setSelectedParentFile(null);
-      setSelectedRowKeys([]);
-      fetchData(pagination.current, selectedFolderId);
-    } finally {
-      setSettingParent(false);
-    }
   };
 
   const handleMoveFolder = async (targetParentId: string | null) => {
@@ -1154,7 +784,6 @@ export default function FileManager() {
       onClick: (e) => {
         e.domEvent.stopPropagation();
         setEditingFolder(folder);
-        editFolderForm.setFieldsValue({ name: folder.name });
         setEditFolderModalVisible(true);
       },
     },
@@ -1263,31 +892,6 @@ export default function FileManager() {
   ];
 
   // 设为子文件弹窗里的目录树（纯选择，无右键菜单）
-  const buildPickerFolderTree = (folderList: Folder[]): any[] =>
-    folderList.map((folder) => ({
-      key: folder.id,
-      title: (
-        <span className="flex items-center gap-1">
-          <FolderOutlined className="text-yellow-500" />
-          {folder.name}
-        </span>
-      ),
-      children: folder.children ? buildPickerFolderTree(folder.children) : [],
-    }));
-
-  const parentPickerTreeData = [
-    {
-      key: "root",
-      title: (
-        <span className="flex items-center gap-1">
-          <FolderOpenOutlined className="text-yellow-500" />
-          根目录
-        </span>
-      ),
-      children: buildPickerFolderTree(folders),
-    },
-  ];
-
   // 移动文件夹弹窗用树：排除当前要移动的文件夹及其所有子目录，避免移入自身或子目录
   const buildMoveFolderTreeData = (
     folderList: Folder[],
@@ -1621,556 +1225,125 @@ export default function FileManager() {
         </div>
       </Spin>
 
-      <Modal
-        title="上传文件"
+      <UploadModal
         open={uploadModalVisible}
-        onOk={handleUpload}
-        onCancel={() => {
-          setUploadModalVisible(false);
-          setFileList([]);
-          setUploadDescriptions({});
-          setUploadError(null);
-        }}
-        confirmLoading={uploading}
-        width={640}
-      >
-        <p className="text-gray-500 mb-2">
-          将上传到：
-          {selectedFolderId
+        folderId={selectedFolderId}
+        folderName={
+          selectedFolderId
             ? (findFolderInTree(folders, selectedFolderId)?.name ?? "当前目录")
-            : "根目录"}
-        </p>
-        {uploadError && (
-          <Alert
-            message={uploadError}
-            type="error"
-            showIcon
-            closable
-            onClose={() => setUploadError(null)}
-            className="mb-4"
-          />
-        )}
+            : "根目录"
+        }
+        onClose={() => setUploadModalVisible(false)}
+        onUploaded={() => fetchData(1, selectedFolderId)}
+      />
 
-        <Dragger
-          fileList={fileList}
-          beforeUpload={() => false}
-          onChange={(info) => {
-            const nextList = info.fileList;
-            setFileList(nextList);
-            setUploadDescriptions((prev) => {
-              const next = { ...prev };
-              const keys = new Set(nextList.map((f) => f.uid ?? f.name));
-              Object.keys(next).forEach((k) => {
-                if (!keys.has(k)) delete next[k];
-              });
-              nextList.forEach((f) => {
-                const key = f.uid ?? f.name;
-                if (!(key in next)) next[key] = "";
-              });
-              return next;
-            });
-            setUploadError(null);
-          }}
-          maxCount={50}
-          multiple
-        >
-          <p className="ant-upload-drag-icon">
-            <UploadOutlined />
-          </p>
-          <p className="ant-upload-text">点击或拖拽文件到此区域，可多选</p>
-          <p className="ant-upload-hint">支持音频、视频、字幕等多种文件上传，每个文件可单独填写描述</p>
-        </Dragger>
-
-        {fileList.length > 0 && (
-          <div className="mt-4 mb-2">
-            <Text type="secondary" className="block mb-2">
-              为每个文件填写描述（选填）
-            </Text>
-            <div className="space-y-3 max-h-64 overflow-y-auto pr-2">
-              {fileList.map((file) => (
-                <div key={file.uid ?? file.name} className="flex flex-col gap-1">
-                  <Text className="text-xs text-gray-600 truncate" title={file.name}>
-                    {file.name}
-                  </Text>
-                  <Input.TextArea
-                    value={uploadDescriptions[file.uid ?? file.name] ?? ""}
-                    onChange={(e) =>
-                      setUploadDescriptions((prev) => ({
-                        ...prev,
-                        [file.uid ?? file.name]: e.target.value,
-                      }))
-                    }
-                    placeholder="选填，便于日后查找"
-                    rows={2}
-                    maxLength={2000}
-                    showCount
-                    className="text-sm"
-                  />
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-      </Modal>
-
-      <Modal
-        title="拆分音频"
+      <SplitModal
         open={splitModalVisible}
-        onOk={handleSplit}
-        onCancel={() => setSplitModalVisible(false)}
-        confirmLoading={splitting}
-        okText="确定拆分"
-        cancelText="取消"
-      >
-        {splitExistingChildren > 0 && (
-          <div className="mb-4 p-3 bg-orange-50 border border-orange-200 rounded">
-            <Text type="warning" strong>
-              该文件已有 {splitExistingChildren} 个拆分子文件
-            </Text>
-            <br />
-            <Text type="secondary">
-              重新拆分将删除现有的子文件及其识别记录，是否继续？
-            </Text>
-          </div>
-        )}
-        <p className="mb-4">将音频按静音拆分为多个片段</p>
-        <p className="mb-2">最大分段时长: {splitDuration} 秒</p>
-        <Slider
-          min={30}
-          max={180}
-          step={30}
-          value={splitDuration}
-          onChange={setSplitDuration}
-        />
-        <p className="mb-2 mt-4">停顿对齐回搜: {splitSnapSearchSec} 秒</p>
-        <Slider
-          min={0}
-          max={15}
-          step={0.5}
-          value={splitSnapSearchSec}
-          onChange={setSplitSnapSearchSec}
-        />
-        <Text type="secondary" className="text-xs block mt-1">
-          单段达到上限时，在截止点前回搜该时长内的最低音量点，减轻切在句中；0 为不避让
-        </Text>
-      </Modal>
+        fileId={splitTargetId}
+        onClose={() => {
+          setSplitModalVisible(false);
+          setSplitTargetId(null);
+        }}
+        onDone={() => fetchData(pagination.current, selectedFolderId)}
+      />
 
-      <Modal
-        title="格式转换"
+      <ConvertModal
         open={convertModalVisible}
-        onOk={handleConvert}
-        onCancel={() => setConvertModalVisible(false)}
-        confirmLoading={converting}
-        okText="确定转换"
-        cancelText="取消"
-      >
-        <p className="mb-4">转换音频格式</p>
-        <Select
-          value={targetFormat}
-          onChange={setTargetFormat}
-          className="w-full"
-          options={Object.entries(AUDIO_FORMATS).map(([key, value]) => ({
-            value: key,
-            label: value.description,
-          }))}
-        />
-      </Modal>
+        fileId={convertTargetId}
+        onClose={() => {
+          setConvertModalVisible(false);
+          setConvertTargetId(null);
+        }}
+        onDone={() => fetchData(pagination.current, selectedFolderId)}
+      />
 
-      <Modal
-        title="语音识别"
+      <RecognizeModal
         open={recognizeModalVisible}
-        onCancel={() => {
+        file={recognizeTargetFile}
+        onClose={() => {
           setRecognizeModalVisible(false);
           setRecognizeTargetFile(null);
         }}
-        onOk={handleRecognizeConfirm}
-        confirmLoading={recognizing}
-        okText="开始识别"
-        cancelText="取消"
-        destroyOnClose
-      >
-        <div className="space-y-4">
-          <div>
-            <label className="block mb-2 font-medium">选择模型</label>
-            <Select
-              value={recognizeModel}
-              onChange={setRecognizeModel}
-              options={MODEL_OPTIONS}
-              className="w-full max-w-xs"
-            />
-          </div>
-
-          <div>
-            <label className="block mb-2 font-medium">生成选项</label>
-            <div className="flex flex-wrap gap-4">
-              <Radio.Group
-                value={recognizeGenerateLyrics}
-                onChange={(e) => setRecognizeGenerateLyrics(e.target.value)}
-              >
-                <Radio.Button value={true}>生成歌词文件 (.lrc)</Radio.Button>
-                <Radio.Button value={false}>不生成歌词</Radio.Button>
-              </Radio.Group>
-              <Radio.Group
-                value={recognizeGenerateSubtitle}
-                onChange={(e) => setRecognizeGenerateSubtitle(e.target.value)}
-              >
-                <Radio.Button value={true}>生成字幕文件 (.srt)</Radio.Button>
-                <Radio.Button value={false}>不生成字幕</Radio.Button>
-              </Radio.Group>
-              <Radio.Group
-                value={recognizeGenerateText}
-                onChange={(e) => setRecognizeGenerateText(e.target.value)}
-              >
-                <Radio.Button value={true}>生成纯文本文件 (.txt)</Radio.Button>
-                <Radio.Button value={false}>不生成文本</Radio.Button>
-              </Radio.Group>
-            </div>
-          </div>
-
-          {recognizeTargetFile &&
-            (recognizeTargetFile.children_count ?? 0) === 0 &&
-            (recognizeTargetFile.duration ?? 0) > 600 && (
-              <div>
-                <label className="block mb-2 font-medium">
-                  最大分段时长（秒）
-                </label>
-                <div className="flex items-center gap-4">
-                  <Slider
-                    min={30}
-                    max={180}
-                    step={30}
-                    value={recognizeMaxSplitDuration}
-                    onChange={setRecognizeMaxSplitDuration}
-                    className="flex-1"
-                  />
-                  <Text>{recognizeMaxSplitDuration} 秒</Text>
-                </div>
-                <Text type="secondary" className="text-xs">
-                  长音频将按静音自动拆分，此值为单段最大时长
-                </Text>
-              </div>
-            )}
-        </div>
-      </Modal>
-
-      <Modal
-        title="剪切音频"
+        onProgress={setRecognizeProgress}
+        onBusyChange={setRecognizing}
+        onDone={() => fetchData(pagination.current, selectedFolderId)}
+      />
+      <TrimModal
         open={trimModalVisible}
-        onOk={handleTrim}
-        onCancel={() => setTrimModalVisible(false)}
-        confirmLoading={trimming}
-        okText="确定剪切"
-        cancelText="取消"
-        width={800}
-      >
-        {trimTargetFile && (
-          <div className="space-y-4">
-            <div className="text-gray-600">
-              <Text strong>文件: </Text>
-              <Text>{trimTargetFile.original_filename}</Text>
-              <Text className="ml-4" type="secondary">
-                总时长: {formatDuration(trimTargetFile.duration)}
-              </Text>
-            </div>
-
-            <Divider>音频预览</Divider>
-            <audio
-              ref={audioRef}
-              controls
-              src={fileApi.getStreamUrl(trimTargetFile.id)}
-              className="w-full"
-            />
-
-            <Divider>选择片段</Divider>
-            <div className="space-y-4">
-              {audioBuffer ? (
-                <Waveform
-                  audioBuffer={audioBuffer}
-                  currentTime={0}
-                  duration={trimTargetFile.duration || 0}
-                  selectionStart={trimStartTime}
-                  selectionEnd={trimEndTime}
-                  onSelectionChange={handleSelectionChange}
-                  mode="select"
-                />
-              ) : (
-                <div className="h-40 flex items-center justify-center border border-gray-300 rounded">
-                  <Spin tip="加载波形中..." />
-                </div>
-              )}
-
-              <div className="border-t pt-4">
-                <div className="text-xs text-gray-500 mb-2 font-medium">
-                  选择片段时间调整
-                </div>
-                <Row gutter={16} align="middle">
-                  <Col span={8}>
-                    <div className="text-xs text-gray-500 mb-1">开始时间</div>
-                    <InputNumber
-                      value={trimStartTime}
-                      onChange={handleStartTimeChange}
-                      min={0}
-                      max={trimEndTime}
-                      step={0.1}
-                      precision={1}
-                      className="w-full"
-                      formatter={formatToMMSS}
-                      parser={parseMMSS}
-                    />
-                  </Col>
-                  <Col span={8} className="text-center">
-                    <div className="text-xs text-gray-500 mb-1">选择时长</div>
-                    <div className="text-sm font-medium text-blue-600">
-                      {formatTime(trimEndTime - trimStartTime)}
-                    </div>
-                  </Col>
-                  <Col span={8}>
-                    <div className="text-xs text-gray-500 mb-1">结束时间</div>
-                    <InputNumber
-                      value={trimEndTime}
-                      onChange={handleEndTimeChange}
-                      min={trimStartTime}
-                      max={trimTargetFile.duration || 0}
-                      step={0.1}
-                      precision={1}
-                      className="w-full"
-                      formatter={formatToMMSS}
-                      parser={parseMMSS}
-                    />
-                  </Col>
-                </Row>
-              </div>
-            </div>
-
-            <div className="p-3 bg-blue-50 rounded">
-              <Text type="secondary">
-                剪切将生成新的原始文件，原文件保持不变
-              </Text>
-            </div>
-          </div>
-        )}
-      </Modal>
-
-      {/* Create Folder Modal */}
-      <Modal
-        title="新建文件夹"
-        open={createFolderModalVisible}
-        onOk={() => folderForm.submit()}
-        onCancel={() => {
-          setCreateFolderModalVisible(false);
-          folderForm.resetFields();
+        file={trimTargetFile}
+        onClose={() => {
+          setTrimModalVisible(false);
+          setTrimTargetFile(null);
         }}
-      >
-        <Form form={folderForm} onFinish={handleCreateFolder} layout="vertical">
-          <Form.Item
-            name="name"
-            label="文件夹名称"
-            rules={[{ required: true, message: "请输入文件夹名称" }]}
-          >
-            <Input placeholder="请输入文件夹名称" />
-          </Form.Item>
-        </Form>
-      </Modal>
+        onDone={() => fetchData(pagination.current, selectedFolderId)}
+      />
 
-      {/* Edit Folder Modal */}
-      <Modal
-        title="重命名文件夹"
+
+      <FolderNameModal
+        open={createFolderModalVisible}
+        title="新建文件夹"
+        onCancel={() => setCreateFolderModalVisible(false)}
+        onConfirm={(name) => handleCreateFolder(name)}
+      />
+
+      <FolderNameModal
         open={editFolderModalVisible}
-        onOk={() => editFolderForm.submit()}
+        title="重命名文件夹"
+        initialName={editingFolder?.name ?? ""}
         onCancel={() => {
           setEditFolderModalVisible(false);
           setEditingFolder(null);
-          editFolderForm.resetFields();
         }}
-      >
-        <Form
-          form={editFolderForm}
-          onFinish={handleEditFolder}
-          layout="vertical"
-        >
-          <Form.Item
-            name="name"
-            label="文件夹名称"
-            rules={[{ required: true, message: "请输入文件夹名称" }]}
-          >
-            <Input placeholder="请输入文件夹名称" />
-          </Form.Item>
-        </Form>
-      </Modal>
+        onConfirm={(name) => handleEditFolder(name)}
+      />
 
-      {/* Set Parent (设为子文件) Modal */}
-      <Modal
-        title={
-          parentTargetIds.length > 1
-            ? `把 ${parentTargetIds.length} 个文件设为子文件`
-            : "设为子文件"
-        }
+
+      <ParentPickerModal
         open={parentPickerVisible}
-        onCancel={() => {
-          setParentPickerVisible(false);
-          setSelectedParentFile(null);
+        targetIds={parentTargetIds}
+        folders={folders}
+        defaultFolderId={selectedFolderId}
+        onCancel={() => setParentPickerVisible(false)}
+        onDone={() => {
+          setSelectedRowKeys([]);
+          fetchData(pagination.current, selectedFolderId);
         }}
-        onOk={handleConfirmParent}
-        okText="确定"
-        cancelText="取消"
-        confirmLoading={settingParent}
-        okButtonProps={{ disabled: !selectedParentFile }}
-        width={1000}
-      >
-        <div className="flex gap-3" style={{ minHeight: 380 }}>
-          <div
-            className="border border-gray-200 rounded flex-shrink-0"
-            style={{ width: 200, maxHeight: 420, overflow: "auto" }}
-          >
-            <Tree
-              treeData={parentPickerTreeData}
-              selectedKeys={[parentCandidateFolderId || "root"]}
-              defaultExpandAll
-              onSelect={(keys) => {
-                const key = keys[0];
-                // 重复点击已选中的节点时 keys 为空，保持当前目录不变
-                if (!key) return;
-                const folderId = key === "root" ? null : (key as string);
-                setParentCandidateFolderId(folderId);
-                fetchParentCandidates(1, parentCandidateSearch, parentCandidateType, folderId);
-              }}
-            />
-          </div>
-          <div className="flex-1" style={{ minWidth: 0 }}>
-            <div className="mb-3 flex items-center gap-2 flex-wrap">
-              <Input.Search
-                placeholder="搜索当前目录的文件名"
-                allowClear
-                size="small"
-                style={{ width: 200 }}
-                value={parentCandidateSearch}
-                onChange={(e) => setParentCandidateSearch(e.target.value)}
-                onSearch={(value) => fetchParentCandidates(1, value)}
-              />
-              <Radio.Group
-                size="small"
-                value={parentCandidateType}
-                onChange={(e) => {
-                  setParentCandidateType(e.target.value);
-                  fetchParentCandidates(1, parentCandidateSearch, e.target.value);
-                }}
-                options={[
-                  { label: "音频", value: "audio" },
-                  { label: "视频", value: "video" },
-                  { label: "全部", value: "all" },
-                ]}
-              />
-            </div>
-            <Table
-              size="small"
-              rowKey="id"
-              loading={parentCandidatesLoading}
-              dataSource={parentCandidates}
-              rowSelection={{
-                type: "radio",
-                selectedRowKeys: selectedParentFile ? [selectedParentFile.id] : [],
-                onChange: (_, rows) => setSelectedParentFile((rows[0] as FileRecord) || null),
-              }}
-              pagination={{
-                current: parentCandidatePagination.current,
-                pageSize: parentCandidatePagination.pageSize,
-                total: parentCandidatePagination.total,
-                showSizeChanger: false,
-                size: "small",
-                onChange: (page) => fetchParentCandidates(page),
-              }}
-              columns={[
-                { title: "文件名", dataIndex: "original_filename", ellipsis: true },
-                {
-                  title: "类型",
-                  dataIndex: "file_type",
-                  width: 70,
-                },
-                {
-                  title: "时长",
-                  dataIndex: "duration",
-                  width: 80,
-                  render: (v: number | null) => (v ? `${v.toFixed(1)}s` : "-"),
-                },
-                {
-                  title: "创建时间",
-                  dataIndex: "created_at",
-                  width: 160,
-                  render: (v: string) => (v ? new Date(v).toLocaleString() : "-"),
-                },
-              ]}
-              scroll={{ y: 300 }}
-            />
-          </div>
-        </div>
-        <Text type="secondary" className="text-xs">
-          选中的文件会成为它的子文件，只在它的「子文件列表」里，并随它一起删除
-        </Text>
-      </Modal>
+      />
 
-      {/* Move File Modal */}
-      <Modal
-        title="移动到文件夹"
+
+      <FolderPickerModal
         open={moveFileModalVisible}
+        title="移动到文件夹"
+        treeData={moveFileTreeData}
         onCancel={() => {
           setMoveFileModalVisible(false);
           setMoveTargetFileId(null);
         }}
-        footer={null}
-      >
-        <Tree
-          treeData={moveFileTreeData}
-          onSelect={(keys) => {
-            const key = keys[0];
-            if (key) {
-              handleMoveFile(key === "null" ? null : (key as string));
-            }
-          }}
-          defaultExpandAll
-        />
-      </Modal>
+        onPick={handleMoveFile}
+      />
 
-      {/* Move Folder Modal */}
-      <Modal
-        title="移动文件夹到"
+      <FolderPickerModal
         open={moveFolderModalVisible}
+        title="移动文件夹到"
+        treeData={moveFolderTreeData}
         onCancel={() => {
           setMoveFolderModalVisible(false);
           setMoveTargetFolderId(null);
         }}
-        footer={null}
-      >
-        <Tree
-          treeData={moveFolderTreeData}
-          onSelect={(keys) => {
-            const key = keys[0];
-            if (key) {
-              handleMoveFolder(key === "null" ? null : (key as string));
-            }
-          }}
-          defaultExpandAll
-        />
-      </Modal>
+        onPick={handleMoveFolder}
+      />
 
-      {/* Batch Move Modal */}
-      <Modal
-        title={`批量移动 ${selectedRowKeys.length} 个文件到文件夹`}
+      <FolderPickerModal
         open={batchMoveModalVisible}
+        title={`批量移动 ${selectedRowKeys.length} 个文件到文件夹`}
+        treeData={moveFileTreeData}
         onCancel={() => setBatchMoveModalVisible(false)}
-        footer={null}
-      >
-        <Tree
-          treeData={moveFileTreeData}
-          onSelect={(keys) => {
-            const key = keys[0];
-            if (key) {
-              handleBatchMove(key === "null" ? null : (key as string));
-              setBatchMoveModalVisible(false);
-            }
-          }}
-          defaultExpandAll
-        />
-      </Modal>
+        onPick={(folderId) => {
+          void handleBatchMove(folderId);
+          setBatchMoveModalVisible(false);
+        }}
+      />
+
     </div>
   );
 }
