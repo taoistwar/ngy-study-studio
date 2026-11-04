@@ -41,9 +41,10 @@ export interface TTSPreviewStatusItem {
 }
 
 export interface TTSPreviewGenerateParams {
-  mode: "all" | "voice" | "one";
+  mode: "all" | "voice" | "one" | "texts";
   voice_id?: string;
   preview_text_id?: string;
+  preview_text_ids?: string[];
   language?: string;
   speed?: number;
   priority?: number;

@@ -83,12 +83,15 @@ export default function VoiceManagement() {
           res.items.length > 0 && prev === null ? res.items[0].id : prev
         );
       })
-      .catch(() => {})
+      .catch((e) => setError(e?.response?.data?.detail ?? "预览文本加载失败"))
       .finally(() => setPreviewTextsLoading(false));
   };
 
   const loadPreviewStatus = () => {
-    ttsApi.getPreviewStatus().then((res) => setPreviewStatus(res.items)).catch(() => {});
+    ttsApi
+      .getPreviewStatus()
+      .then((res) => setPreviewStatus(res.items))
+      .catch((e) => setError(e?.response?.data?.detail ?? "预览状态加载失败"));
   };
 
   useEffect(() => {
@@ -102,7 +105,10 @@ export default function VoiceManagement() {
       : null;
 
   const loadVoices = () => {
-    ttsApi.getVoices().then((res) => setVoices(res.voices)).catch(() => {});
+    ttsApi
+      .getVoices()
+      .then((res) => setVoices(res.voices))
+      .catch((e) => setError(e?.response?.data?.detail ?? "音色列表加载失败"));
   };
 
   useEffect(() => {
@@ -180,39 +186,34 @@ export default function VoiceManagement() {
     if (!selectPreviewVoice || selectedPreviewTextIds.length === 0) return;
     setGenerateSpecifiedLoading(true);
     setError("");
-    let done = 0;
-    for (const previewTextId of selectedPreviewTextIds) {
-      try {
-        const res = await ttsApi.generatePreviewAudios({
-          mode: "one",
-          voice_id: selectPreviewVoice.id,
-          preview_text_id: previewTextId,
-          speed: 1.0,
-          language: "zh",
-        });
-        const itemErrors = res.errors ?? [];
-        if (itemErrors.length) {
-          const failed = itemErrors.map((item) => item.error).join("; ");
-          setError((prev) => (prev ? `${prev}; ` : "") + failed);
-        } else {
-          done++;
-        }
-      } catch (e) {
-        const detail =
-          (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail ??
-          (e instanceof Error ? e.message : "生成失败");
-        setError((prev) => (prev ? `${prev}; ` : "") + detail);
-      }
-    }
-    setGenerateSpecifiedLoading(false);
-    loadPreviewStatus();
-    if (done > 0) {
-      setError((prev) => (prev ? `${prev}; ` : "") + `已生成 ${done} 条`);
+    try {
+      // 一次任务处理勾选的全部文本，不再为每条文本串行占一个队列坑位
+      const res = await ttsApi.generatePreviewAudios({
+        mode: "texts",
+        voice_id: selectPreviewVoice.id,
+        preview_text_ids: selectedPreviewTextIds,
+        speed: 1.0,
+        language: "zh",
+      });
+      const failed = (res.errors ?? []).map((item) => item.error).join("; ");
+      setError(
+        [failed, `已生成 ${res.generated} 条，跳过 ${res.skipped} 条`]
+          .filter(Boolean)
+          .join("；")
+      );
       setTimeout(() => setError(""), 4000);
+      loadPreviewStatus();
+      setSelectPreviewModalVisible(false);
+      setSelectPreviewVoice(null);
+      setSelectedPreviewTextIds([]);
+    } catch (e) {
+      const detail =
+        (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail ??
+        (e instanceof Error ? e.message : "生成失败");
+      setError(detail);
+    } finally {
+      setGenerateSpecifiedLoading(false);
     }
-    setSelectPreviewModalVisible(false);
-    setSelectPreviewVoice(null);
-    setSelectedPreviewTextIds([]);
   };
 
   const voiceTypeLabel: Record<string, string> = {

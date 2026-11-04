@@ -172,7 +172,15 @@ class _GenerateFakeDB(_FakeDB):
         return [SimpleNamespace(id="Vivian", name="薇薇安", type="builtin")]
 
     def list_preview_texts(self):
-        return [SimpleNamespace(id="text1", text="你好")]
+        return [
+            SimpleNamespace(id="text1", text="你好"),
+            SimpleNamespace(id="text2", text="世界"),
+        ]
+
+    def get_preview_text(self, text_id):
+        return next(
+            (p for p in self.list_preview_texts() if p.id == text_id), None
+        )
 
 
 class TestPreviewEnqueue:
@@ -211,3 +219,68 @@ class TestPreviewEnqueue:
         )
         assert captured["priority"] == 0
         assert captured["payload"]["language"] == "English"
+
+
+class TestTextsMode:
+    def test_one_task_for_selected_texts_in_given_order(self, monkeypatch):
+        captured = {}
+
+        def fake_enqueue(task_type, title, payload, priority=0):
+            captured.update(payload=payload, priority=priority)
+            return {"id": "task1"}
+
+        monkeypatch.setattr(preview_router, "get_db", _GenerateFakeDB)
+        monkeypatch.setattr(preview_router, "enqueue_task", fake_enqueue)
+        res = asyncio.run(
+            preview_router.preview_generate(
+                preview_router.PreviewGenerateRequest(
+                    mode="texts",
+                    voice_id="Vivian",
+                    preview_text_ids=["text2", "text1"],
+                )
+            )
+        )
+        assert res["total"] == 2
+        assert captured["payload"]["preview_text_ids"] == ["text2", "text1"]
+
+    def test_missing_selected_text_is_rejected(self, monkeypatch):
+        monkeypatch.setattr(preview_router, "get_db", _GenerateFakeDB)
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(
+                preview_router.preview_generate(
+                    preview_router.PreviewGenerateRequest(
+                        mode="texts",
+                        voice_id="Vivian",
+                        preview_text_ids=["not-exist"],
+                    )
+                )
+            )
+        assert exc.value.status_code == 404
+
+    def test_empty_selection_is_rejected(self, monkeypatch):
+        monkeypatch.setattr(preview_router, "get_db", _GenerateFakeDB)
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(
+                preview_router.preview_generate(
+                    preview_router.PreviewGenerateRequest(
+                        mode="texts", voice_id="Vivian", preview_text_ids=[]
+                    )
+                )
+            )
+        assert exc.value.status_code == 400
+
+    def test_texts_mode_regenerates_existing_preview(self, monkeypatch):
+        fake = _PreviewFakeDB()
+        fake.get_preview_file_id = lambda _v, _t: "already-exists"
+        fake.calls = []
+
+        def fake_generate(db, voice, text, language, speed):
+            fake.calls.append((language, speed))
+            return b"RIFFfake", 24000
+
+        monkeypatch.setattr(preview_router, "get_db", lambda: fake)
+        monkeypatch.setattr(preview_router, "_generate_one_segment", fake_generate)
+        state = {}
+        preview_router._run_preview_job(state, "texts", ["design1"], ["text1"])
+        assert fake.calls == [("Chinese", 1.0)]
+        assert state["generated"] == 1

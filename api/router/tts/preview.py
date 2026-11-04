@@ -35,9 +35,10 @@ BATCH_PREVIEW_PRIORITY = -10
 
 
 class PreviewGenerateRequest(BaseModel):
-    mode: str  # "all" | "voice" | "one"
+    mode: str  # "all" | "voice" | "one" | "texts"
     voice_id: Optional[str] = None
     preview_text_id: Optional[str] = None
+    preview_text_ids: Optional[List[str]] = None  # "texts"：一次生成勾选的多条文本
     language: Optional[str] = "zh"  # 语言代码，进模型前转成语言名
     speed: Optional[float] = 1.0  # 语速倍率，1.0 为原始速度
     priority: int = 0
@@ -95,23 +96,26 @@ async def delete_preview_text(preview_text_id: str):
 @router.post("/preview/generate")
 async def preview_generate(req: PreviewGenerateRequest):
     """
-    启动预览音频生成任务：all（所有音色×所有文本）、voice（单音色）、one（单条，覆盖已有）。
+    启动预览音频生成任务：all（所有音色×所有文本）、voice（单音色）、
+    one（单条，覆盖已有）、texts（单音色下勾选的多条文本，一次任务完成）。
     单条合成耗时数分钟（9 音色约半小时），因此立即返回 task_id 并交给后台线程执行，
     前端用 GET /preview/generate/progress/{task_id} 轮询进度。
     """
     db = get_db()
 
-    if req.mode not in ("all", "voice", "one"):
-        raise HTTPException(status_code=400, detail="mode 必须为 all、voice 或 one")
-    if req.mode in ("voice", "one") and not req.voice_id:
+    if req.mode not in ("all", "voice", "one", "texts"):
+        raise HTTPException(status_code=400, detail="mode 必须为 all、voice、one 或 texts")
+    if req.mode in ("voice", "one", "texts") and not req.voice_id:
         raise HTTPException(status_code=400, detail="voice_id 必填")
     if req.mode == "one" and not req.preview_text_id:
         raise HTTPException(status_code=400, detail="preview_text_id 必填")
+    if req.mode == "texts" and not (req.preview_text_ids or []):
+        raise HTTPException(status_code=400, detail="preview_text_ids 不能为空")
 
     voices = db.list_tts_voices()
     preview_texts = db.list_preview_texts()
 
-    if req.mode in ("voice", "one"):
+    if req.mode in ("voice", "one", "texts"):
         voices = [v for v in voices if v.id == req.voice_id]
         if not voices:
             raise HTTPException(status_code=404, detail="音色不存在")
@@ -120,6 +124,12 @@ async def preview_generate(req: PreviewGenerateRequest):
         if not pt:
             raise HTTPException(status_code=404, detail="预览文本不存在")
         preview_texts = [pt]
+    if req.mode == "texts":
+        by_id = {p.id: p for p in preview_texts}
+        missing = [pid for pid in (req.preview_text_ids or []) if pid not in by_id]
+        if missing:
+            raise HTTPException(status_code=404, detail=f"预览文本不存在: {missing[0]}")
+        preview_texts = [by_id[pid] for pid in (req.preview_text_ids or [])]
     if not preview_texts:
         raise HTTPException(status_code=400, detail="没有预览文本，请先添加")
 
@@ -184,7 +194,7 @@ def _run_preview_job(
                 state["message"] = f"正在生成 {voice.name}：{label[:16]}…（{done}/{total}）"
 
                 try:
-                    if mode != "one" and db.get_preview_file_id(voice_id, preview_text_id):
+                    if mode not in ("one", "texts") and db.get_preview_file_id(voice_id, preview_text_id):
                         state["skipped"] += 1
                     else:
                         wav_bytes, _ = _generate_one_segment(db, voice, pt.text, language, speed)

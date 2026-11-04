@@ -83,18 +83,21 @@ export default function VoicePreview() {
           return res.voices[0].id;
         });
       })
-      .catch(() => {});
+      .catch((e) => setError(e?.response?.data?.detail ?? "音色列表加载失败"));
   };
   const loadPreviewTexts = () => {
     setPreviewTextsLoading(true);
     ttsApi.previewTexts
       .list()
       .then((res) => setPreviewTexts(res.items))
-      .catch(() => {})
+      .catch((e) => setError(e?.response?.data?.detail ?? "预览文本加载失败"))
       .finally(() => setPreviewTextsLoading(false));
   };
   const loadPreviewStatus = () => {
-    ttsApi.getPreviewStatus().then((res) => setPreviewStatus(res.items)).catch(() => {});
+    ttsApi
+      .getPreviewStatus()
+      .then((res) => setPreviewStatus(res.items))
+      .catch((e) => setError(e?.response?.data?.detail ?? "预览状态加载失败"));
   };
 
   useEffect(() => {

@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { Button, Empty, Input, Modal, Spin, Table, Tree } from "antd";
+import { Alert, Button, Empty, Input, Modal, Spin, Table, Tree } from "antd";
 import { FolderOpenOutlined, FolderOutlined } from "@ant-design/icons";
 import type { ColumnsType } from "antd/es/table";
 import { fileApi, type Folder } from "@/services/api";
@@ -63,6 +63,7 @@ export default function RefAudioPickerModal({
   const [folderId, setFolderId] = useState<string | null>(null);
   const [files, setFiles] = useState<FileRecord[]>([]);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [pagination, setPagination] = useState({ current: 1, total: 0 });
   const [search, setSearch] = useState("");
   const [parent, setParent] = useState<FileRecord | null>(null);
@@ -79,9 +80,10 @@ export default function RefAudioPickerModal({
       });
       setFiles(response.items);
       setPagination({ current: page, total: response.total });
-    } catch {
+    } catch (e) {
       setFiles([]);
       setPagination({ current: page, total: 0 });
+      setLoadError(e instanceof Error ? e.message : "文件列表加载失败，请检查后端服务");
     } finally {
       setLoading(false);
     }
@@ -89,6 +91,7 @@ export default function RefAudioPickerModal({
 
   useEffect(() => {
     if (!open) return;
+    setLoadError(null);
     setParent(null);
     setChildren([]);
     setChildSearch("");
@@ -98,7 +101,10 @@ export default function RefAudioPickerModal({
     fileApi
       .getFolderTree()
       .then((res) => setFolders(res.folders))
-      .catch(() => setFolders([]));
+      .catch(() => {
+        setFolders([]);
+        setLoadError("目录树加载失败，只能在根目录中查找");
+      });
     void fetchFiles(1, "", null);
     // 只在弹窗打开时重置，避免输入过程中的多余请求
   }, [open]);
@@ -111,6 +117,7 @@ export default function RefAudioPickerModal({
       setChildren(await fileApi.getChildren(record.id));
     } catch {
       setChildren([]);
+      setLoadError("子文件加载失败，请重试");
     } finally {
       setChildrenLoading(false);
     }
@@ -164,6 +171,9 @@ export default function RefAudioPickerModal({
         )
       }
     >
+      {loadError && (
+        <Alert type="warning" message={loadError} showIcon className="mb-3" />
+      )}
       {parent ? (
         <div>
           <Input.Search
