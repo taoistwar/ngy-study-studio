@@ -2,50 +2,25 @@ import { useState, useEffect, useRef, useCallback } from 'react'
 import {
   Card,
   Table,
-  Button,
   Typography,
   message,
   Modal,
-  Input,
-  Space,
-  Tag,
-  DatePicker,
-  Row,
-  Col,
-  Descriptions,
   Spin,
-  Alert,
-  Progress,
-  Tooltip,
-  Slider,
-  Tabs,
 } from 'antd'
-import {
-  SearchOutlined,
-  ReloadOutlined,
-  PlayCircleOutlined,
-  PauseCircleOutlined,
-  SoundOutlined,
-  DownloadOutlined,
-  LoadingOutlined,
-  WarningOutlined,
-  StepForwardOutlined,
-  StepBackwardOutlined,
-  EditOutlined,
-} from '@ant-design/icons'
 import dayjs from 'dayjs'
 import { historyApi, fileApi } from '@/services/api'
 import { useLanguages } from "@/services/languages"
 import type { ASRHistory, FileRecord } from '@/types'
 import { buildHistoryColumns } from '@/components/history/historyColumns'
 import { LyricLineEditModal } from '@/components/history/LyricLineEditModal'
+import { HistoryMediaPanel } from '@/components/history/HistoryMediaPanel'
+import { HistoryInfoCard } from '@/components/history/HistoryInfoCard'
+import { HistoryContentTabs } from '@/components/history/HistoryContentTabs'
+import { HistoryToolbar } from '@/components/history/HistoryToolbar'
 import {
-  formatDuration,
-  formatFileSize,
   formatLrcTime,
   formatSrtTime,
   getFileCategory,
-  getFileTypeIcon,
   parseLRC,
   parseSRT,
   type AudioState,
@@ -53,8 +28,6 @@ import {
 } from '@/components/history/historyUtils'
 
 const { Title, Text } = Typography
-const { TextArea } = Input
-const { RangePicker } = DatePicker
 
 export default function History() {
   const languages = useLanguages()
@@ -541,46 +514,49 @@ export default function History() {
     }
   }
 
+  const seekToTime = (time: number) => {
+    if (audioRef.current) audioRef.current.currentTime = time
+    if (videoRef.current) videoRef.current.currentTime = time
+    setAudioState((prev) => ({ ...prev, currentTime: time }))
+  }
+
+  /** 三个页签整段保存：文本直接回填，歌词/字幕要重新拉详情 */
+  const saveContent = async (kind: 'text' | 'lyrics' | 'subtitle') => {
+    if (!selectedHistory) return
+    setSaving(true)
+    try {
+      if (kind === 'text') {
+        await historyApi.updateText(selectedHistory.id, editingText)
+        setSelectedHistory({ ...selectedHistory, text: editingText })
+      } else if (kind === 'lyrics') {
+        await historyApi.updateLyrics(selectedHistory.id, editingLyrics)
+        setSelectedHistory(await historyApi.get(selectedHistory.id))
+      } else {
+        await historyApi.updateSubtitle(selectedHistory.id, editingSubtitle)
+        setSelectedHistory(await historyApi.get(selectedHistory.id))
+      }
+      message.success('保存成功')
+      fetchData(pagination.current)
+    } catch {
+      message.error('保存失败')
+    } finally {
+      setSaving(false)
+    }
+  }
+
   return (
     <div>
       <Title level={3}>识别记录</Title>
 
       {/* 搜索栏 */}
-      <Card className="mb-4">
-        <Row gutter={16} align="middle">
-          <Col span={8}>
-            <Space>
-              <span>时间范围:</span>
-              <RangePicker
-                value={dateRange}
-                onChange={(dates) => setDateRange(dates)}
-                format="YYYY-MM-DD"
-                placeholder={['开始日期', '结束日期']}
-              />
-            </Space>
-          </Col>
-          <Col span={10}>
-            <Input
-              placeholder="搜索文件名或识别文本..."
-              value={searchText}
-              onChange={(e) => setSearchText(e.target.value)}
-              onPressEnter={handleSearch}
-              prefix={<SearchOutlined />}
-              allowClear
-            />
-          </Col>
-          <Col span={6}>
-            <Space>
-              <Button type="primary" icon={<SearchOutlined />} onClick={handleSearch}>
-                搜索
-              </Button>
-              <Button icon={<ReloadOutlined />} onClick={handleReset}>
-                重置
-              </Button>
-            </Space>
-          </Col>
-        </Row>
-      </Card>
+      <HistoryToolbar
+        dateRange={dateRange}
+        onDateRangeChange={setDateRange}
+        searchText={searchText}
+        onSearchTextChange={setSearchText}
+        onSearch={handleSearch}
+        onReset={handleReset}
+      />
 
       {/* 表格 */}
       <Card>
@@ -615,528 +591,63 @@ export default function History() {
         ) : selectedHistory ? (
           <div>
             {selectedHistory.file && (
-              <Card
-                size="small"
-                title={
-                  <Space>
-                    {getFileTypeIcon(selectedHistory.file.mime_type)}
-                    <span>原始文件信息</span>
-                  </Space>
-                }
-                className="mb-4"
-
-              >
-                <Descriptions column={2} size="small" bordered>
-                  <Descriptions.Item label="文件名" span={2}>
-                    {selectedHistory.file.original_filename || '-'}
-                  </Descriptions.Item>
-                  <Descriptions.Item label="文件类型">
-                    <Tag color="blue">{selectedHistory.file.mime_type || '未知'}</Tag>
-                  </Descriptions.Item>
-                  <Descriptions.Item label="文件大小">
-                    {formatFileSize(selectedHistory.file.file_size || 0)}
-                  </Descriptions.Item>
-                  <Descriptions.Item label="时长">
-                    {formatDuration(selectedHistory.file.duration)}
-                  </Descriptions.Item>
-                  <Descriptions.Item label="采样率">
-                    {selectedHistory.file.sample_rate
-                      ? `${selectedHistory.file.sample_rate} Hz`
-                      : '-'}
-                  </Descriptions.Item>
-                  <Descriptions.Item label="声道数">
-                    {selectedHistory.file.channels || '-'}
-                  </Descriptions.Item>
-                  <Descriptions.Item label="音质类型">
-                    {selectedHistory.file.is_lossless !== null ? (
-                      <Tag color={selectedHistory.file.is_lossless ? 'green' : 'orange'}>
-                        {selectedHistory.file.is_lossless ? '无损' : '有损'}
-                      </Tag>
-                    ) : (
-                      '-'
-                    )}
-                  </Descriptions.Item>
-                  <Descriptions.Item label="比特率" span={2}>
-                    {selectedHistory.file.bitrate || '-'}
-                  </Descriptions.Item>
-                  <Descriptions.Item label="上传时间" span={2}>
-                    {selectedHistory.file.created_at
-                      ? new Date(selectedHistory.file.created_at).toLocaleString()
-                      : '-'}
-                  </Descriptions.Item>
-                </Descriptions>
-
-                {fileLoadError ? (
-                  <Alert
-                    type="error"
-                    message="文件加载失败"
-                    description={fileLoadError}
-                    showIcon
-                    icon={<WarningOutlined />}
-                    className="mt-4"
-                    action={
-                      <Button size="small" onClick={handleViewFile}>
-                        重试
-                      </Button>
-                    }
-                  />
-                ) : (
-                  selectedHistory.file && getFileCategory(selectedHistory.file?.mime_type) !== 'other' && (
-                    <div className="mt-4">
-                      {/* 音频加载中状态 */}
-                      {getFileCategory(selectedHistory.file?.mime_type) === 'audio' && audioState.isLoading && (
-                        <div className="flex flex-col items-center justify-center py-8">
-                          <Spin indicator={<LoadingOutlined style={{ fontSize: 48 }} spin />} />
-                          <Text className="mt-4">正在加载媒体文件...</Text>
-                        </div>
-                      )}
-
-                      {getFileCategory(selectedHistory.file?.mime_type) === 'audio' && !audioState.isLoading && (
-                        <div className="space-y-4">
-                          <div className="flex items-center gap-4">
-                            <Button
-                              type="primary"
-                              size="large"
-                              icon={audioState.isPlaying ? <PauseCircleOutlined /> : <PlayCircleOutlined />}
-                              onClick={handlePlayPause}
-                              disabled={audioState.duration === 0}
-                            >
-                              {audioState.isPlaying ? '暂停' : '播放'}
-                            </Button>
-
-                            <Tooltip title="后退5秒">
-                              <Button
-                                icon={<StepBackwardOutlined />}
-                                onClick={() => handleSkip(-5)}
-                                disabled={audioState.duration === 0}
-                              />
-                            </Tooltip>
-
-                            <Tooltip title="前进5秒">
-                              <Button
-                                icon={<StepForwardOutlined />}
-                                onClick={() => handleSkip(5)}
-                                disabled={audioState.duration === 0}
-                              />
-                            </Tooltip>
-
-                            <div className="flex-1">
-                              <Slider
-                                value={audioState.currentTime}
-                                max={audioState.duration || 100}
-                                onChange={handleSeek}
-                                tooltip={{ formatter: (value) => formatDuration(value || 0) }}
-                                disabled={audioState.duration === 0}
-                              />
-                            </div>
-
-                            <Text className="text-gray-500 whitespace-nowrap">
-                              {formatDuration(audioState.currentTime)} / {formatDuration(audioState.duration)}
-                            </Text>
-                          </div>
-
-                          <div className="flex items-center gap-4">
-                            <SoundOutlined />
-                            <Slider
-                              style={{ width: 120 }}
-                              value={audioState.volume * 100}
-                              onChange={handleVolumeChange}
-                              tooltip={{ formatter: (value) => `${value}%` }}
-                            />
-                            <Button
-                              icon={<DownloadOutlined />}
-                              onClick={handleDownload}
-                              disabled={!selectedHistory?.file}
-                            >
-                              下载
-                            </Button>
-                          </div>
-
-                          <Progress
-                            percent={audioState.duration > 0 ? (audioState.currentTime / audioState.duration) * 100 : 0}
-                            showInfo={false}
-                            strokeColor="#1890ff"
-                          />
-                        </div>
-                      )}
-
-                      {getFileCategory(selectedHistory.file?.mime_type) === 'video' && (
-                        <div className="space-y-4">
-                          <div className="bg-black rounded-lg overflow-hidden">
-                            <video
-                              key={videoSrc || 'empty'}
-                              ref={videoRef}
-                              src={videoSrc || undefined}
-                              className="w-full max-h-64"
-                              controls={false}
-                              preload="metadata"
-                              onLoadedMetadata={handleVideoLoadedMetadata}
-                              onTimeUpdate={handleVideoTimeUpdate}
-                              onEnded={handleVideoEnded}
-                              onError={handleVideoError}
-                            />
-                          </div>
-
-                          <div className="flex items-center gap-4">
-                            <Button
-                              type="primary"
-                              size="large"
-                              icon={audioState.isPlaying ? <PauseCircleOutlined /> : <PlayCircleOutlined />}
-                              onClick={handlePlayPause}
-                              disabled={audioState.duration === 0}
-                            >
-                              {audioState.isPlaying ? '暂停' : '播放'}
-                            </Button>
-
-                            <Tooltip title="后退5秒">
-                              <Button
-                                icon={<StepBackwardOutlined />}
-                                onClick={() => handleSkip(-5)}
-                                disabled={audioState.duration === 0}
-                              />
-                            </Tooltip>
-
-                            <Tooltip title="前进5秒">
-                              <Button
-                                icon={<StepForwardOutlined />}
-                                onClick={() => handleSkip(5)}
-                                disabled={audioState.duration === 0}
-                              />
-                            </Tooltip>
-
-                            <div className="flex-1">
-                              <Slider
-                                value={audioState.currentTime}
-                                max={audioState.duration || 100}
-                                onChange={handleSeek}
-                                tooltip={{ formatter: (value) => formatDuration(value || 0) }}
-                                disabled={audioState.duration === 0}
-                              />
-                            </div>
-
-                            <Text className="text-gray-500 whitespace-nowrap">
-                              {formatDuration(audioState.currentTime)} / {formatDuration(audioState.duration)}
-                            </Text>
-                          </div>
-
-                          <div className="flex items-center gap-4">
-                            <SoundOutlined />
-                            <Slider
-                              style={{ width: 120 }}
-                              value={audioState.volume * 100}
-                              onChange={handleVolumeChange}
-                              tooltip={{ formatter: (value) => `${value}%` }}
-                            />
-                            <Button
-                              icon={<DownloadOutlined />}
-                              onClick={handleDownload}
-                              disabled={!selectedHistory?.file}
-                            >
-                              下载
-                            </Button>
-                          </div>
-
-                          <Progress
-                            percent={audioState.duration > 0 ? (audioState.currentTime / audioState.duration) * 100 : 0}
-                            showInfo={false}
-                            strokeColor="#1890ff"
-                          />
-                        </div>
-                      )}
-
-                      {getFileCategory(selectedHistory.file?.mime_type) === 'audio' && parsedLyrics.length > 0 && (
-                        <div className="mt-4 p-4 bg-gray-50 rounded-lg max-h-48 overflow-y-auto">
-                          <div className="text-sm font-medium text-gray-500 mb-2">歌词同步</div>
-                          {parsedLyrics.map((line, index) => (
-                            <div
-                              key={index}
-                              className={`group py-1 px-2 rounded cursor-pointer flex items-center gap-2 ${currentLyricIndex === index
-                                  ? 'bg-blue-100 text-blue-700 font-medium'
-                                  : 'text-gray-600 hover:bg-gray-100'
-                                }`}
-                              onClick={() => {
-                                if (audioRef.current) {
-                                  audioRef.current.currentTime = line.time
-                                  setAudioState(prev => ({ ...prev, currentTime: line.time }))
-                                }
-                              }}
-                            >
-                              <span className="text-xs text-gray-400 w-16 flex-shrink-0">
-                                {formatLrcTime(line.time)}
-                              </span>
-                              <span className="flex-1">{line.text}</span>
-                              <Button
-                                type="link"
-                                size="small"
-                                icon={<EditOutlined />}
-                                className="opacity-0 group-hover:opacity-100 transition-opacity"
-                                onClick={(e) => {
-                                  e.stopPropagation()
-                                  setEditingLyricLine(line)
-                                  setEditingLyricLineIndex(index)
-                                  setEditingLyricText(line.text)
-                                  setLyricEditModalVisible(true)
-                                }}
-                              />
-                            </div>
-                          ))}
-                        </div>
-                      )}
-
-                      {getFileCategory(selectedHistory.file?.mime_type) === 'video' && parsedSubtitles.length > 0 && (
-                        <div className="mt-4 p-4 bg-gray-50 rounded-lg max-h-48 overflow-y-auto">
-                          <div className="text-sm font-medium text-gray-500 mb-2">字幕同步</div>
-                          {parsedSubtitles.map((line, index) => (
-                            <div
-                              key={index}
-                              className={`group py-1 px-2 rounded cursor-pointer flex items-center gap-2 ${currentSubtitleIndex === index
-                                  ? 'bg-blue-100 text-blue-700 font-medium'
-                                  : 'text-gray-600 hover:bg-gray-100'
-                                }`}
-                              onClick={() => {
-                                if (videoRef.current) {
-                                  videoRef.current.currentTime = line.time
-                                  setAudioState(prev => ({ ...prev, currentTime: line.time }))
-                                }
-                              }}
-                            >
-                              <span className="text-xs text-gray-400 w-16 flex-shrink-0">
-                                {formatLrcTime(line.time)}
-                              </span>
-                              <span className="flex-1">{line.text}</span>
-                              <Button
-                                type="link"
-                                size="small"
-                                icon={<EditOutlined />}
-                                className="opacity-0 group-hover:opacity-100 transition-opacity"
-                                onClick={(e) => {
-                                  e.stopPropagation()
-                                  setEditingSubtitleLine(line)
-                                  setEditingSubtitleLineIndex(index)
-                                  setEditingSubtitleText(line.text)
-                                  setSubtitleEditModalVisible(true)
-                                }}
-                              />
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  )
-                )}
-
-                {selectedHistory.file && getFileCategory(selectedHistory.file?.mime_type) === 'other' && (
-                  <div className="text-center py-4 mt-4">
-                    <Text type="secondary">该文件类型不支持预览</Text>
-                    <div className="mt-4">
-                      <Button
-                        type="primary"
-                        icon={<DownloadOutlined />}
-                        onClick={handleDownload}
-                      >
-                        下载文件
-                      </Button>
-                    </div>
-                  </div>
-                )}
-              </Card>
+              <HistoryMediaPanel
+                file={selectedHistory.file}
+                fileLoadError={fileLoadError}
+                onRetry={handleViewFile}
+                audioState={audioState}
+                onPlayPause={handlePlayPause}
+                onSeek={handleSeek}
+                onVolumeChange={handleVolumeChange}
+                onSkip={handleSkip}
+                onDownload={handleDownload}
+                videoSrc={videoSrc}
+                videoRef={videoRef}
+                onVideoLoadedMetadata={handleVideoLoadedMetadata}
+                onVideoTimeUpdate={handleVideoTimeUpdate}
+                onVideoEnded={handleVideoEnded}
+                onVideoError={handleVideoError}
+                lyrics={parsedLyrics}
+                currentLyricIndex={currentLyricIndex}
+                subtitles={parsedSubtitles}
+                currentSubtitleIndex={currentSubtitleIndex}
+                onSeekToTime={seekToTime}
+                onEditLyric={(line, index) => {
+                  setEditingLyricLine(line)
+                  setEditingLyricLineIndex(index)
+                  setEditingLyricText(line.text)
+                  setLyricEditModalVisible(true)
+                }}
+                onEditSubtitle={(line, index) => {
+                  setEditingSubtitleLine(line)
+                  setEditingSubtitleLineIndex(index)
+                  setEditingSubtitleText(line.text)
+                  setSubtitleEditModalVisible(true)
+                }}
+              />
             )}
 
-            <Card size="small" title="识别信息" className="mb-4">
-              <Descriptions column={2} size="small">
-                <Descriptions.Item label="识别时间">
-                  {new Date(selectedHistory.created_at).toLocaleString()}
-                </Descriptions.Item>
-                <Descriptions.Item label="来源">
-                  <Tag color={selectedHistory.source_type === 'realtime' ? 'green' : 'blue'}>
-                    {selectedHistory.source_type === 'realtime' ? '录音' : '离线'}
-                  </Tag>
-                </Descriptions.Item>
-                <Descriptions.Item label="模型">
-                  {selectedHistory.model_name}
-                </Descriptions.Item>
-                <Descriptions.Item label="语言">
-                  {selectedHistory.language || '自动检测'}
-                </Descriptions.Item>
-              </Descriptions>
+            <HistoryInfoCard record={selectedHistory} />
 
-              {((getFileCategory(selectedHistory.file?.mime_type) === 'audio' && selectedHistory.metadata?.lyrics_file) ||
-                (getFileCategory(selectedHistory.file?.mime_type) === 'video' && selectedHistory.metadata?.subtitle_file)) && (
-                  <div className="mt-4 pt-4 border-t border-gray-200">
-                    <div className="text-sm text-gray-500 mb-2">附加文件:</div>
-                    <Space>
-                      <Button
-                        size="small"
-                        icon={<DownloadOutlined />}
-                        onClick={() => {
-                          const url = historyApi.getLyricsDownloadUrl(selectedHistory.id)
-                          const a = document.createElement('a')
-                          a.href = url
-                          a.download = selectedHistory.metadata?.lyrics_file as string
-                          document.body.appendChild(a)
-                          a.click()
-                          document.body.removeChild(a)
-                        }}
-                      >
-                        下载歌词 (LRC)
-                      </Button>
-                      <Button
-                        size="small"
-                        icon={<DownloadOutlined />}
-                        onClick={() => {
-                          const url = historyApi.getSubtitleDownloadUrl(selectedHistory.id)
-                          const a = document.createElement('a')
-                          a.href = url
-                          a.download = selectedHistory.metadata?.subtitle_file as string
-                          document.body.appendChild(a)
-                          a.click()
-                          document.body.removeChild(a)
-                        }}
-                      >
-                        下载字幕 (SRT)
-                      </Button>
-                    </Space>
-                  </div>
-                )}
-            </Card>
-
-            <Tabs
-              activeKey={activeTab}
-              onChange={setActiveTab}
-              items={[
-                {
-                  key: 'result',
-                  label: '识别结果',
-                  children: (
-                    <div>
-                      <div className="flex justify-between items-center mb-2">
-                        <div className="font-medium">识别文本</div>
-                        <Button
-                          type="primary"
-                          size="small"
-                          loading={saving}
-                          onClick={async () => {
-                            if (!selectedHistory) return
-                            setSaving(true)
-                            try {
-                              await historyApi.updateText(selectedHistory.id, editingText)
-                              message.success('保存成功')
-                              setSelectedHistory({ ...selectedHistory, text: editingText })
-                              fetchData(pagination.current)
-                            } catch (error) {
-                              message.error('保存失败')
-                            } finally {
-                              setSaving(false)
-                            }
-                          }}
-                        >
-                          保存
-                        </Button>
-                      </div>
-                      <TextArea
-                        value={editingText}
-                        onChange={(e) => setEditingText(e.target.value)}
-                        rows={10}
-                        className="font-mono"
-                      />
-                    </div>
-                  ),
-                },
-                {
-                  key: 'lyrics',
-                  label: '歌词',
-                  children: (
-                    <div>
-                      {(selectedHistory?.metadata?.lyrics_file_id || selectedHistory?.metadata?.lyrics_file) ? (
-                        <div>
-                          <div className="flex justify-between items-center mb-2">
-                            <div className="font-medium">歌词文件 (LRC)</div>
-                            <Button
-                              type="primary"
-                              size="small"
-                              loading={saving}
-                              onClick={async () => {
-                                if (!selectedHistory) return
-                                setSaving(true)
-                                try {
-                                  await historyApi.updateLyrics(selectedHistory.id, editingLyrics)
-                                  message.success('保存成功')
-                                  const detail = await historyApi.get(selectedHistory.id)
-                                  setSelectedHistory(detail)
-                                  fetchData(pagination.current)
-                                } catch (error) {
-                                  message.error('保存失败')
-                                } finally {
-                                  setSaving(false)
-                                }
-                              }}
-                            >
-                              保存
-                            </Button>
-                          </div>
-                          <TextArea
-                            value={editingLyrics}
-                            onChange={(e) => setEditingLyrics(e.target.value)}
-                            rows={15}
-                            className="font-mono"
-                          />
-                        </div>
-                      ) : (
-                        <div className="text-center py-8 text-gray-400">
-                          该记录没有歌词文件
-                        </div>
-                      )}
-                    </div>
-                  ),
-                },
-                {
-                  key: 'subtitle',
-                  label: '字幕',
-                  children: (
-                    <div>
-                      {(selectedHistory?.metadata?.subtitle_file_id || selectedHistory?.metadata?.subtitle_file) ? (
-                        <div>
-                          <div className="flex justify-between items-center mb-2">
-                            <div className="font-medium">字幕文件 (SRT)</div>
-                            <Button
-                              type="primary"
-                              size="small"
-                              loading={saving}
-                              onClick={async () => {
-                                if (!selectedHistory) return
-                                setSaving(true)
-                                try {
-                                  await historyApi.updateSubtitle(selectedHistory.id, editingSubtitle)
-                                  message.success('保存成功')
-                                  const detail = await historyApi.get(selectedHistory.id)
-                                  setSelectedHistory(detail)
-                                  fetchData(pagination.current)
-                                } catch (error) {
-                                  message.error('保存失败')
-                                } finally {
-                                  setSaving(false)
-                                }
-                              }}
-                            >
-                              保存
-                            </Button>
-                          </div>
-                          <TextArea
-                            value={editingSubtitle}
-                            onChange={(e) => setEditingSubtitle(e.target.value)}
-                            rows={15}
-                            className="font-mono"
-                          />
-                        </div>
-                      ) : (
-                        <div className="text-center py-8 text-gray-400">
-                          该记录没有字幕文件
-                        </div>
-                      )}
-                    </div>
-                  ),
-                },
-              ]}
+            <HistoryContentTabs
+              activeTab={activeTab}
+              onTabChange={setActiveTab}
+              text={editingText}
+              onTextChange={setEditingText}
+              lyrics={editingLyrics}
+              onLyricsChange={setEditingLyrics}
+              hasLyrics={Boolean(
+                selectedHistory.metadata?.lyrics_file_id || selectedHistory.metadata?.lyrics_file
+              )}
+              subtitle={editingSubtitle}
+              onSubtitleChange={setEditingSubtitle}
+              hasSubtitle={Boolean(
+                selectedHistory.metadata?.subtitle_file_id || selectedHistory.metadata?.subtitle_file
+              )}
+              saving={saving}
+              onSaveText={() => saveContent('text')}
+              onSaveLyrics={() => saveContent('lyrics')}
+              onSaveSubtitle={() => saveContent('subtitle')}
             />
           </div>
         ) : null}
