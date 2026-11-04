@@ -205,7 +205,7 @@ def _run_convert_job(state: dict, payload: dict) -> None:
                     initial=initial,
                     limit_backoff=limit_backoff,
                 )
-                if not translation_usable(translated):
+                if not translation_usable(translated, [c.get("text") or "" for c in cues]):
                     empty = sum(1 for t in translated if not t.strip())
                     raise RuntimeError(
                         f"翻译结果异常：{empty}/{len(translated)} 句为空，未写入该语言版本"

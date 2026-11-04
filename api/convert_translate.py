@@ -24,6 +24,9 @@ LIMIT_SLEEP_SECONDS = 60.0
 BATCH_EMPTY_SPLIT_RATIO = 0.2
 BATCH_SPLIT_MIN_LINES = 10
 
+# 一批最多补几次漏行；纯标点/音效行不参与补翻
+FILL_MISSING_ATTEMPTS = 2
+
 
 def is_rate_limited(exc: Exception) -> bool:
     """判断异常是不是限流（429）；网关回普通 RuntimeError 时也能认出来。"""
@@ -83,17 +86,29 @@ class RateLimitBackoff:
             self._sleep(min(remaining, 1.0))
 
 
-def translation_usable(translated: List[str]) -> bool:
-    """空译文占比不超过阈值才算有效翻译。"""
+def translation_usable(
+    translated: List[str], sources: Optional[List[str]] = None
+) -> bool:
+    """需要翻译的行里空译文占比不超过阈值才算有效翻译。
+
+    ``sources`` 给原文时，纯标点/音效行的空译文是合法的，不计入空率。
+    """
     if not translated:
         return False
-    return _empty_ratio(translated) <= MAX_EMPTY_TRANSLATION_RATIO
+    if sources and not any(translate.is_translatable(s) for s in sources):
+        return True
+    return _empty_ratio(translated, sources) <= MAX_EMPTY_TRANSLATION_RATIO
 
 
-def _empty_ratio(texts: List[str]) -> float:
+def _empty_ratio(texts: List[str], sources: Optional[List[str]] = None) -> float:
     if not texts:
         return 0.0
-    return sum(1 for t in texts if not (t or "").strip()) / len(texts)
+    if sources is None:
+        return sum(1 for t in texts if not (t or "").strip()) / len(texts)
+    pairs = [(s, t) for s, t in zip(sources, texts) if translate.is_translatable(s)]
+    if not pairs:
+        return 0.0
+    return sum(1 for _, t in pairs if not (t or "").strip()) / len(pairs)
 
 
 def translate_cues(
@@ -140,9 +155,13 @@ def translate_cues(
             [c["text"] for c in batch],
             check_cancelled,
             limit_backoff,
+            indexes=[start + j + 1 for j in range(len(batch))],
         )
         for j in range(len(batch)):
-            translated[start + j] = (out[j] if j < len(out) else "").strip()
+            candidate = (out[j] if j < len(out) else "").strip()
+            # 本次模型没翻出来的句子保留上次已译好的结果，不让一次格式异常抹掉旧译文
+            if candidate:
+                translated[start + j] = candidate
         _fill_missing_lines(
             provider,
             model_id,
@@ -170,24 +189,37 @@ def _fill_missing_lines(
     check_cancelled,
     limit_backoff: Optional[RateLimitBackoff],
 ) -> None:
-    """模型偶尔少返回末尾几行，单独把这几句再请求一次（最多一次，避免无谓消耗）。
+    """把没翻出来的句子按原批编号单独补请求，最多两次。
 
-    整批都为空时不补，交给 ``_translate_batch`` 的拆批逻辑处理。
+    整批全空也补（不再把它留给拆批逻辑）；纯标点/音效行不算漏译。沿用原批
+    全局编号，模型按原编号回答时不会被判越界。
     """
-    missing = [j for j in range(len(batch)) if not (translated[start + j] or "").strip()]
-    if not missing or len(missing) >= len(batch):
-        return
-    out = _translate_batch(
-        provider,
-        model_id,
-        lang_code,
-        [batch[j]["text"] for j in missing],
-        check_cancelled,
-        limit_backoff,
-    )
-    for j, text in zip(missing, out):
-        if (text or "").strip():
-            translated[start + j] = text.strip()
+    sources = [c.get("text") or "" for c in batch]
+    for _attempt in range(FILL_MISSING_ATTEMPTS):
+        missing = [
+            j
+            for j, src in enumerate(sources)
+            if translate.is_translatable(src) and not (translated[start + j] or "").strip()
+        ]
+        if not missing:
+            return
+        out = _translate_batch(
+            provider,
+            model_id,
+            lang_code,
+            [sources[j] for j in missing],
+            check_cancelled,
+            limit_backoff,
+            allow_split=False,
+            indexes=[start + j + 1 for j in missing],
+        )
+        improved = False
+        for j, text in zip(missing, out):
+            if (text or "").strip():
+                translated[start + j] = text.strip()
+                improved = True
+        if not improved:
+            return
 
 
 def _translate_batch(
@@ -198,24 +230,36 @@ def _translate_batch(
     check_cancelled,
     limit_backoff: Optional[RateLimitBackoff],
     allow_split: bool = True,
+    indexes: Optional[List[int]] = None,
 ) -> List[str]:
     """翻一批；撞 429 就按任务额度休眠重试，额度用完抛出原异常。"""
-    out = _request_batch(provider, model_id, lang_code, texts, check_cancelled, limit_backoff)
+    out = _request_batch(
+        provider, model_id, lang_code, texts, check_cancelled, limit_backoff, indexes
+    )
     if (
         allow_split
         and len(texts) >= BATCH_SPLIT_MIN_LINES
-        and _empty_ratio(out) > BATCH_EMPTY_SPLIT_RATIO
+        and _empty_ratio(out, texts) > BATCH_EMPTY_SPLIT_RATIO
     ):
-        # 长批次里模型漏了几行：对半拆开各翻一次，补全比省那一次请求更值
+        # 长批次里模型漏了几行：对半拆开各翻一次，逐行取更优结果
         middle = len(texts) // 2
+        half_indexes = indexes or [i + 1 for i in range(len(texts))]
         left = _translate_batch(
-            provider, model_id, lang_code, texts[:middle], check_cancelled, limit_backoff, False
+            provider, model_id, lang_code, texts[:middle], check_cancelled, limit_backoff,
+            False, half_indexes[:middle],
         )
         right = _translate_batch(
-            provider, model_id, lang_code, texts[middle:], check_cancelled, limit_backoff, False
+            provider, model_id, lang_code, texts[middle:], check_cancelled, limit_backoff,
+            False, half_indexes[middle:],
         )
-        merged = left + right
-        if _empty_ratio(merged) < _empty_ratio(out):
+        merged = list(out) + [""] * (len(texts) - len(out))
+        merged = merged[: len(texts)]
+        for offset, half in ((0, left), (middle, right)):
+            for i, value in enumerate(half):
+                if (value or "").strip() and offset + i < len(merged):
+                    merged[offset + i] = value
+        # 逐行合并不会比原批更差；不再因为「整体空率没下降」丢掉已补回的行
+        if _empty_ratio(merged, texts) <= _empty_ratio(out, texts):
             return merged
     return out
 
@@ -227,6 +271,7 @@ def _request_batch(
     texts: List[str],
     check_cancelled,
     limit_backoff: Optional[RateLimitBackoff],
+    indexes: Optional[List[int]] = None,
 ) -> List[str]:
     """真正发一次请求；限流时按任务额度休眠后重试同一批。"""
     while True:
@@ -237,6 +282,7 @@ def _request_batch(
                 lang_code,
                 texts,
                 cancel_check=check_cancelled,
+                indexes=indexes,
             )
         except Exception as exc:
             if limit_backoff is None or not is_rate_limited(exc):

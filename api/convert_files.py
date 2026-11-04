@@ -17,21 +17,26 @@ def write_cues_file(
     from api.router.asr import format_lrc_timestamp, format_timestamp
 
     def _text(original: str, target: str) -> str:
+        # 单语文件不能把原文当译文写出去，否则用户以为翻好了
         if not bilingual:
-            return target or original
+            return target
         if original and target:
             return f"{original}\n{target}" if ext == ".srt" else f"{original} / {target}"
         return original or target
 
+    # 译文比 cue 短时补空串，不用 zip 静默丢掉尾部字幕
+    targets = list(translated) + [""] * max(0, len(cues) - len(translated))
+
     with open(out_path, "w", encoding="utf-8") as f:
-        if ext == ".srt":
-            for idx, (cue, target) in enumerate(zip(cues, translated), 1):
-                f.write(f"{idx}\n")
+        for idx, cue in enumerate(cues):
+            target = (targets[idx] or "").strip()
+            text = _text(cue.get("text") or "", target)
+            if ext == ".srt":
+                f.write(f"{idx + 1}\n")
                 f.write(f"{format_timestamp(cue['start'])} --> {format_timestamp(cue['end'])}\n")
-                f.write(f"{_text(cue['text'], target)}\n\n")
-        else:
-            for cue, target in zip(cues, translated):
-                f.write(f"[{format_lrc_timestamp(cue['start'])}]{_text(cue['text'], target)}\n")
+                f.write(f"{text}\n\n")
+            else:
+                f.write(f"[{format_lrc_timestamp(cue['start'])}]{text}\n")
 
 
 def write_converted_file(

@@ -1,5 +1,6 @@
 """字幕/歌词内容读取与整句翻译。"""
 
+import asyncio
 import json
 import tempfile
 from pathlib import Path
@@ -7,8 +8,8 @@ from typing import List
 
 from fastapi import APIRouter, HTTPException
 
+from api.convert_translate import translate_cues, translation_usable
 from api.db.file_manager import get_db
-from api.llm import translate
 from api.utils.subtitle_parser import parse_lrc, parse_srt
 
 from .models import TranslateRequest
@@ -136,19 +137,29 @@ async def translate_file(file_id: str, req: TranslateRequest):
         created.append({"id": record.id, "original_filename": record.original_filename})
 
     for lang in req.target_languages:
+        # 与课节语言版本共用同一套切批/补漏/校验，不再让模型漏行静默产出空文件
+        cues = [{"text": line.get("text") or ""} for line in lines]
+        # 翻译是分钟级 HTTP 调用，放线程里跑，避免阻塞整个事件循环
+        translated = await asyncio.to_thread(
+            translate_cues, provider, req.model_id, lang, cues
+        )
+        if len(translated) != len(lines) or not translation_usable(
+            translated, [cue["text"] for cue in cues]
+        ):
+            raise HTTPException(
+                status_code=502,
+                detail=f"翻译到{lang}时译文缺失过多，已中止生成，请稍后重试",
+            )
+
         lines_target_only = []
         lines_bilingual = []  # 仅当 req.bilingual 时使用
-        # 一批字幕一次请求：按句数 + 字数切批，句数多时请求次数成倍减少
-        for _start, batch in translate.plan_batches(lines):
-            line_texts = [b["text"] for b in batch]
-            out_texts = translate.translate_lines(provider, req.model_id, lang, line_texts)
-            for j, orig in enumerate(batch):
-                trans = out_texts[j] if j < len(out_texts) else ""
-                lines_target_only.append({"time": orig["time"], "text": trans})
-                if req.bilingual:
-                    src = orig.get("text") or ""
-                    line_text = f"{src} / {trans}" if (src and trans) else (trans or src)
-                    lines_bilingual.append({"time": orig["time"], "text": line_text})
+        for orig, trans in zip(lines, translated):
+            target = (trans or "").strip()
+            lines_target_only.append({"time": orig["time"], "text": target})
+            if req.bilingual:
+                src = orig.get("text") or ""
+                line_text = f"{src} / {target}" if (src and target) else (target or src)
+                lines_bilingual.append({"time": orig["time"], "text": line_text})
 
         # 1) 仅目标语言
         _save(lines_target_only, f"{stem}_{lang}{ext}")
