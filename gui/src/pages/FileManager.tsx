@@ -1,42 +1,17 @@
 import { useState, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import {
-  Table,
   Button,
   Typography,
   message,
   Modal,
-  Space,
-  Tag,
-  Popconfirm,
-  Select,
   Spin,
-  Dropdown,
-  Tree,
-  Input,
 } from "antd";
 import type { MenuProps } from "antd";
 import {
   UploadOutlined,
-  DeleteOutlined,
-  ScissorOutlined,
-  SwapOutlined,
-  AudioOutlined,
-  DownloadOutlined,
-  MoreOutlined,
-  FolderOutlined,
-  FolderOpenOutlined,
   PlusOutlined,
-  EditOutlined,
-  DeleteFilled,
-  FolderAddOutlined,
-  DragOutlined,
-  EyeOutlined,
-  TranslationOutlined,
-  CustomerServiceOutlined,
-  ApartmentOutlined,
 } from "@ant-design/icons";
-import type { ColumnsType } from "antd/es/table";
 import { fileApi, type ASRTaskProgress, type Folder } from "@/services/api";
 import type { FileRecord } from "@/types";
 import { ConvertModal } from "@/components/filemanager/ConvertModal";
@@ -44,16 +19,37 @@ import { RecognizeModal } from "@/components/filemanager/RecognizeModal";
 import { SplitModal } from "@/components/filemanager/SplitModal";
 import { UploadModal } from "@/components/filemanager/UploadModal";
 import { FolderNameModal } from "@/components/filemanager/FolderNameModal";
+import { buildFileColumns } from "@/components/filemanager/fileColumns";
+
+import { FolderPanel } from "@/components/filemanager/FolderPanel";
+import {
+  findFolderInTree,
+  getFolderAndDescendantIds,
+  getPathToFolderId,
+} from "@/components/filemanager/folderTree";
+
+import { FileListToolbar } from "@/components/filemanager/FileListToolbar";
+
+import { FileTable } from "@/components/filemanager/FileTable";
+import { buildFolderMenuItems } from "@/components/filemanager/folderMenu";
+
+import {
+  buildMenuTree,
+  buildPickerTree,
+  buildRootMenuNode,
+  buildRootPickerNode,
+} from "@/components/filemanager/folderTree";
 import { FolderPickerModal } from "@/components/filemanager/FolderPickerModal";
 import { ParentPickerModal } from "@/components/filemanager/ParentPickerModal";
 import { TrimModal } from "@/components/filemanager/TrimModal";
+import { useFileFolders } from "@/components/filemanager/useFileFolders";
 
 const { Title } = Typography;
 
-const FILE_MANAGER_LAST_FOLDER_KEY = "file-manager-last-folder-id";
-
 export default function FileManager() {
   const navigate = useNavigate();
+  const { folders, selectedFolderId, setSelectedFolderId, fetchFolders } =
+    useFileFolders();
   const [data, setData] = useState<FileRecord[]>([]);
   const [loading, setLoading] = useState(false);
   const [pagination, setPagination] = useState({
@@ -71,21 +67,7 @@ export default function FileManager() {
   const [trimModalVisible, setTrimModalVisible] = useState(false);
   const [trimTargetFile, setTrimTargetFile] = useState<FileRecord | null>(null);
 
-  // Folder states（从 localStorage 恢复上次选中的目录）
-  const [folders, setFolders] = useState<Folder[]>([]);
-  const [selectedFolderId, setSelectedFolderId] = useState<string | null>(
-    () => {
-      try {
-        const saved = localStorage.getItem(FILE_MANAGER_LAST_FOLDER_KEY);
-        if (saved === "" || saved === "root") return null;
-        return saved || null;
-      } catch {
-        return null;
-      }
-    },
-  );
-  const [createFolderModalVisible, setCreateFolderModalVisible] =
-    useState(false);
+  const [createFolderModalVisible, setCreateFolderModalVisible] = useState(false);
   const [createFolderParentId, setCreateFolderParentId] = useState<
     string | null
   >(null);
@@ -102,8 +84,6 @@ export default function FileManager() {
   );
   const [batchMoveModalVisible, setBatchMoveModalVisible] = useState(false);
   const [selectedRowKeys, setSelectedRowKeys] = useState<string[]>([]);
-  const [folderPanelWidth, setFolderPanelWidth] = useState(256); // 默认宽度 256px (w-64)
-  const [isResizing, setIsResizing] = useState(false);
   const [expandedKeys, setExpandedKeys] = useState<string[]>(["root"]);
 
   const [recognizeModalVisible, setRecognizeModalVisible] = useState(false);
@@ -166,28 +146,7 @@ export default function FileManager() {
     }
   };
 
-  const fetchFolders = async () => {
-    try {
-      const response = await fileApi.getFolderTree();
-      setFolders(response.folders);
-    } catch (error) {
-      message.error("获取文件夹列表失败");
-    }
-  };
-
-  // 目录变化时持久化，下次打开页面时恢复
-  useEffect(() => {
-    try {
-      if (selectedFolderId === null) {
-        localStorage.setItem(FILE_MANAGER_LAST_FOLDER_KEY, "root");
-      } else {
-        localStorage.setItem(FILE_MANAGER_LAST_FOLDER_KEY, selectedFolderId);
-      }
-    } catch {
-      // ignore
-    }
-  }, [selectedFolderId]);
-
+  // 切换目录时回到第一页重新拉列表
   useEffect(() => {
     fetchData(1, selectedFolderId);
   }, [selectedFolderId]);
@@ -197,7 +156,7 @@ export default function FileManager() {
   }, [sortField, sortOrder]);
 
   useEffect(() => {
-    fetchFolders();
+    void fetchFolders();
   }, []);
 
   // 恢复上次目录或切换目录时，展开树以显示当前选中目录
@@ -287,18 +246,7 @@ export default function FileManager() {
     setRecognizeModalVisible(true);
   };
 
-  const formatDuration = (seconds: number | null) => {
-    if (!seconds) return "-";
-    const mins = Math.floor(seconds / 60);
-    const secs = Math.floor(seconds % 60);
-    return `${mins}:${secs.toString().padStart(2, "0")}`;
-  };
 
-  const formatSize = (bytes: number) => {
-    if (bytes < 1024) return bytes + " B";
-    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
-    return (bytes / (1024 * 1024)).toFixed(1) + " MB";
-  };
 
   // Handle table sort change
   const handleTableChange = (_pagination: any, _filters: any, sorter: any) => {
@@ -328,321 +276,23 @@ export default function FileManager() {
     }
   };
 
-  const mainColumns: ColumnsType<FileRecord> = [
-    {
-      title: "文件ID",
-      dataIndex: "id",
-      key: "id",
-      ellipsis: true,
-      width: 120,
-      sorter: true,
-      sortOrder:
-        sortField === "id"
-          ? sortOrder === "asc"
-            ? "ascend"
-            : "descend"
-          : undefined,
+  const mainColumns = buildFileColumns({
+    sortField,
+    sortOrder,
+    onOpen: (record) => handleMainFileClick(record),
+    onDownload: (record) => handleDownload(record),
+    onDelete: (fileId) => handleDelete(fileId),
+    onRecognize: (record) => openRecognizeModal(record),
+    onTrim: (record) => openTrimModal(record.id, record),
+    onSplit: (fileId) => openSplitModal(fileId),
+    onConvert: (fileId) => openConvertModal(fileId),
+    onMove: (record) => {
+      setMoveTargetFileId(record.id);
+      setMoveFileModalVisible(true);
     },
-    {
-      title: "文件名",
-      dataIndex: "original_filename",
-      key: "original_filename",
-      ellipsis: true,
-      width: 200,
-      sorter: true,
-      sortOrder:
-        sortField === "original_filename"
-          ? sortOrder === "asc"
-            ? "ascend"
-            : "descend"
-          : undefined,
-    },
-    {
-      title: "类型",
-      dataIndex: "file_type",
-      key: "file_type",
-      width: 80,
-      sorter: true,
-      sortOrder:
-        sortField === "file_type"
-          ? sortOrder === "asc"
-            ? "ascend"
-            : "descend"
-          : undefined,
-      render: (v: string) => {
-        const colorMap: Record<string, string> = {
-          audio: "blue",
-          video: "purple",
-          lyrics: "orange",
-          subtitles: "cyan",
-          text: "geekblue",
-        };
-        return <Tag color={colorMap[v] ?? "default"}>{v}</Tag>;
-      },
-    },
-    {
-      title: "时长",
-      dataIndex: "duration",
-      key: "duration",
-      width: 80,
-      sorter: true,
-      sortOrder:
-        sortField === "duration"
-          ? sortOrder === "asc"
-            ? "ascend"
-            : "descend"
-          : undefined,
-      render: formatDuration,
-    },
-    {
-      title: "大小",
-      dataIndex: "file_size",
-      key: "file_size",
-      width: 100,
-      sorter: true,
-      sortOrder:
-        sortField === "file_size"
-          ? sortOrder === "asc"
-            ? "ascend"
-            : "descend"
-          : undefined,
-      render: formatSize,
-    },
-    {
-      title: "采样率",
-      dataIndex: "sample_rate",
-      key: "sample_rate",
-      width: 100,
-      render: (v: number | null) => (v ? `${(v / 1000).toFixed(1)} kHz` : "-"),
-    },
-    {
-      title: "声道",
-      dataIndex: "channels",
-      key: "channels",
-      width: 70,
-      render: (v: number | null) =>
-        v ? (v === 1 ? "单声道" : v === 2 ? "立体声" : `${v}声道`) : "-",
-    },
-    {
-      title: "比特率",
-      dataIndex: "bitrate",
-      key: "bitrate",
-      width: 100,
-      render: (v: string | null) => v || "-",
-    },
-    {
-      title: "音质",
-      dataIndex: "is_lossless",
-      key: "is_lossless",
-      width: 80,
-      render: (v: boolean | null) =>
-        v === true ? (
-          <Tag color="green">无损</Tag>
-        ) : v === false ? (
-          <Tag color="blue">有损</Tag>
-        ) : (
-          <Tag>未知</Tag>
-        ),
-    },
-    {
-      title: "子文件",
-      dataIndex: "children_count",
-      key: "children_count",
-      width: 80,
-      render: (count: number) =>
-        count > 0 ? <Tag color="purple">{count}</Tag> : "-",
-    },
-    {
-      title: "分类",
-      dataIndex: "file_category",
-      key: "file_category",
-      width: 80,
-      render: (v: string | undefined) => {
-        const categoryMap: Record<string, { color: string; label: string }> = {
-          original: { color: "blue", label: "原始" },
-          extract: { color: "purple", label: "提取" },
-          convert: { color: "green", label: "转换" },
-          split: { color: "orange", label: "拆分" },
-        };
-        const config = categoryMap[v || ""];
-        return config ? <Tag color={config.color}>{config.label}</Tag> : "-";
-      },
-    },
-    {
-      title: "创建时间",
-      dataIndex: "created_at",
-      key: "created_at",
-      width: 180,
-      sorter: true,
-      sortOrder:
-        sortField === "created_at"
-          ? sortOrder === "asc"
-            ? "ascend"
-            : "descend"
-          : undefined,
-      render: (text: string) => new Date(text).toLocaleString(),
-    },
-    {
-      title: "操作",
-      key: "action",
-      width: 100,
-      fixed: "right",
-      render: (_, record) => {
-        const isLyricsOrSubtitles =
-          record.file_type === "lyrics" || record.file_type === "subtitles";
-        const menuItems: MenuProps["items"] = [
-          {
-            key: "download",
-            label: "下载",
-            icon: <DownloadOutlined />,
-            onClick: (e) => {
-              e.domEvent.stopPropagation();
-              handleDownload(record);
-            },
-          },
-          ...(isLyricsOrSubtitles
-            ? [
-                {
-                  key: "translate",
-                  label: "翻译",
-                  icon: <TranslationOutlined />,
-                  onClick: (e: {
-                    domEvent: { stopPropagation: () => void };
-                  }) => {
-                    e.domEvent.stopPropagation();
-                    navigate(`/files/translate/${record.id}`);
-                  },
-                },
-                {
-                  key: "dub",
-                  label: "配音",
-                  icon: <CustomerServiceOutlined />,
-                  onClick: (e: {
-                    domEvent: { stopPropagation: () => void };
-                  }) => {
-                    e.domEvent.stopPropagation();
-                    navigate(`/files/dub/${record.id}`);
-                  },
-                },
-              ]
-            : []),
-          {
-            key: "recognize",
-            label: "识别",
-            icon: <AudioOutlined />,
-            onClick: (e) => {
-              e.domEvent.stopPropagation();
-              openRecognizeModal(record);
-            },
-          },
-          {
-            key: "trim",
-            label: "剪切",
-            icon: <ScissorOutlined />,
-            onClick: (e) => {
-              e.domEvent.stopPropagation();
-              openTrimModal(record.id, record);
-            },
-          },
-          {
-            key: "split",
-            label: "拆分",
-            icon: <SwapOutlined />,
-            onClick: async (e) => {
-              e.domEvent.stopPropagation();
-              await openSplitModal(record.id);
-            },
-          },
-          {
-            key: "convert",
-            label: "转换",
-            icon: <SwapOutlined />,
-            onClick: (e) => {
-              e.domEvent.stopPropagation();
-              openConvertModal(record.id);
-            },
-          },
-          {
-            key: "move",
-            label: "移动到",
-            icon: <DragOutlined />,
-            onClick: (e) => {
-              e.domEvent.stopPropagation();
-              setMoveTargetFileId(record.id);
-              setMoveFileModalVisible(true);
-            },
-          },
-          {
-            key: "set-parent",
-            label: "设为子文件",
-            icon: <ApartmentOutlined />,
-            onClick: (e) => {
-              e.domEvent.stopPropagation();
-              openParentPicker([record.id]);
-            },
-          },
-          { type: "divider" },
-          {
-            key: "delete",
-            label: (
-              <Popconfirm
-                title="确定删除此文件?"
-                onConfirm={(e) => {
-                  e?.stopPropagation();
-                  handleDelete(record.id);
-                }}
-                okText="确定"
-                cancelText="取消"
-              >
-                <span style={{ color: "inherit" }}>删除</span>
-              </Popconfirm>
-            ),
-            icon: (
-              <Popconfirm
-                title="确定删除此文件?"
-                onConfirm={(e) => {
-                  e?.stopPropagation();
-                  handleDelete(record.id);
-                }}
-                okText="确定"
-                cancelText="取消"
-              >
-                <DeleteOutlined />
-              </Popconfirm>
-            ),
-            danger: true,
-            onClick: (e) => {
-              e.domEvent.stopPropagation();
-            },
-          },
-        ];
-
-        return (
-          <Space size="small">
-            <Button
-              type="link"
-              size="small"
-              icon={<EyeOutlined />}
-              onClick={(e) => {
-                e.stopPropagation();
-                handleMainFileClick(record);
-              }}
-            >
-              查看
-            </Button>
-            <Dropdown menu={{ items: menuItems }} trigger={["click"]}>
-              <Button
-                type="link"
-                size="small"
-                icon={<MoreOutlined />}
-                onClick={(e) => e.stopPropagation()}
-              />
-            </Dropdown>
-          </Space>
-        );
-      },
-    },
-  ];
+    onSetParent: (fileId) => openParentPicker([fileId]),
+    onNavigate: (path) => navigate(path),
+  });
 
   // Folder operations
   const handleCreateFolder = async (name: string) => {
@@ -718,115 +368,33 @@ export default function FileManager() {
   };
 
   // 从树中查找文件夹节点
-  const findFolderInTree = (
-    folderList: Folder[],
-    id: string,
-  ): Folder | null => {
-    for (const f of folderList) {
-      if (f.id === id) return f;
-      const found = f.children ? findFolderInTree(f.children, id) : null;
-      if (found) return found;
-    }
-    return null;
-  };
-
-  // 从根到目标文件夹的祖先 id 路径（用于恢复时展开树）
-  const getPathToFolderId = (
-    folderList: Folder[],
-    targetId: string,
-    path: string[] = [],
-  ): string[] | null => {
-    for (const f of folderList) {
-      if (f.id === targetId) return path;
-      const found = f.children
-        ? getPathToFolderId(f.children, targetId, [...path, f.id])
-        : null;
-      if (found) return found;
-    }
-    return null;
-  };
-
-  // 收集文件夹自身及所有后代 id（用于移动时排除，避免移入自身或子目录）
-  const getFolderAndDescendantIds = (folder: Folder): Set<string> => {
-    const ids = new Set<string>([folder.id]);
-    (folder.children || []).forEach((c) =>
-      getFolderAndDescendantIds(c).forEach((i) => ids.add(i)),
-    );
-    return ids;
-  };
-
   // 目录树节点操作下拉菜单
-  const getFolderMenuItems = (folder: Folder): MenuProps["items"] => [
-    {
-      key: "add",
-      label: "新建子文件夹",
-      icon: <PlusOutlined />,
-      onClick: (e) => {
-        e.domEvent.stopPropagation();
-        setCreateFolderParentId(folder.id);
+  const getFolderMenuItems = (folder: Folder) =>
+    buildFolderMenuItems(folder, {
+      onCreateChild: (f) => {
+        setCreateFolderParentId(f.id);
         setCreateFolderModalVisible(true);
       },
-    },
-    {
-      key: "move",
-      label: "移动到",
-      icon: <DragOutlined />,
-      onClick: (e) => {
-        e.domEvent.stopPropagation();
-        setMoveTargetFolderId(folder.id);
+      onMove: (f) => {
+        setMoveTargetFolderId(f.id);
         setMoveFolderModalVisible(true);
       },
-    },
-    {
-      key: "rename",
-      label: "重命名",
-      icon: <EditOutlined />,
-      onClick: (e) => {
-        e.domEvent.stopPropagation();
-        setEditingFolder(folder);
+      onRename: (f) => {
+        setEditingFolder(f);
         setEditFolderModalVisible(true);
       },
-    },
-    { type: "divider" },
-    {
-      key: "delete",
-      label: "删除",
-      icon: <DeleteFilled />,
-      danger: true,
-      onClick: (e) => {
-        e.domEvent.stopPropagation();
+      onDelete: (f) =>
         Modal.confirm({
           title: "确定删除此文件夹?",
           content: "文件夹及其子文件夹、所有文件将被永久删除，不可恢复！",
           okText: "确定删除",
           cancelText: "取消",
           okButtonProps: { danger: true },
-          onOk: () => handleDeleteFolder(folder.id),
-        });
-      },
-    },
-  ];
+          onOk: () => handleDeleteFolder(f.id),
+        }),
+    });
 
   // Build tree data for Ant Design Tree（右键触发下拉菜单）
-  const buildTreeData = (folderList: Folder[]): any[] => {
-    return folderList.map((folder) => ({
-      key: folder.id,
-      title: (
-        <Dropdown
-          menu={{ items: getFolderMenuItems(folder) }}
-          trigger={["contextMenu"]}
-          placement="bottomRight"
-        >
-          <div className="flex items-center gap-1 min-w-0 w-full truncate">
-            <FolderOutlined className="text-yellow-500 flex-shrink-0" />
-            <span className="truncate">{folder.name}</span>
-          </div>
-        </Dropdown>
-      ),
-      children: folder.children ? buildTreeData(folder.children) : [],
-    }));
-  };
-
   const rootMenuItems: MenuProps["items"] = [
     {
       key: "add",
@@ -840,77 +408,13 @@ export default function FileManager() {
     },
   ];
 
-  const treeData = [
-    {
-      key: "root",
-      title: (
-        <Dropdown
-          menu={{ items: rootMenuItems }}
-          trigger={["contextMenu"]}
-          placement="bottomRight"
-        >
-          <div className="flex items-center gap-1 min-w-0 w-full truncate">
-            <FolderOpenOutlined className="text-yellow-500 flex-shrink-0" />
-            根目录
-          </div>
-        </Dropdown>
-      ),
-      children: buildTreeData(folders),
-    },
-  ];
+  const treeData = buildRootMenuNode(
+    buildMenuTree(folders, getFolderMenuItems),
+    rootMenuItems,
+  );
 
-  // Move file modal tree data
-  const moveFileTreeData = [
-    {
-      key: "null",
-      title: (
-        <span className="flex items-center gap-1">
-          <FolderOutlined className="text-yellow-500" />
-          根目录
-        </span>
-      ),
-      children: folders.map((folder) => ({
-        key: folder.id,
-        title: (
-          <span className="flex items-center gap-1">
-            <FolderOutlined className="text-yellow-500" />
-            {folder.name}
-          </span>
-        ),
-        children:
-          folder.children?.map((child) => ({
-            key: child.id,
-            title: (
-              <span className="flex items-center gap-1">
-                <FolderOutlined className="text-yellow-500" />
-                {child.name}
-              </span>
-            ),
-          })) || [],
-      })),
-    },
-  ];
-
-  // 设为子文件弹窗里的目录树（纯选择，无右键菜单）
-  // 移动文件夹弹窗用树：排除当前要移动的文件夹及其所有子目录，避免移入自身或子目录
-  const buildMoveFolderTreeData = (
-    folderList: Folder[],
-    excludeIds: Set<string>,
-  ): any[] =>
-    folderList
-      .filter((f) => !excludeIds.has(f.id))
-      .map((folder) => ({
-        key: folder.id,
-        title: (
-          <span className="flex items-center gap-1">
-            <FolderOutlined className="text-yellow-500" />
-            {folder.name}
-          </span>
-        ),
-        children: folder.children
-          ? buildMoveFolderTreeData(folder.children, excludeIds)
-          : [],
-      }));
+  // 移动弹窗用树：根节点 key 为 null，选中即移到根目录
+  const moveFileTreeData = buildRootPickerNode(buildPickerTree(folders));
 
   const moveTargetFolderNode = moveTargetFolderId
     ? findFolderInTree(folders, moveTargetFolderId)
@@ -918,19 +422,10 @@ export default function FileManager() {
   const moveFolderExcludeIds = moveTargetFolderNode
     ? getFolderAndDescendantIds(moveTargetFolderNode)
     : new Set<string>();
-
-  const moveFolderTreeData = [
-    {
-      key: "null",
-      title: (
-        <span className="flex items-center gap-1">
-          <FolderOutlined className="text-yellow-500" />
-          根目录
-        </span>
-      ),
-      children: buildMoveFolderTreeData(folders, moveFolderExcludeIds),
-    },
-  ];
+  // 移动文件夹时排除自身及其子目录，避免移进自己
+  const moveFolderTreeData = buildRootPickerNode(
+    buildPickerTree(folders, moveFolderExcludeIds),
+  );
 
   return (
     <div
@@ -976,100 +471,20 @@ export default function FileManager() {
           <div
             className="flex"
             style={{
-              userSelect: isResizing ? "none" : "auto",
               height: "calc(100vh - 180px)",
               minHeight: 0,
               overflow: "hidden",
             }}
           >
-            {/* Folder Tree */}
-            <div
-              className="flex-shrink-0 flex flex-col"
-              style={{
-                width: folderPanelWidth,
-                height: "100%",
-                border: "1px solid var(--border-1)",
-                borderRadius: "12px",
-                background: "var(--surface-1)",
-              }}
-            >
-              <div className="flex items-center justify-between px-4 py-3 border-b border-gray-200">
-                <span className="font-medium">目录</span>
-                <Button
-                  type="text"
-                  size="small"
-                  icon={<FolderAddOutlined />}
-                  onClick={() => {
-                    setCreateFolderParentId(null);
-                    setCreateFolderModalVisible(true);
-                  }}
-                >
-                  新建
-                </Button>
-              </div>
-              <div className="flex-1 overflow-auto p-3">
-                <Tree
-                  treeData={treeData}
-                  selectedKeys={[selectedFolderId || "root"]}
-                  expandedKeys={expandedKeys}
-                  onExpand={(keys) => setExpandedKeys(keys as string[])}
-                  onSelect={(keys) => {
-                    const key = keys[0];
-                    // 如果 keys 为空（重复点击已选中的节点），保持当前选择不变
-                    if (!key) return;
-                    if (key === "root") {
-                      setSelectedFolderId(null);
-                    } else {
-                      setSelectedFolderId(key as string);
-                    }
-                  }}
-                />
-              </div>
-            </div>
-
-            {/* Resizer */}
-            <div
-              className="cursor-col-resize flex-shrink-0"
-              style={{
-                backgroundColor: isResizing ? "var(--brand)" : "var(--border-2)",
-                cursor: "col-resize",
-                minWidth: "6px",
-                width: "6px",
-                height: "100%",
-                transition: "background-color 0.2s",
-              }}
-              onMouseEnter={(e) => {
-                if (!isResizing) {
-                  e.currentTarget.style.backgroundColor = "var(--brand-ring)";
-                }
-              }}
-              onMouseLeave={(e) => {
-                if (!isResizing) {
-                  e.currentTarget.style.backgroundColor = "var(--border-2)";
-                }
-              }}
-              onMouseDown={(e) => {
-                setIsResizing(true);
-                const startX = e.clientX;
-                const startWidth = folderPanelWidth;
-
-                const handleMouseMove = (moveEvent: MouseEvent) => {
-                  const delta = moveEvent.clientX - startX;
-                  const newWidth = Math.max(
-                    150,
-                    Math.min(500, startWidth + delta),
-                  );
-                  setFolderPanelWidth(newWidth);
-                };
-
-                const handleMouseUp = () => {
-                  setIsResizing(false);
-                  document.removeEventListener("mousemove", handleMouseMove);
-                  document.removeEventListener("mouseup", handleMouseUp);
-                };
-
-                document.addEventListener("mousemove", handleMouseMove);
-                document.addEventListener("mouseup", handleMouseUp);
+            <FolderPanel
+              treeData={treeData}
+              selectedFolderId={selectedFolderId}
+              onSelectFolder={(folderId) => setSelectedFolderId(folderId)}
+              expandedKeys={expandedKeys}
+              onExpand={(keys) => setExpandedKeys(keys)}
+              onCreateFolder={() => {
+                setCreateFolderParentId(null);
+                setCreateFolderModalVisible(true);
               }}
             />
 
@@ -1084,140 +499,49 @@ export default function FileManager() {
                 background: "var(--surface-1)",
               }}
             >
-              <div className="flex items-center justify-between px-4 py-3 border-b border-gray-200">
-                <span className="font-medium">{`原始文件列表${selectedFolderId ? " - 当前目录" : " - 根目录"}`}</span>
-                {selectedRowKeys.length > 0 && (
-                  <Space size="small">
-                    <Button
-                      size="small"
-                      icon={<ApartmentOutlined />}
-                      onClick={() => openParentPicker(selectedRowKeys as string[])}
-                    >
-                      批量设为子文件 ({selectedRowKeys.length})
-                    </Button>
-                    <Button
-                      type="primary"
-                      size="small"
-                      icon={<DragOutlined />}
-                      onClick={() => setBatchMoveModalVisible(true)}
-                    >
-                      批量移动 ({selectedRowKeys.length})
-                    </Button>
-                    <Popconfirm
-                      title={`确定删除选中的 ${selectedRowKeys.length} 个文件?`}
-                      onConfirm={handleBatchDelete}
-                      okText="确定"
-                      cancelText="取消"
-                    >
-                      <Button
-                        type="primary"
-                        danger
-                        size="small"
-                        icon={<DeleteOutlined />}
-                      >
-                        批量删除 ({selectedRowKeys.length})
-                      </Button>
-                    </Popconfirm>
-                  </Space>
-                )}
-              </div>
-              <div className="px-4 py-2 border-b border-gray-100 flex flex-wrap items-center gap-2">
-                <Input
-                  placeholder="文件ID"
-                  allowClear
-                  value={searchId}
-                  onChange={(e) => setSearchId(e.target.value)}
-                  style={{ width: 140 }}
-                  size="small"
-                />
-                <Input
-                  placeholder="文件名"
-                  allowClear
-                  value={searchName}
-                  onChange={(e) => setSearchName(e.target.value)}
-                  style={{ width: 160 }}
-                  size="small"
-                />
-                <Select
-                  placeholder="类型"
-                  allowClear
-                  value={searchFileType || undefined}
-                  onChange={(v) => setSearchFileType(v ?? "")}
-                  style={{ width: 100 }}
-                  size="small"
-                  options={[
-                    { value: "", label: "全部" },
-                    { value: "audio", label: "音频" },
-                    { value: "video", label: "视频" },
-                    { value: "lyrics", label: "歌词" },
-                    { value: "subtitles", label: "字幕" },
-                    { value: "text", label: "文本" },
-                  ]}
-                />
-                <Select
-                  placeholder="分类"
-                  allowClear
-                  value={searchFileCategory || undefined}
-                  onChange={(v) => setSearchFileCategory(v ?? "")}
-                  style={{ width: 100 }}
-                  size="small"
-                  options={[
-                    { value: "", label: "全部" },
-                    { value: "raw", label: "原始" },
-                    { value: "extract", label: "提取" },
-                    { value: "convert", label: "转换" },
-                  ]}
-                />
-                <Space size="small">
-                  <Button
-                    type="primary"
-                    size="small"
-                    onClick={() => fetchData(1, selectedFolderId)}
-                  >
-                    搜索
-                  </Button>
-                  <Button
-                    size="small"
-                    onClick={() => {
-                      setSearchId("");
-                      setSearchName("");
-                      setSearchFileType("");
-                      setSearchFileCategory("");
-                      fetchData(1, selectedFolderId, {
-                        searchId: "",
-                        searchName: "",
-                        fileType: "",
-                        fileCategory: "",
-                      });
-                    }}
-                  >
-                    重置
-                  </Button>
-                </Space>
-              </div>
+              <FileListToolbar
+                title={`原始文件列表${selectedFolderId ? " - 当前目录" : " - 根目录"}`}
+                selectedCount={selectedRowKeys.length}
+                onBatchSetParent={() => openParentPicker(selectedRowKeys as string[])}
+                onBatchMove={() => setBatchMoveModalVisible(true)}
+                onBatchDelete={() => void handleBatchDelete()}
+                searchId={searchId}
+                onSearchIdChange={setSearchId}
+                searchName={searchName}
+                onSearchNameChange={setSearchName}
+                fileType={searchFileType}
+                onFileTypeChange={setSearchFileType}
+                fileCategory={searchFileCategory}
+                onFileCategoryChange={setSearchFileCategory}
+                onSearch={() => fetchData(1, selectedFolderId)}
+                onReset={() => {
+                  setSearchId("");
+                  setSearchName("");
+                  setSearchFileType("");
+                  setSearchFileCategory("");
+                  fetchData(1, selectedFolderId, {
+                    searchId: "",
+                    searchName: "",
+                    fileType: "",
+                    fileCategory: "",
+                  });
+                }}
+              />
               <div className="flex-1 overflow-auto p-3">
-                <Table
+                <FileTable
                   columns={mainColumns}
-                  dataSource={data}
-                  rowKey="id"
+                  data={data}
                   loading={loading}
-                  size="small"
-                  scroll={{ x: "max-content" }}
                   pagination={{
-                    ...pagination,
-                    showSizeChanger: false,
-                    showTotal: (total) => `共 ${total} 个文件`,
-                    onChange: (page) => fetchData(page, selectedFolderId),
+                    current: pagination.current,
+                    pageSize: pagination.pageSize,
+                    total: pagination.total,
                   }}
+                  onPageChange={(page) => fetchData(page, selectedFolderId)}
                   onChange={handleTableChange}
-                  onRow={(record) => ({
-                    onClick: () => handleMainFileClick(record),
-                    className: "cursor-pointer hover:bg-gray-50",
-                  })}
-                  rowSelection={{
-                    selectedRowKeys,
-                    onChange: (keys) => setSelectedRowKeys(keys as string[]),
-                  }}
+                  onRowClick={handleMainFileClick}
+                  selectedRowKeys={selectedRowKeys}
+                  onSelectionChange={setSelectedRowKeys}
                 />
               </div>
             </div>
