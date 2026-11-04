@@ -6,15 +6,11 @@ import {
   Card,
   Empty,
   Form,
-  Input,
   Modal,
   Popconfirm,
-  Select,
   Space,
-  Table,
   Tag,
   Tooltip,
-  Tree,
   Typography,
   message,
 } from "antd";
@@ -24,8 +20,6 @@ import {
   BulbOutlined,
   DeleteOutlined,
   EditOutlined,
-  FolderOutlined,
-  PlusOutlined,
   TranslationOutlined,
 } from "@ant-design/icons";
 import type { ColumnsType, TableProps } from "antd/es/table";
@@ -42,6 +36,10 @@ import {
 import { languageLabel, useLanguages } from "@/services/languages";
 import LessonFormModal from "@/components/course/LessonFormModal";
 import LessonConvertModal from "@/components/course/LessonConvertModal";
+import { CourseChapterTree } from "@/components/course/CourseChapterTree";
+import { toChapterTreeData, type ChapterTreeNode } from "@/components/course/chapterTreeData";
+import { CourseLessonPanel } from "@/components/course/CourseLessonPanel";
+import { ChapterFormModal } from "@/components/course/ChapterFormModal";
 
 const { Title, Text } = Typography;
 
@@ -49,21 +47,6 @@ const PAGE_SIZE_OPTIONS = [20, 50, 100];
 
 type SortField = "created_at" | "name";
 type SortOrder = "asc" | "desc";
-
-type ChapterTreeNode = {
-  key: string;
-  title: string;
-  chapter: CourseChapterTreeItem;
-  children?: ChapterTreeNode[];
-};
-
-const toChapterTreeData = (nodes: CourseChapterTreeItem[]): ChapterTreeNode[] =>
-  nodes.map((n) => ({
-    key: n.id,
-    title: n.name,
-    chapter: n,
-    children: n.children?.length ? toChapterTreeData(n.children) : undefined,
-  }));
 
 const toChapterOptions = (
   nodes: CourseChapterTreeItem[],
@@ -643,132 +626,43 @@ export default function CourseDetail() {
       </div>
 
       <div className="flex gap-4 items-start flex-wrap">
-        <Card title="章节" size="small" className="w-60 flex-shrink-0">
-          <Button type="default" icon={<FolderOutlined />} onClick={handleCreateChapter} className="mb-2 w-full" size="small">
-            新建章节
-          </Button>
-          <Text type="secondary" className="block text-[11px] leading-tight mb-2">
-            悬停章节可改名/删除，拖拽可调整顺序与层级
-          </Text>
-          <div
-            className={`px-2 py-1 mb-1 rounded cursor-pointer text-sm ${
-              selectedChapterId === null ? "bg-blue-50 text-blue-600" : "hover:bg-gray-50"
-            }`}
-            onClick={() => setSelectedChapterId(null)}
-          >
-            全部课节
-          </div>
-          {chapterTree.length === 0 ? (
-            <Empty description="暂无章节" image={Empty.PRESENTED_IMAGE_SIMPLE} />
-          ) : (
-            <Tree
-              treeData={toChapterTreeData(chapterTree)}
-              selectedKeys={selectedChapterId ? [selectedChapterId] : []}
-              onSelect={(keys) => setSelectedChapterId((keys[0] as string | undefined) ?? null)}
-              titleRender={(node) => renderChapterTitle(node as unknown as ChapterTreeNode)}
-              draggable={{ icon: false }}
-              onDrop={handleChapterDrop}
-              blockNode
-            />
-          )}
-        </Card>
+        <CourseChapterTree
+          treeData={toChapterTreeData(chapterTree)}
+          selectedChapterId={selectedChapterId}
+          onSelect={setSelectedChapterId}
+          titleRender={(node) => renderChapterTitle(node as unknown as ChapterTreeNode)}
+          onDrop={handleChapterDrop}
+          onCreateChapter={handleCreateChapter}
+        />
 
-        <Card
-          title="课节列表"
-          size="small"
-          className="flex-1 min-w-0"
-          extra={
-            <Button type="primary" size="small" icon={<PlusOutlined />} onClick={handleCreateLesson}>
-              新建课节
-            </Button>
-          }
-        >
-          <div className="mb-2 flex items-center justify-between gap-3 flex-wrap">
-            <Text type="secondary" className="text-xs">
-              {selectedChapterId ? "当前章节下" : "该课程全部"} 共 {lessonPagination.total} 节课
-              {lessonKeyword ? `，匹配「${lessonKeyword}」` : ""}
-            </Text>
-            <Input.Search
-              placeholder="搜索课节名称或介绍"
-              allowClear
-              size="small"
-              style={{ width: 240 }}
-              value={lessonKeywordInput}
-              onChange={(e) => setLessonKeywordInput(e.target.value)}
-              onSearch={handleLessonSearch}
-            />
-          </div>
-          <Table<Lesson>
-            columns={lessonColumns}
-            dataSource={lessons}
-            rowKey="id"
-            loading={lessonsLoading}
-            size="small"
-            scroll={{ x: "max-content" }}
-            pagination={{
-              current: lessonPagination.current,
-              pageSize: lessonPagination.pageSize,
-              total: lessonPagination.total,
-              showSizeChanger: true,
-              pageSizeOptions: PAGE_SIZE_OPTIONS,
-              showQuickJumper: true,
-              showTotal: (total) => `共 ${total} 节课`,
-            }}
-            onChange={handleLessonTableChange}
-            locale={{
-              emptyText: (
-                <Empty
-                  image={Empty.PRESENTED_IMAGE_SIMPLE}
-                  description={
-                    lessonKeyword
-                      ? `没有匹配「${lessonKeyword}」的课节`
-                      : selectedChapterId
-                        ? "该章节下暂无课节"
-                        : "该课程暂无课节"
-                  }
-                >
-                  {lessonKeyword ? (
-                    <Button
-                      size="small"
-                      onClick={() => {
-                        setLessonKeywordInput("");
-                        handleLessonSearch("");
-                      }}
-                    >
-                      清空搜索
-                    </Button>
-                  ) : null}
-                </Empty>
-              ),
-            }}
-          />
-        </Card>
+        <CourseLessonPanel
+          lessons={lessons}
+          columns={lessonColumns}
+          loading={lessonsLoading}
+          pagination={lessonPagination}
+          pageSizeOptions={PAGE_SIZE_OPTIONS}
+          onTableChange={handleLessonTableChange}
+          selectedChapterId={selectedChapterId}
+          keyword={lessonKeyword}
+          keywordInput={lessonKeywordInput}
+          onKeywordInputChange={setLessonKeywordInput}
+          onSearch={handleLessonSearch}
+          onCreateLesson={handleCreateLesson}
+        />
       </div>
 
-      <Modal
-        title={editingChapter ? "编辑章节" : "新建章节"}
+      <ChapterFormModal
         open={chapterModalOpen}
+        editing={Boolean(editingChapter)}
+        form={chapterForm}
+        chapterOptions={chapterOptions}
+        submitting={submitting}
         onCancel={() => {
           setChapterModalOpen(false);
           setEditingChapter(null);
         }}
-        onOk={handleChapterSubmit}
-        confirmLoading={submitting}
-        destroyOnHidden
-      >
-        <Form form={chapterForm} layout="vertical">
-          <Form.Item name="parent_id" label="父章节" extra="清空即移到根层级">
-            <Select allowClear options={chapterOptions} placeholder="不选为根章节" />
-          </Form.Item>
-          <Form.Item
-            name="name"
-            label="章节名称"
-            rules={[{ required: true, whitespace: true, message: "请输入章节名称" }]}
-          >
-            <Input maxLength={100} />
-          </Form.Item>
-        </Form>
-      </Modal>
+        onSubmit={handleChapterSubmit}
+      />
 
       <LessonFormModal
         open={lessonModalOpen}
