@@ -27,6 +27,17 @@ from .records import version_to_item
 logger = logging.getLogger(__name__)
 
 
+def should_attach_version(errors: List[str], converted: dict) -> bool:
+    """只有所有媒体都成功且确实有产物时，才覆盖式写入语言版本。
+
+    版本写入用的是 ``replace=True``，部分失败时的产物集合是残缺的，
+    写进去会冲掉同语言原本完整的版本，而任务还会显示成功。
+    """
+    if errors:
+        return False
+    return any(converted.get(key) for key in ("subtitle", "lyrics", "dub"))
+
+
 def _run_convert_job(state: dict, payload: dict) -> None:
     """课节转换：复用原文字幕/歌词（或先识别）→ 翻译 → 写入目标语言版本。"""
     db = get_db()
@@ -75,7 +86,10 @@ def _run_convert_job(state: dict, payload: dict) -> None:
     errors: List[str] = []
 
     def _attach() -> None:
-        """写入语言版本；中途失败也保留已完成的部分。"""
+        """写入语言版本；部分媒体失败时保留已完成产物，但不覆盖语言版本。
+
+        重试会沿用已完成媒体的产物，补齐全后一次性写入完整版本。
+        """
         if original_generated["subtitle"] or original_generated["lyrics"]:
             current = db.get_course_lesson(lesson_id)
             if current:
@@ -91,7 +105,7 @@ def _run_convert_job(state: dict, payload: dict) -> None:
                     lesson_id, subtitle_file_ids=subs, lyrics_file_ids=lyrs
                 )
         version = None
-        if converted["subtitle"] or converted["lyrics"] or converted["dub"]:
+        if should_attach_version(errors, converted):
             # 同语言再转换就覆盖那一行，不重复堆积文件
             version = db.upsert_lesson_version(
                 lesson_id,
@@ -109,6 +123,7 @@ def _run_convert_job(state: dict, payload: dict) -> None:
             "original_subtitle_file_ids": original_generated["subtitle"],
             "original_lyrics_file_ids": original_generated["lyrics"],
             "version": version_to_item(version) if version else None,
+            "version_incomplete": bool(errors),
             "errors": errors,
         }
 
@@ -288,7 +303,14 @@ def _run_convert_job(state: dict, payload: dict) -> None:
 
     state["done"] = len(media_files)
     state["progress"] = 100.0
-    if converted["subtitle"] or converted["lyrics"] or converted["dub"]:
+    if errors:
+        # 部分失败也算失败：产物已落盘并可续跑，但不能让用户以为版本已经完整
+        state["status"] = "failed"
+        state["error"] = "；".join(errors)
+        state["message"] = (
+            f"{len(errors)} 个媒体转换失败，已完成部分已保存但未写入语言版本，请重试补齐"
+        )
+    elif converted["subtitle"] or converted["lyrics"] or converted["dub"]:
         parts = []
         if converted["subtitle"]:
             parts.append(f"{len(converted['subtitle'])} 条字幕")

@@ -46,17 +46,42 @@ def load(task_id: str) -> Optional[dict]:
         return None
 
 
+def _write_atomic(task_id: str, data: dict) -> None:
+    """调用方已持有 _lock：写临时文件再原子替换，读者不会看到半个文件。"""
+    data["updated_at"] = datetime.now(timezone.utc).isoformat()
+    PROJECT_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = project_path(task_id).with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(project_path(task_id))
+
+
 def save(task_id: str, data: dict) -> None:
     if not task_id:
         # 没有任务 id 就写不出可区分的文件名，宁可不落盘也不要互相覆盖
         logger.warning("转换工程缺少任务 id，跳过落盘")
         return
-    data["updated_at"] = datetime.now(timezone.utc).isoformat()
     with _lock:
-        PROJECT_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = project_path(task_id).with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(project_path(task_id))
+        _write_atomic(task_id, data)
+
+
+def _mutate(task_id: str, mutator, default_factory=None):
+    """load → 修改 → 原子写全程持锁。
+
+    ``mutator`` 返回 ``(是否写入, 结果值)``。worker 逐批回填译文、页面人工
+    改句子、配音写完成状态并发时，不再出现「后写的整份工程覆盖先写的一批」。
+    """
+    if not task_id:
+        return None
+    with _lock:
+        project = load(task_id)
+        if project is None and default_factory is not None:
+            project = default_factory()
+        if project is None:
+            return None
+        should_save, value = mutator(project)
+        if should_save:
+            _write_atomic(task_id, project)
+        return value
 
 
 def purge(task_id: str) -> None:
@@ -134,24 +159,32 @@ def record_media(
     speakers: Optional[List[Optional[int]]] = None,
 ) -> dict:
     """写入一个媒体的逐句工程数据（同一媒体重复调用会覆盖，已译的句子按原文保留）。"""
-    project = load(task_id) or _new_project(task_id, lesson_id, language, bilingual)
-    project["lesson_id"] = lesson_id or project.get("lesson_id", "")
-    project["language"] = language or project.get("language", "")
-    project["bilingual"] = bool(bilingual)
 
-    previous = _find_media(project, media.id) or {}
-    entry = {
-        "media_id": media.id,
-        "name": media.original_filename,
-        "file_type": media.file_type,
-        "cues": _merge_rows(previous.get("cues") or [], cues, translated, speakers),
-        "done": bool(previous.get("done")),
-        "outputs": previous.get("outputs") or {},
-    }
-    project["media"] = [item for item in project.get("media", []) if item.get("media_id") != media.id]
-    project["media"].append(entry)
-    save(task_id, project)
-    return project
+    def apply(project):
+        project["lesson_id"] = lesson_id or project.get("lesson_id", "")
+        project["language"] = language or project.get("language", "")
+        project["bilingual"] = bool(bilingual)
+
+        previous = _find_media(project, media.id) or {}
+        entry = {
+            "media_id": media.id,
+            "name": media.original_filename,
+            "file_type": media.file_type,
+            "cues": _merge_rows(previous.get("cues") or [], cues, translated, speakers),
+            "done": bool(previous.get("done")),
+            "outputs": previous.get("outputs") or {},
+        }
+        project["media"] = [
+            item for item in project.get("media", []) if item.get("media_id") != media.id
+        ]
+        project["media"].append(entry)
+        return True, project
+
+    return _mutate(
+        task_id,
+        apply,
+        default_factory=lambda: _new_project(task_id, lesson_id, language, bilingual),
+    )
 
 
 def ensure_media(
@@ -163,23 +196,22 @@ def ensure_media(
 
 def save_translations(task_id: str, media_id: str, start_index: int, texts: List[str]) -> int:
     """把一批译文写进工程（翻译中途也留进度），返回实际写入的句数。"""
-    project = load(task_id)
-    if not project:
-        return 0
-    entry = _find_media(project, media_id)
-    if not entry:
-        return 0
-    rows = {int(row.get("index", -1)): row for row in entry.get("cues") or []}
-    updated = 0
-    for offset, text in enumerate(texts):
-        row = rows.get(start_index + offset)
-        if not row:
-            continue
-        row["translated"] = (text or "").strip()
-        updated += 1
-    if updated:
-        save(task_id, project)
-    return updated
+
+    def apply(project):
+        entry = _find_media(project, media_id)
+        if not entry:
+            return False, 0
+        rows = {int(row.get("index", -1)): row for row in entry.get("cues") or []}
+        updated = 0
+        for offset, text in enumerate(texts):
+            row = rows.get(start_index + offset)
+            if not row:
+                continue
+            row["translated"] = (text or "").strip()
+            updated += 1
+        return updated > 0, updated
+
+    return _mutate(task_id, apply) or 0
 
 
 def translated_so_far(
@@ -215,33 +247,34 @@ def media_entry(task_id: str, media_id: str) -> Optional[dict]:
 
 def save_media_done(task_id: str, media_id: str, outputs: dict) -> None:
     """标记媒体已完成并记下产物 id，重试时直接沿用、不再重跑。"""
-    project = load(task_id)
-    if not project:
-        return
-    entry = _find_media(project, media_id)
-    if not entry:
-        return
-    entry["done"] = True
-    entry["outputs"] = outputs or {}
-    entry["finished_at"] = datetime.now(timezone.utc).isoformat()
-    save(task_id, project)
+
+    def apply(project):
+        entry = _find_media(project, media_id)
+        if not entry:
+            return False, None
+        entry["done"] = True
+        entry["outputs"] = outputs or {}
+        entry["finished_at"] = datetime.now(timezone.utc).isoformat()
+        return True, None
+
+    _mutate(task_id, apply)
 
 
 def update_segment(task_id: str, media_id: str, index: int, translated: str) -> Optional[dict]:
     """改一句译文，返回更新后的工程；找不到任务/媒体/句子时返回 None。"""
-    project = load(task_id)
-    if not project:
-        return None
-    for item in project.get("media", []):
-        if item.get("media_id") != media_id:
-            continue
-        for cue in item.get("cues", []):
-            if int(cue.get("index", -1)) == int(index):
-                cue["translated"] = translated or ""
-                save(task_id, project)
-                return project
-        return None
-    return None
+
+    def apply(project):
+        for item in project.get("media", []):
+            if item.get("media_id") != media_id:
+                continue
+            for cue in item.get("cues", []):
+                if int(cue.get("index", -1)) == int(index):
+                    cue["translated"] = translated or ""
+                    return True, project
+            return False, None
+        return False, None
+
+    return _mutate(task_id, apply)
 
 
 def media_cues(project: dict, media_id: str) -> Optional[tuple]:
