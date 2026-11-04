@@ -98,3 +98,39 @@ class TestShouldAttachVersion:
 
     def test_all_errors_without_outputs(self):
         assert not should_attach_version(["a.mp4: 识别失败"], {"subtitle": [], "lyrics": [], "dub": []})
+
+
+class TestInheritPreviousProject:
+    def test_inherits_translations_and_media_progress(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(cp, "PROJECT_DIR", tmp_path)
+        cp.record_media("old", "lesson1", "en", False, MEDIA, _cues())
+        cp.save_translations("old", "m1", 0, ["A"])
+        cache = tmp_path / "old" / "m1"
+        cache.mkdir(parents=True)
+        (cache / "seg.wav").write_bytes(b"x")
+
+        assert cp.inherit_from_previous("new", "lesson1", "en") is True
+
+        project = cp.load("new")
+        assert project["task_id"] == "new"
+        assert project["inherited_from"] == "old"
+        assert project["media"][0]["cues"][0]["translated"] == "A"
+        assert (tmp_path / "new" / "m1" / "seg.wav").exists()
+
+    def test_does_not_inherit_other_language(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(cp, "PROJECT_DIR", tmp_path)
+        cp.record_media("old", "lesson1", "en", False, MEDIA, _cues())
+        assert cp.inherit_from_previous("new", "lesson1", "ja") is False
+        assert cp.load("new") is None
+
+    def test_does_not_inherit_other_lesson(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(cp, "PROJECT_DIR", tmp_path)
+        cp.record_media("old", "lesson1", "en", False, MEDIA, _cues())
+        assert cp.inherit_from_previous("new", "lesson2", "en") is False
+
+    def test_never_overwrites_existing_project(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(cp, "PROJECT_DIR", tmp_path)
+        cp.record_media("old", "lesson1", "en", False, MEDIA, _cues())
+        cp.record_media("new", "lesson1", "en", False, MEDIA, _cues(1))
+        assert cp.inherit_from_previous("new", "lesson1", "en") is False
+        assert len(cp.load("new")["media"][0]["cues"]) == 1

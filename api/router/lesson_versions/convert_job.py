@@ -6,7 +6,13 @@ from typing import List
 from fastapi import HTTPException
 
 from api.convert_files import write_converted_file
-from api.convert_project import media_entry, record_media, save_media_done, save_translations
+from api.convert_project import (
+    inherit_from_previous,
+    media_entry,
+    record_media,
+    save_media_done,
+    save_translations,
+)
 from api.convert_translate import RateLimitBackoff, translate_cues, translation_usable
 from api.db.file_manager import get_db
 from api.languages import CONVERTIBLE_CODES, label as language_label, normalize_code
@@ -78,6 +84,13 @@ def _run_convert_job(state: dict, payload: dict) -> None:
 
     state["status"] = "processing"
     state["total"] = len(media_files)
+    # 重复提交会换新 task_id：继承同课节同语言上次的工程，续上已译句子与已完成媒体
+    if task_id:
+        try:
+            if inherit_from_previous(task_id, lesson_id, lang_code):
+                state["message"] = "已沿用上次转换的进度"
+        except Exception:
+            logger.exception("继承上次转换工程失败")
     # 识别产出的原文字幕/歌词要挂回课节的原文版本；转换产物只进目标语言版本
     original_generated: dict = {"subtitle": [], "lyrics": []}
     converted: dict = {"subtitle": [], "lyrics": [], "dub": []}

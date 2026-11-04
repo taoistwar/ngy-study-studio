@@ -84,6 +84,63 @@ def _mutate(task_id: str, mutator, default_factory=None):
         return value
 
 
+def _copy_media_cache(source_task_id: str, target_task_id: str) -> None:
+    """逐句配音片段缓存也按 task_id 分目录，继承工程时一并复制。"""
+    if not source_task_id or not target_task_id:
+        return
+    src = PROJECT_DIR / source_task_id
+    if not src.is_dir():
+        return
+    try:
+        shutil.copytree(src, PROJECT_DIR / target_task_id, dirs_exist_ok=True)
+    except Exception:
+        logger.exception("复制配音片段缓存失败：%s -> %s", source_task_id, target_task_id)
+
+
+def inherit_from_previous(task_id: str, lesson_id: str, language: str) -> bool:
+    """新任务复用同课节同语言最近一次的工程，返回是否继承到。
+
+    重复提交会生成新的 task_id；不继承的话，上次失败前已译好的句子、已完成的
+    媒体都还躺在旧工程里，用户点一次重试等于从第一句重新识别翻译。
+    """
+    if not task_id or not lesson_id or project_path(task_id).exists():
+        return False
+
+    best_path = None
+    best_updated = ""
+    for path in PROJECT_DIR.glob("*.json"):
+        if path.stem == task_id:
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if data.get("lesson_id") != lesson_id:
+            continue
+        if language and data.get("language") and data.get("language") != language:
+            continue
+        updated = data.get("updated_at") or ""
+        if best_path is None or updated > best_updated:
+            best_path, best_updated = path, updated
+    if best_path is None:
+        return False
+
+    try:
+        data = json.loads(best_path.read_text(encoding="utf-8"))
+    except Exception:
+        logger.exception("继承转换工程失败：%s", best_path)
+        return False
+
+    previous_task_id = data.get("task_id") or best_path.stem
+    data["task_id"] = task_id
+    data["inherited_from"] = previous_task_id
+    with _lock:
+        _write_atomic(task_id, data)
+    _copy_media_cache(previous_task_id, task_id)
+    logger.info("转换工程继承 %s -> %s（课节 %s）", previous_task_id, task_id, lesson_id)
+    return True
+
+
 def purge(task_id: str) -> None:
     """删任务时一并清掉工程记录和逐句配音缓存。"""
     if not task_id:
