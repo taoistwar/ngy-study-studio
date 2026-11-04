@@ -9,16 +9,12 @@ import {
   Tag,
   Popconfirm,
   Divider,
-  Descriptions,
   Empty,
   Table,
   Spin,
   Modal,
-  Dropdown,
-  Tabs,
   Input,
 } from "antd";
-import type { MenuProps } from "antd";
 import {
   DeleteOutlined,
   HistoryOutlined,
@@ -27,18 +23,20 @@ import {
   AudioOutlined,
   ScissorOutlined,
   SwapOutlined,
-  MoreOutlined,
   EyeOutlined,
   DragOutlined,
   TranslationOutlined,
   CustomerServiceOutlined,
   SoundOutlined,
-  EditOutlined,
 } from "@ant-design/icons";
-import type { ColumnsType } from "antd/es/table";
 import { fileApi, historyApi, type ASRTaskProgress, type Folder } from "@/services/api";
 import type { FileRecord, ASRHistory } from "@/types";
 import ReplaceAudioModal from "@/components/files/ReplaceAudioModal";
+import { FileInfoPanel } from "@/components/files/FileInfoPanel";
+import { ChildFilesPanel } from "@/components/files/ChildFilesPanel";
+import { buildChildColumns } from "@/components/files/childColumns";
+import { isPlayableMediaFile, isSubtitleOrLyricsFile, isVideoFile } from "@/utils/fileKind";
+import type { ColumnsType } from "antd/es/table";
 import { RecognizeModal } from "@/components/filemanager/RecognizeModal";
 import { TrimModal } from "@/components/filemanager/TrimModal";
 import { ConvertModal } from "@/components/filemanager/ConvertModal";
@@ -283,186 +281,17 @@ export default function FileDetail() {
     navigate(`/files/${record.id}`);
   };
 
-  const isVideoFile = (mimeType: string | undefined, fileType: string | undefined): boolean => {
-    if (mimeType && mimeType.startsWith("video/")) return true;
-    if (fileType === "video") return true;
-    return false;
-  };
 
-  /** 是否为可播放的音频/视频文件（排除歌词、字幕等文本类文件） */
-  const isPlayableMediaFile = (record: FileRecord): boolean => {
-    if (record.file_type === "audio" || record.file_type === "video") return true;
-    if (record.mime_type?.startsWith("audio/") || record.mime_type?.startsWith("video/")) return true;
-    return false;
-  };
-
-  /** 是否为字幕或歌词文件 */
-  const isSubtitleOrLyricsFile = (record: FileRecord): boolean =>
-    record.file_type === "lyrics" || record.file_type === "subtitles";
-
-  const formatDuration = (seconds: number | null) => {
-    if (!seconds) return "-";
-    const mins = Math.floor(seconds / 60);
-    const secs = Math.floor(seconds % 60);
-    return `${mins}:${secs.toString().padStart(2, "0")}`;
-  };
-
-  const formatSize = (bytes: number) => {
-    if (bytes < 1024) return bytes + " B";
-    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
-    return (bytes / (1024 * 1024)).toFixed(1) + " MB";
-  };
-
-  const childColumns: ColumnsType<FileRecord> = [
-    {
-      title: "文件名",
-      dataIndex: "original_filename",
-      key: "original_filename",
-      ellipsis: true,
-    },
-    {
-      title: "时长",
-      dataIndex: "duration",
-      key: "duration",
-      width: 80,
-      render: formatDuration,
-    },
-    {
-      title: "大小",
-      dataIndex: "file_size",
-      key: "file_size",
-      width: 100,
-      render: formatSize,
-    },
-    {
-      title: "音质",
-      dataIndex: "is_lossless",
-      key: "is_lossless",
-      width: 80,
-      render: (v: boolean | null) =>
-        v === true ? <Tag color="green">无损</Tag> : v === false ? <Tag color="blue">有损</Tag> : <Tag>未知</Tag>,
-    },
-    {
-      // 同名文件（比如重复识别生成的 .lrc/.srt）靠创建时间区分
-      title: "创建时间",
-      dataIndex: "created_at",
-      key: "created_at",
-      width: 180,
-      render: (text: string) => (text ? new Date(text).toLocaleString() : "-"),
-    },
-    {
-      title: "操作",
-      key: "action",
-      width: 150,
-      render: (_, record) => {
-        const mediaRowItems: NonNullable<MenuProps["items"]> = [];
-        if (isPlayableMediaFile(record)) {
-          mediaRowItems.push(
-            {
-              key: "recognize",
-              label: "识别",
-              icon: <AudioOutlined />,
-              onClick: (e) => {
-                e.domEvent.stopPropagation();
-                openRecognizeModal(record, false);
-              },
-            },
-            {
-              key: "trim",
-              label: "剪切",
-              icon: <ScissorOutlined />,
-              onClick: (e) => {
-                e.domEvent.stopPropagation();
-                openTrimModal(record.id, record);
-              },
-            },
-          );
-        }
-
-        // 拆分/转换作用在当前打开的文件上，当前文件不是音视频时不给入口
-        const pageMediaItems: NonNullable<MenuProps["items"]> =
-          file && isPlayableMediaFile(file)
-            ? [
-                {
-                  key: "split",
-                  label: "拆分",
-                  icon: <SwapOutlined />,
-                  onClick: async (e) => {
-                    e.domEvent.stopPropagation();
-                    openSplitModal();
-                  },
-                },
-                {
-                  key: "convert",
-                  label: "转换",
-                  icon: <SwapOutlined />,
-                  onClick: (e) => {
-                    e.domEvent.stopPropagation();
-                    openConvertModal();
-                  },
-                },
-              ]
-            : [];
-
-        const menuItems: MenuProps["items"] = [
-          {
-            key: "download",
-            label: "下载",
-            icon: <DownloadOutlined />,
-            onClick: (e) => {
-              e.domEvent.stopPropagation();
-              handleDownload(record);
-            },
-          },
-          ...mediaRowItems,
-          ...pageMediaItems,
-          { type: "divider" },
-          {
-            key: "delete",
-            label: (
-              <Popconfirm
-                title="确定删除此文件?"
-                onConfirm={(e) => {
-                  e?.stopPropagation();
-                  handleDelete(record.id);
-                }}
-                okText="确定"
-                cancelText="取消"
-              >
-                <span style={{ color: "inherit" }}>删除</span>
-              </Popconfirm>
-            ),
-            icon: <DeleteOutlined />,
-            danger: true,
-          },
-        ];
-
-        return (
-          <Space size="small">
-            <Button
-              type="link"
-              size="small"
-              icon={<EyeOutlined />}
-              onClick={(e) => {
-                e.stopPropagation();
-                handleChildFileClick(record);
-              }}
-            >
-              查看
-            </Button>
-            <Dropdown menu={{ items: menuItems }} trigger={["click"]}>
-              <Button
-                type="link"
-                size="small"
-                icon={<MoreOutlined />}
-                onClick={(e) => e.stopPropagation()}
-              />
-            </Dropdown>
-          </Space>
-        );
-      },
-    },
-  ];
+  const childColumns = buildChildColumns({
+    currentFile: file,
+    onOpen: (record) => handleChildFileClick(record),
+    onDownload: (record) => handleDownload(record),
+    onDelete: (fileId) => handleDelete(fileId),
+    onRecognize: (record) => openRecognizeModal(record, false),
+    onTrim: (record) => openTrimModal(record.id, record),
+    onSplit: () => openSplitModal(),
+    onConvert: () => openConvertModal(),
+  });
 
   const historyColumns: ColumnsType<ASRHistory> = [
     {
@@ -592,227 +421,40 @@ export default function FileDetail() {
           className="w-full min-w-0 space-y-4 lg:flex-none lg:w-[var(--left-panel-width)]"
           style={{ "--left-panel-width": `${leftPanelPercent}%` } as CSSProperties}
         >
-          <Card title="原始文件信息">
-            <Descriptions column={2} size="small">
-              <Descriptions.Item label="文件名">{file.original_filename}</Descriptions.Item>
-              <Descriptions.Item label="文件类型">{file.file_type || "N/A"}</Descriptions.Item>
-              <Descriptions.Item label="MIME类型">{file.mime_type || "N/A"}</Descriptions.Item>
-              <Descriptions.Item label="时长">{formatDuration(file.duration)}</Descriptions.Item>
-              <Descriptions.Item label="大小">{formatSize(file.file_size)}</Descriptions.Item>
-              <Descriptions.Item label="文件分类">{file.file_category || "N/A"}</Descriptions.Item>
-              <Descriptions.Item label="内容哈希">{file.content_hash || "N/A"}</Descriptions.Item>
-              <Descriptions.Item label="创建时间">
-                {new Date(file.created_at).toLocaleString()}
-              </Descriptions.Item>
-              <Descriptions.Item label="描述" span={2}>
-                <Space align="start">
-                  <span className="text-gray-700 whitespace-pre-wrap">
-                    {file.description?.trim() || "—"}
-                  </span>
-                  <Button
-                    type="link"
-                    size="small"
-                    icon={<EditOutlined />}
-                    onClick={() => {
-                      setDescriptionDraft(file.description ?? "");
-                      setDescriptionModalVisible(true);
-                    }}
-                  >
-                    编辑
-                  </Button>
-                </Space>
-              </Descriptions.Item>
-            </Descriptions>
+          <FileInfoPanel
+            file={file}
+            subtitleLyricsLines={subtitleLyricsLines}
+            onEditDescription={() => {
+              setDescriptionDraft(file.description ?? "");
+              setDescriptionModalVisible(true);
+            }}
+          />
 
-            {isVideoFile(file.mime_type, file.file_type) && (
-              <>
-                <Divider>视频信息</Divider>
-                <Descriptions column={2} size="small">
-                  <Descriptions.Item label="分辨率">
-                    {file.video_width && file.video_height
-                      ? `${file.video_width} × ${file.video_height}`
-                      : "N/A"}
-                  </Descriptions.Item>
-                  <Descriptions.Item label="编码格式">{file.video_codec || "N/A"}</Descriptions.Item>
-                  <Descriptions.Item label="帧速率">
-                    {file.frame_rate ? `${file.frame_rate} fps` : "N/A"}
-                  </Descriptions.Item>
-                  <Descriptions.Item label="比特率">{file.video_bitrate || "N/A"}</Descriptions.Item>
-                </Descriptions>
-
-                <Divider>音频信息</Divider>
-                <Descriptions column={2} size="small">
-                  <Descriptions.Item label="编码格式">{file.audio_codec || "N/A"}</Descriptions.Item>
-                  <Descriptions.Item label="码率">{file.audio_bitrate || "N/A"}</Descriptions.Item>
-                  <Descriptions.Item label="声道数">{file.channels || "N/A"}</Descriptions.Item>
-                  <Descriptions.Item label="采样率">
-                    {file.sample_rate ? `${file.sample_rate} Hz` : "N/A"}
-                  </Descriptions.Item>
-                </Descriptions>
-              </>
-            )}
-
-            {!isVideoFile(file.mime_type, file.file_type) &&
-              (file.file_type === "audio" || file.mime_type?.startsWith("audio/")) && (
-              <>
-                <Divider>音频信息</Divider>
-                <Descriptions column={2} size="small">
-                  <Descriptions.Item label="采样率">
-                    {file.sample_rate ? `${file.sample_rate} Hz` : "N/A"}
-                  </Descriptions.Item>
-                  <Descriptions.Item label="声道数">{file.channels || "N/A"}</Descriptions.Item>
-                  <Descriptions.Item label="音质">
-                    {file.is_lossless === true
-                      ? "无损"
-                      : file.is_lossless === false
-                        ? "有损"
-                        : "未知"}
-                  </Descriptions.Item>
-                  <Descriptions.Item label="比特率">{file.bitrate || "N/A"}</Descriptions.Item>
-                </Descriptions>
-              </>
-            )}
-
-            {isPlayableMediaFile(file) && (
-              <>
-                <Divider>{isVideoFile(file.mime_type, file.file_type) ? "视频预览" : "音频播放"}</Divider>
-                {isVideoFile(file.mime_type, file.file_type) ? (
-                  <video
-                    controls
-                    crossOrigin="anonymous"
-                    src={fileApi.getStreamUrl(file.id)}
-                    className="w-full max-h-96"
-                    onError={(e) => {
-                      console.error("Video playback error:", e);
-                      message.error("视频播放失败，可能是编码格式不受浏览器支持");
-                    }}
-                  />
-                ) : (
-                  <audio controls src={fileApi.getStreamUrl(file.id)} className="w-full" />
-                )}
-              </>
-            )}
-
-            {isSubtitleOrLyricsFile(file) && (
-              <>
-                <Divider>{file.file_type === "lyrics" ? "歌词内容" : "字幕内容"}</Divider>
-                <div className="rounded bg-gray-50 border border-gray-100 max-h-96 overflow-y-auto p-2">
-                  {subtitleLyricsLines === null ? (
-                    <div className="flex justify-center py-4">
-                      <Spin size="small" />
-                    </div>
-                  ) : subtitleLyricsLines.length === 0 ? (
-                    <Empty description="暂无内容或加载失败" />
-                  ) : (
-                    subtitleLyricsLines.map((line, i) => (
-                      <div key={i} className="py-1 px-2 rounded hover:bg-gray-100 text-sm">
-                        <Text type="secondary" className="text-xs">
-                          {Math.floor(line.time / 60)}:{(line.time % 60).toFixed(1).padStart(4, "0")}
-                        </Text>{" "}
-                        {line.text}
-                      </div>
-                    ))
-                  )}
-                </div>
-              </>
-            )}
-          </Card>
-
-          <Card>
-            <Tabs
-              activeKey={activeTab}
-              onChange={(key) => setActiveTab(key as "child" | "related")}
-              items={[
-                {
-                  key: "child",
-                  label: `子文件列表 (${children.length})`,
-                  children: (
-                    <>
-                      {children.length > 0 ? (
-                        <Table
-                          columns={childColumns}
-                          dataSource={children}
-                          rowKey="id"
-                          size="small"
-                          pagination={{
-                            current: childPagination.current,
-                            pageSize: childPagination.pageSize,
-                            total: children.length,
-                            showSizeChanger: true,
-                            pageSizeOptions: ["10", "20", "50", "100"],
-                            showTotal: (total) => `共 ${total} 个子文件`,
-                            onChange: (page, pageSize) => {
-                              setChildPagination((prev) => ({ ...prev, current: page, pageSize: pageSize || 20 }));
-                            },
-                          }}
-                          onRow={(record) => ({
-                            onClick: () => handleChildFileClick(record),
-                            className: "cursor-pointer hover:bg-gray-50",
-                          })}
-                        />
-                      ) : (
-                        <Empty description="该文件没有子文件" />
-                      )}
-                    </>
-                  ),
-                },
-                {
-                  key: "related",
-                  label: `相关文件列表 (${relatedFiles.length})`,
-                  children: (
-                    <>
-                      {relatedFiles.length > 0 ? (
-                        <Table
-                          columns={childColumns}
-                          dataSource={relatedFiles}
-                          rowKey="id"
-                          size="small"
-                          pagination={{
-                            current: 1,
-                            pageSize: 20,
-                            total: relatedFiles.length,
-                            showSizeChanger: true,
-                            pageSizeOptions: ["10", "20", "50", "100"],
-                            showTotal: (total) => `共 ${total} 个相关文件`,
-                          }}
-                          onRow={(record) => ({
-                            onClick: () => handleChildFileClick(record),
-                            className: "cursor-pointer hover:bg-gray-50",
-                          })}
-                        />
-                      ) : (
-                        <Empty description="该文件没有相关文件" />
-                      )}
-                    </>
-                  ),
-                },
-              ]}
-            />
-            {activeTab === "child" && children.length > 0 && (
-              <div className="flex justify-end mt-4">
-                <Popconfirm
-                  title="确定清空所有子文件？"
-                  description="将删除所有子文件及其识别记录，此操作不可恢复"
-                  onConfirm={async () => {
-                    try {
-                      const result = await fileApi.deleteChildren(fileId);
-                      message.success(result.message || "清空成功");
-                      loadFileDetail();
-                    } catch (error) {
-                      message.error("清空子文件失败");
-                    }
-                  }}
-                  okText="确定"
-                  cancelText="取消"
-                  okButtonProps={{ danger: true }}
-                >
-                  <Button size="small" danger icon={<DeleteOutlined />}>
-                    清空子文件
-                  </Button>
-                </Popconfirm>
-              </div>
-            )}
-          </Card>
+          <ChildFilesPanel
+            activeTab={activeTab}
+            onTabChange={setActiveTab}
+            childrenFiles={children}
+            relatedFiles={relatedFiles}
+            columns={childColumns}
+            childPagination={childPagination}
+            onChildPaginationChange={(page, pageSize) =>
+              setChildPagination((prev) => ({
+                ...prev,
+                current: page,
+                pageSize: pageSize || 20,
+              }))
+            }
+            onRowClick={handleChildFileClick}
+            onClearChildren={async () => {
+              try {
+                const result = await fileApi.deleteChildren(fileId ?? "");
+                message.success(result.message || "清空成功");
+                loadFileDetail();
+              } catch {
+                message.error("清空子文件失败");
+              }
+            }}
+          />
         </div>
 
         {isPlayableMediaFile(file) && (
