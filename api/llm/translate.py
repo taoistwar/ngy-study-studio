@@ -102,7 +102,8 @@ def _split_fields(raw: str) -> Optional[Tuple[List[str], str]]:
 
 def _index_from_field(field: str, index_lookup: dict) -> int:
     """把模型输出的全局编号换算成批内序号（1 起），编号不在本批返回 0。"""
-    match = re.match(r"^\s*(\d{4})\s*$", field)
+    # 编号是文件内全局序号，长文件会超过 9999，所以按 4 位以上匹配
+    match = re.match(r"^\s*(\d{4,})\s*$", field)
     if not match:
         return 0
     return index_lookup.get(int(match.group(1)), 0)
@@ -112,7 +113,7 @@ def _has_aligned_shape(out_lines: List[str]) -> bool:
     """输出里出现过「四位序号 + 原文 + 译文」三段式行。"""
     for line in out_lines:
         fields = _split_fields(line)
-        if fields and len(fields[0]) >= 3 and re.match(r"^\s*\d{4}\s*$", fields[0][0]):
+        if fields and len(fields[0]) >= 3 and re.match(r"^\s*\d{4,}\s*$", fields[0][0]):
             return True
     return False
 
@@ -215,17 +216,19 @@ def _parse_numbered_lines(
     lookup = index_lookup or {start_index + i: i + 1 for i in range(expected)}
     numbered = {}
     for raw in out_lines:
-        match = re.match(r"^\s*(\d{4})[\s\t\.、:：\)|\]]*(.*)$", raw)
+        match = re.match(r"^\s*(\d{4,})[\s\t\.、:：\)|\]]*(.*)$", raw)
         if not match:
             continue
         index = lookup.get(int(match.group(1)), 0)
         if not 1 <= index <= expected:
             continue
         tail = match.group(2).strip()
-        # 三段式输出但原文校验没过时，只取最后一列，别把原文混进译文
-        fields = _split_fields(tail)
-        if fields and len(fields[0]) >= 2:
-            tail = fields[1].join(fields[0][1:]).strip()
+        # 三段式输出但原文校验没过时，只取最后一列，别把原文混进译文；
+        # 只有整行确实是三列以上才丢首列，避免译文里的「 | 」被当成列分隔符截断
+        if raw.count("\t") >= 2 or raw.count(" | ") >= 2:
+            fields = _split_fields(tail)
+            if fields and len(fields[0]) >= 2:
+                tail = fields[1].join(fields[0][1:]).strip()
         if index not in numbered:
             numbered[index] = tail
     return numbered

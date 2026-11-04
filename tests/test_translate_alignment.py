@@ -67,6 +67,13 @@ class TestParseAlignedLines:
         lines = ["0001 | 原文 | Translation"]
         assert _parse_aligned_lines(lines, ["原文"]) == {1: "Translation"}
 
+    def test_accepts_five_digit_global_index(self):
+        """长文件全局序号会超过 9999，五位编号同样要能对齐。"""
+        lines = ["10001\t原文\tTranslation"]
+        assert _parse_aligned_lines(lines, ["原文"], index_lookup={10001: 1}) == {
+            1: "Translation"
+        }
+
 
 class TestParseNumberedLines:
     def test_parses_numbered_translations(self):
@@ -80,6 +87,15 @@ class TestParseNumberedLines:
     def test_does_not_treat_source_column_as_translation(self):
         lines = ["0001\t原文\tTranslation"]
         assert _parse_numbered_lines(lines, 1) == {1: "Translation"}
+
+    def test_accepts_five_digit_index(self):
+        assert _parse_numbered_lines(["10001\tTranslation"], 1, index_lookup={10001: 1}) == {
+            1: "Translation"
+        }
+
+    def test_keeps_pipe_inside_two_column_translation(self):
+        """两列输出里译文自带「 | 」时不能被当成三列截断。"""
+        assert _parse_numbered_lines(["0001\thello | world"], 1) == {1: "hello | world"}
 
 
 class TestTranslateLines:
@@ -121,6 +137,17 @@ class TestTranslateLines:
             "Translation"
         ]
         assert "0051\t原文" in calls["user"]
+
+    def test_five_digit_global_index_is_not_written_as_translation(self, monkeypatch):
+        """长文件序号过万时，原始「序号+原文」不能被当成译文写进字幕。"""
+        self._fake_chat(monkeypatch, "10001\t原文\tTranslation")
+        assert translate_lines(None, "m", "en", ["原文"], indexes=[10001]) == [
+            "Translation"
+        ]
+
+    def test_five_digit_index_with_mismatched_source_stays_blank(self, monkeypatch):
+        self._fake_chat(monkeypatch, "10001\t被改写的原文\tSomething")
+        assert translate_lines(None, "m", "en", ["原文"], indexes=[10001]) == [""]
 
 
 class TestFillMissingLines:
