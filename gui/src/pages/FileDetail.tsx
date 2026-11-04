@@ -15,14 +15,7 @@ import {
   Spin,
   Modal,
   Dropdown,
-  Slider,
-  Select,
-  InputNumber,
-  Row,
-  Col,
   Tabs,
-  Radio,
-  Tree,
   Input,
 } from "antd";
 import type { MenuProps } from "antd";
@@ -40,30 +33,25 @@ import {
   TranslationOutlined,
   CustomerServiceOutlined,
   SoundOutlined,
-  FolderOutlined,
   EditOutlined,
 } from "@ant-design/icons";
 import type { ColumnsType } from "antd/es/table";
-import { fileApi, historyApi, asrApi, type ASRTaskProgress, type Folder } from "@/services/api";
+import { fileApi, historyApi, type ASRTaskProgress, type Folder } from "@/services/api";
 import type { FileRecord, ASRHistory } from "@/types";
-import Waveform from "@/components/Waveform";
 import ReplaceAudioModal from "@/components/files/ReplaceAudioModal";
-import { formatTime } from "@/utils/audio";
+import { RecognizeModal } from "@/components/filemanager/RecognizeModal";
+import { TrimModal } from "@/components/filemanager/TrimModal";
+import { ConvertModal } from "@/components/filemanager/ConvertModal";
+import { FolderPickerModal } from "@/components/filemanager/FolderPickerModal";
+import { SplitModal } from "@/components/filemanager/SplitModal";
+import { buildPickerTree, buildRootPickerNode } from "@/components/filemanager/folderTree";
 
 const { Text } = Typography;
 
-const MODEL_OPTIONS = [{ value: "Qwen3-ASR-1.7B", label: "Qwen3-ASR-1.7B (推荐)" }];
 
 const DEFAULT_LEFT_PANEL_PERCENT = 66.67;
 const MIN_LEFT_PANEL_PERCENT = 30;
 const MAX_LEFT_PANEL_PERCENT = 78;
-
-const AUDIO_FORMATS = {
-  MP3: { description: "MP3 - 通用格式，体积小" },
-  WAV: { description: "WAV - 无损，体积大" },
-  FLAC: { description: "FLAC - 无损压缩" },
-  OGG: { description: "OGG - 开源格式" },
-};
 
 export default function FileDetail() {
   const { fileId } = useParams<{ fileId: string }>();
@@ -82,29 +70,12 @@ export default function FileDetail() {
   const [splitModalVisible, setSplitModalVisible] = useState(false);
   const [convertModalVisible, setConvertModalVisible] = useState(false);
   const [trimModalVisible, setTrimModalVisible] = useState(false);
+  const [trimTargetFile, setTrimTargetFile] = useState<FileRecord | null>(null);
   const [replaceAudioModalVisible, setReplaceAudioModalVisible] = useState(false);
-  const [splitDuration, setSplitDuration] = useState(300);
-  const [splitSnapSearchSec, setSplitSnapSearchSec] = useState(2.5);
-  const [targetFormat, setTargetFormat] = useState("MP3");
-  const [splitting, setSplitting] = useState(false);
-  const [converting, setConverting] = useState(false);
-  const [trimming, setTrimming] = useState(false);
-  const [trimStartTime, setTrimStartTime] = useState(0);
-  const [trimEndTime, setTrimEndTime] = useState(0);
-  const [audioBuffer, setAudioBuffer] = useState<AudioBuffer | null>(null);
-  const audioContextRef = useRef<AudioContext | null>(null);
-  const [splitExistingChildren, setSplitExistingChildren] = useState<number>(0);
-  const mediaElementRef = useRef<HTMLVideoElement | HTMLAudioElement | null>(null);
 
   const [recognizeModalVisible, setRecognizeModalVisible] = useState(false);
-  const [recognizeTargetFileId, setRecognizeTargetFileId] = useState<string | null>(null);
-  const [recognizeTargetFileType, setRecognizeTargetFileType] = useState<"audio" | "video" | undefined>(undefined);
+  const [recognizeTargetFile, setRecognizeTargetFile] = useState<FileRecord | null>(null);
   const [recognizeIsMainLongFile, setRecognizeIsMainLongFile] = useState(false);
-  const [recognizeModel, setRecognizeModel] = useState("Qwen3-ASR-1.7B");
-  const [recognizeGenerateLyrics, setRecognizeGenerateLyrics] = useState(true);
-  const [recognizeGenerateSubtitle, setRecognizeGenerateSubtitle] = useState(true);
-  const [recognizeGenerateText, setRecognizeGenerateText] = useState(true);
-  const [recognizeMaxSplitDuration, setRecognizeMaxSplitDuration] = useState(300);
   const [subtitleLyricsLines, setSubtitleLyricsLines] = useState<{ time: number; text: string }[] | null>(null);
   const [moveFileModalVisible, setMoveFileModalVisible] = useState(false);
   const [folders, setFolders] = useState<Folder[]>([]);
@@ -122,15 +93,6 @@ export default function FileDetail() {
       loadFileDetail();
     }
   }, [fileId]);
-
-  useEffect(() => {
-    audioContextRef.current = new AudioContext();
-    return () => {
-      if (audioContextRef.current) {
-        audioContextRef.current.close();
-      }
-    };
-  }, []);
 
   const handleSplitterPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     const leftPanel = leftPanelRef.current;
@@ -253,175 +215,21 @@ export default function FileDetail() {
   };
 
   const openRecognizeModal = (record: FileRecord, isMainFile: boolean) => {
-    setRecognizeTargetFileId(record.id);
-    setRecognizeTargetFileType(record.file_type as "audio" | "video" | undefined);
+    setRecognizeTargetFile(record);
     // 只看音频类子文件：识别生成的 srt/lrc 不算「已经拆过」
     const hasAudioChildren = children.some(isPlayableMediaFile);
-    setRecognizeIsMainLongFile(
-      isMainFile && !hasAudioChildren && (record.duration ?? 0) > 180
-    );
+    setRecognizeIsMainLongFile(isMainFile && !hasAudioChildren && (record.duration ?? 0) > 180);
     setRecognizeModalVisible(true);
   };
 
-  const handleRecognizeConfirm = async () => {
-    if (!recognizeTargetFileId) return;
-
-    setRecognizing(true);
-    setRecognizeProgress(null);
-    setRecognizeModalVisible(false);
-
-    try {
-      const maxSplit = recognizeIsMainLongFile ? recognizeMaxSplitDuration : undefined;
-      const options = {
-        generateLyrics: recognizeGenerateLyrics,
-        generateSubtitle: recognizeGenerateSubtitle,
-        generateText: recognizeGenerateText,
-      };
-
-      const result = await asrApi.recognizeFile(
-        recognizeTargetFileId,
-        recognizeModel,
-        maxSplit,
-        options,
-        recognizeTargetFileType,
-        (progress) => setRecognizeProgress(progress)
-      );
-
-      const parts = [result.summary || "识别完成"];
-      if (result.is_split && result.child_count) {
-        parts.push(`已自动拆分为 ${result.child_count} 段`);
-      }
-      if (result.skipped_count) {
-        parts.push(`跳过 ${result.skipped_count} 段已有结果`);
-      }
-      message.success(parts.join("；"));
-      if (result.warnings?.length) {
-        message.warning(`部分分段失败：${result.warnings[0]}`);
-      }
-
-      setRecognizeTargetFileId(null);
-      setRecognizeTargetFileType(undefined);
-      loadFileDetail();
-    } catch (error) {
-      message.error("识别失败: " + (error as Error).message);
-    } finally {
-      setRecognizing(false);
-      setRecognizeProgress(null);
-    }
-  };
-
-  const openTrimModal = async (targetFileId: string, record: FileRecord) => {
-    setTrimStartTime(0);
-    setTrimEndTime(record.duration || 0);
+  const openTrimModal = (_targetFileId: string, record: FileRecord) => {
+    setTrimTargetFile(record);
     setTrimModalVisible(true);
-    setAudioBuffer(null);
-
-    // Only load audio buffer for audio files (not video)
-    if (!isVideoFile(record.mime_type, record.file_type)) {
-      try {
-        const url = fileApi.getStreamUrl(targetFileId);
-        const response = await fetch(url);
-        const arrayBuffer = await response.arrayBuffer();
-
-        if (audioContextRef.current) {
-          const buffer = await audioContextRef.current.decodeAudioData(arrayBuffer);
-          setAudioBuffer(buffer);
-        }
-      } catch (error) {
-        console.error("Failed to load audio for waveform:", error);
-      }
-    }
   };
 
-  const handleTrim = async () => {
-    if (!file || !fileId) return;
-
-    if (trimStartTime >= trimEndTime) {
-      message.error("开始时间必须小于结束时间");
-      return;
-    }
-
-    setTrimming(true);
-    try {
-      const result = await fileApi.trim(fileId, trimStartTime, trimEndTime);
-      message.success(result.message || "剪切成功");
-      setTrimModalVisible(false);
-      if (mediaElementRef.current) {
-        mediaElementRef.current.pause();
-        mediaElementRef.current.currentTime = 0;
-      }
-      loadFileDetail();
-    } catch (error) {
-      message.error("剪切失败");
-    } finally {
-      setTrimming(false);
-    }
-  };
-
-  const handleSelectionChange = (start: number, end: number) => {
-    setTrimStartTime(start);
-    setTrimEndTime(end);
-  };
-
-  const formatToMMSS = (value: number | undefined): string => {
-    if (value === undefined) return "00:00";
-    const mins = Math.floor(value / 60);
-    const secs = Math.floor(value % 60);
-    return `${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`;
-  };
-
-  const parseMMSS = (displayValue: string | undefined): number => {
-    if (!displayValue) return 0;
-    const parts = displayValue.split(":");
-    if (parts.length === 2) {
-      const mins = parseInt(parts[0], 10);
-      const secs = parseInt(parts[1], 10);
-      if (!isNaN(mins) && !isNaN(secs)) {
-        return mins * 60 + secs;
-      }
-    }
-    const num = parseFloat(displayValue);
-    return isNaN(num) ? 0 : num;
-  };
-
-  const handleStartTimeChange = (value: number | null) => {
-    if (value === null || !file) return;
-    const newStart = Math.max(0, Math.min(value, trimEndTime - 0.1));
-    setTrimStartTime(newStart);
-  };
-
-  const handleEndTimeChange = (value: number | null) => {
-    if (value === null || !file) return;
-    const newEnd = Math.min(file.duration || 0, Math.max(value, trimStartTime + 0.1));
-    setTrimEndTime(newEnd);
-  };
-
-  const openSplitModal = async () => {
+  const openSplitModal = () => {
     if (!fileId) return;
-    try {
-      const childFiles = await fileApi.getChildren(fileId);
-      setSplitExistingChildren(childFiles.length);
-    } catch {
-      setSplitExistingChildren(0);
-    }
     setSplitModalVisible(true);
-  };
-
-  const handleSplit = async () => {
-    if (!fileId) return;
-
-    setSplitting(true);
-    try {
-      const result = await fileApi.split(fileId, splitDuration, splitSnapSearchSec);
-      message.success(result.message || "拆分成功");
-      setSplitModalVisible(false);
-      setSplitExistingChildren(0);
-      loadFileDetail();
-    } catch (error) {
-      message.error("拆分失败");
-    } finally {
-      setSplitting(false);
-    }
   };
 
   const openConvertModal = () => {
@@ -462,22 +270,6 @@ export default function FileDetail() {
       message.error("保存描述失败");
     } finally {
       setDescriptionSaving(false);
-    }
-  };
-
-  const handleConvert = async () => {
-    if (!fileId) return;
-
-    setConverting(true);
-    try {
-      const result = await fileApi.convert(fileId, targetFormat);
-      message.success(result.message || "转换成功");
-      setConvertModalVisible(false);
-      loadFileDetail();
-    } catch (error) {
-      message.error("转换失败");
-    } finally {
-      setConverting(false);
     }
   };
 
@@ -1134,296 +926,66 @@ export default function FileDetail() {
         )}
       </div>
 
-      <Modal
-        title="拆分音频"
+      <SplitModal
         open={splitModalVisible}
-        onOk={handleSplit}
-        onCancel={() => setSplitModalVisible(false)}
-        confirmLoading={splitting}
-        okText="确定拆分"
-        cancelText="取消"
-      >
-        {splitExistingChildren > 0 && (
-          <div className="mb-4 p-3 bg-orange-50 border border-orange-200 rounded">
-            <Text type="warning" strong>
-              该文件已有 {splitExistingChildren} 个拆分子文件
-            </Text>
-            <br />
-            <Text type="secondary">重新拆分将删除现有的子文件及其识别记录，是否继续？</Text>
-          </div>
-        )}
-        <p className="mb-4">将音频按静音拆分为多个片段</p>
-        <p className="mb-2">最大分段时长: {splitDuration} 秒</p>
-        <Slider min={30} max={180} step={30} value={splitDuration} onChange={setSplitDuration} />
-        <p className="mb-2 mt-4">停顿对齐回搜: {splitSnapSearchSec} 秒</p>
-        <Slider
-          min={0}
-          max={15}
-          step={0.5}
-          value={splitSnapSearchSec}
-          onChange={setSplitSnapSearchSec}
-        />
-        <Text type="secondary" className="text-xs block mt-1">
-          单段达到上限时，在截止点前回搜该时长内的最低音量点，减轻切在句中；0 为不避让
-        </Text>
-      </Modal>
+        fileId={fileId ?? null}
+        onClose={() => setSplitModalVisible(false)}
+        onDone={() => loadFileDetail()}
+      />
 
-      <Modal
-        title="格式转换"
+      <ConvertModal
         open={convertModalVisible}
-        onOk={handleConvert}
-        onCancel={() => setConvertModalVisible(false)}
-        confirmLoading={converting}
-        okText="确定转换"
-        cancelText="取消"
-      >
-        <p className="mb-4">转换音频格式</p>
-        <Select
-          value={targetFormat}
-          onChange={setTargetFormat}
-          className="w-full"
-          options={Object.entries(AUDIO_FORMATS).map(([key, value]) => ({
-            value: key,
-            label: value.description,
-          }))}
-        />
-      </Modal>
+        fileId={fileId ?? null}
+        onClose={() => setConvertModalVisible(false)}
+        onDone={() => loadFileDetail()}
+      />
 
-      <Modal
-        title={isVideoFile(file?.mime_type, file?.file_type) ? "剪切视频" : "剪切音频"}
+      <TrimModal
         open={trimModalVisible}
-        onOk={handleTrim}
-        onCancel={() => {
-          if (mediaElementRef.current) {
-            mediaElementRef.current.pause();
-            mediaElementRef.current.currentTime = 0;
-          }
+        file={trimTargetFile}
+        isVideo={isVideoFile(trimTargetFile?.mime_type, trimTargetFile?.file_type)}
+        onClose={() => {
           setTrimModalVisible(false);
+          setTrimTargetFile(null);
         }}
-        confirmLoading={trimming}
-        okText="确定剪切"
-        cancelText="取消"
-        width={800}
-      >
-        {file && (
-          <div className="space-y-4">
-            <div className="text-gray-600">
-              <Text strong>文件: </Text>
-              <Text>{file.original_filename}</Text>
-              <Text className="ml-4" type="secondary">
-                总时长: {formatDuration(file.duration)}
-              </Text>
-            </div>
+        onDone={() => loadFileDetail()}
+      />
 
-            <Divider>{isVideoFile(file.mime_type, file.file_type) ? "视频预览" : "音频预览"}</Divider>
-            {isVideoFile(file.mime_type, file.file_type) ? (
-              <video
-                ref={(el) => { mediaElementRef.current = el; }}
-                controls
-                src={fileApi.getStreamUrl(file.id)}
-                className="w-full max-h-96"
-              />
-            ) : (
-              <audio
-                ref={(el) => { mediaElementRef.current = el; }}
-                controls
-                src={fileApi.getStreamUrl(file.id)}
-                className="w-full"
-              />
-            )}
-
-            <Divider>选择片段</Divider>
-            <div className="space-y-4">
-              {isVideoFile(file.mime_type, file.file_type) ? (
-                <div className="h-20 flex items-center justify-center border border-gray-300 rounded bg-gray-50">
-                  <Text type="secondary">视频文件请使用上方预览器选择时间点</Text>
-                </div>
-              ) : audioBuffer ? (
-                <Waveform
-                  audioBuffer={audioBuffer}
-                  currentTime={0}
-                  duration={file.duration || 0}
-                  selectionStart={trimStartTime}
-                  selectionEnd={trimEndTime}
-                  onSelectionChange={handleSelectionChange}
-                  mode="select"
-                />
-              ) : (
-                <div className="h-40 flex items-center justify-center border border-gray-300 rounded">
-                  <Spin tip="加载波形中..." />
-                </div>
-              )}
-
-              <div className="border-t pt-4">
-                <div className="text-xs text-gray-500 mb-2 font-medium">选择片段时间调整</div>
-                <Row gutter={16} align="middle">
-                  <Col span={8}>
-                    <div className="text-xs text-gray-500 mb-1">开始时间</div>
-                    <InputNumber
-                      value={trimStartTime}
-                      onChange={handleStartTimeChange}
-                      min={0}
-                      max={trimEndTime}
-                      step={0.1}
-                      precision={1}
-                      className="w-full"
-                      formatter={formatToMMSS}
-                      parser={parseMMSS}
-                    />
-                  </Col>
-                  <Col span={8} className="text-center">
-                    <div className="text-xs text-gray-500 mb-1">选择时长</div>
-                    <div className="text-sm font-medium text-blue-600">
-                      {formatTime(trimEndTime - trimStartTime)}
-                    </div>
-                  </Col>
-                  <Col span={8}>
-                    <div className="text-xs text-gray-500 mb-1">结束时间</div>
-                    <InputNumber
-                      value={trimEndTime}
-                      onChange={handleEndTimeChange}
-                      min={trimStartTime}
-                      max={file.duration || 0}
-                      step={0.1}
-                      precision={1}
-                      className="w-full"
-                      formatter={formatToMMSS}
-                      parser={parseMMSS}
-                    />
-                  </Col>
-                </Row>
-              </div>
-            </div>
-
-            <div className="p-3 bg-blue-50 rounded">
-              <Text type="secondary">
-                剪切将生成新的原始文件，原文件保持不变
-              </Text>
-            </div>
-          </div>
-        )}
-      </Modal>
-
-      <Modal
-        title="语音识别"
+      <RecognizeModal
         open={recognizeModalVisible}
-        onCancel={() => {
+        file={recognizeTargetFile}
+        forceLongFile={recognizeIsMainLongFile}
+        defaultGenerate={{ lyrics: true, subtitle: true, text: true }}
+        onClose={() => {
           setRecognizeModalVisible(false);
-          setRecognizeTargetFileId(null);
-          setRecognizeTargetFileType(undefined);
+          setRecognizeTargetFile(null);
         }}
-        onOk={handleRecognizeConfirm}
-        confirmLoading={recognizing}
-        okText="开始识别"
-        cancelText="取消"
-        destroyOnClose
-      >
-        <div className="space-y-4">
-          <div>
-            <label className="block mb-2 font-medium">选择模型</label>
-            <Select
-              value={recognizeModel}
-              onChange={setRecognizeModel}
-              options={MODEL_OPTIONS}
-              className="w-full max-w-xs"
-            />
-          </div>
+        onProgress={setRecognizeProgress}
+        onBusyChange={setRecognizing}
+        onRecognized={(result) => {
+          const parts = [result.summary || "识别完成"];
+          if (result.is_split && result.child_count) {
+            parts.push(`已自动拆分为 ${result.child_count} 段`);
+          }
+          if (result.skipped_count) {
+            parts.push(`跳过 ${result.skipped_count} 段已有结果`);
+          }
+          message.success(parts.join("；"));
+          if (result.warnings?.length) {
+            message.warning(`部分分段失败：${result.warnings[0]}`);
+          }
+        }}
+        onDone={() => loadFileDetail()}
+      />
 
-          <div>
-            <label className="block mb-2 font-medium">生成选项</label>
-            <div className="flex flex-wrap gap-4">
-              <Radio.Group
-                value={recognizeGenerateLyrics}
-                onChange={(e) => setRecognizeGenerateLyrics(e.target.value)}
-              >
-                <Radio.Button value={true}>生成歌词文件 (.lrc)</Radio.Button>
-                <Radio.Button value={false}>不生成歌词</Radio.Button>
-              </Radio.Group>
-              <Radio.Group
-                value={recognizeGenerateSubtitle}
-                onChange={(e) => setRecognizeGenerateSubtitle(e.target.value)}
-              >
-                <Radio.Button value={true}>生成字幕文件 (.srt)</Radio.Button>
-                <Radio.Button value={false}>不生成字幕</Radio.Button>
-              </Radio.Group>
-              <Radio.Group
-                value={recognizeGenerateText}
-                onChange={(e) => setRecognizeGenerateText(e.target.value)}
-              >
-                <Radio.Button value={true}>生成纯文本文件 (.txt)</Radio.Button>
-                <Radio.Button value={false}>不生成文本</Radio.Button>
-              </Radio.Group>
-            </div>
-          </div>
 
-          {recognizeIsMainLongFile && (
-            <div>
-              <label className="block mb-2 font-medium">最大分段时长（秒）</label>
-              <div className="flex items-center gap-4">
-                <Slider
-                  min={30}
-                  max={180}
-                  step={30}
-                  value={recognizeMaxSplitDuration}
-                  onChange={setRecognizeMaxSplitDuration}
-                  className="flex-1"
-                />
-                <Text>{recognizeMaxSplitDuration} 秒</Text>
-              </div>
-              <Text type="secondary" className="text-xs">
-                长音频将按静音自动拆分，此值为单段最大时长
-              </Text>
-            </div>
-          )}
-        </div>
-      </Modal>
-
-      <Modal
-        title="移动到文件夹"
+      <FolderPickerModal
         open={moveFileModalVisible}
+        title="移动到文件夹"
+        treeData={buildRootPickerNode(buildPickerTree(folders))}
         onCancel={() => setMoveFileModalVisible(false)}
-        footer={null}
-      >
-        <Tree
-          treeData={[
-            {
-              key: "null",
-              title: (
-                <span className="flex items-center gap-1">
-                  <FolderOutlined className="text-yellow-500" />
-                  根目录
-                </span>
-              ),
-              children: folders.map((folder) => ({
-                key: folder.id,
-                title: (
-                  <span className="flex items-center gap-1">
-                    <FolderOutlined className="text-yellow-500" />
-                    {folder.name}
-                  </span>
-                ),
-                children:
-                  folder.children?.map((child) => ({
-                    key: child.id,
-                    title: (
-                      <span className="flex items-center gap-1">
-                        <FolderOutlined className="text-yellow-500" />
-                        {child.name}
-                      </span>
-                    ),
-                  })) ?? [],
-              })),
-            },
-          ]}
-          onSelect={(keys) => {
-            const key = keys[0];
-            if (key) {
-              handleMoveFile(key === "null" ? null : (key as string));
-            }
-          }}
-          defaultExpandAll
-        />
-      </Modal>
+        onPick={handleMoveFile}
+      />
 
       <ReplaceAudioModal
         open={replaceAudioModalVisible}

@@ -41,23 +41,26 @@ interface TrimModalProps {
   onClose: () => void;
   /** 剪切成功后由页面刷新列表 */
   onDone: () => void;
+  /** 视频文件只能靠预览器定位，不显示波形 */
+  isVideo?: boolean;
 }
 
-/** 剪切音频：拖波形或直接填起止时间，生成新的原始文件。 */
-export function TrimModal({ open, file, onClose, onDone }: TrimModalProps) {
-  const audioRef = useRef<HTMLAudioElement>(null);
+/** 剪切音频/视频：拖波形或直接填起止时间，生成新的原始文件。 */
+export function TrimModal({ open, file, onClose, onDone, isVideo = false }: TrimModalProps) {
+  const mediaRef = useRef<HTMLVideoElement | HTMLAudioElement | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
   const [audioBuffer, setAudioBuffer] = useState<AudioBuffer | null>(null);
   const [startTime, setStartTime] = useState(0);
   const [endTime, setEndTime] = useState(0);
   const [trimming, setTrimming] = useState(false);
 
-  // 弹窗打开时按当前文件重置选区和波形
+  // 弹窗打开时按当前文件重置选区和波形；视频不解码波形
   useEffect(() => {
     if (!open || !file) return;
     setStartTime(0);
     setEndTime(file.duration || 0);
     setAudioBuffer(null);
+    if (isVideo) return;
 
     let cancelled = false;
     const context = new AudioContext();
@@ -78,7 +81,16 @@ export function TrimModal({ open, file, onClose, onDone }: TrimModalProps) {
       void context.close();
       audioContextRef.current = null;
     };
-  }, [open, file]);
+  }, [open, file, isVideo]);
+
+  const handleClose = () => {
+    const el = mediaRef.current;
+    if (el) {
+      el.pause();
+      el.currentTime = 0;
+    }
+    onClose();
+  };
 
   const handleSelectionChange = (start: number, end: number) => {
     setStartTime(start);
@@ -117,10 +129,10 @@ export function TrimModal({ open, file, onClose, onDone }: TrimModalProps) {
 
   return (
     <Modal
-      title="剪切音频"
+      title={isVideo ? "剪切视频" : "剪切音频"}
       open={open}
       onOk={handleTrim}
-      onCancel={onClose}
+      onCancel={handleClose}
       confirmLoading={trimming}
       okText="确定剪切"
       cancelText="取消"
@@ -136,12 +148,34 @@ export function TrimModal({ open, file, onClose, onDone }: TrimModalProps) {
             </Text>
           </div>
 
-          <Divider>音频预览</Divider>
-          <audio ref={audioRef} controls src={fileApi.getStreamUrl(file.id)} className="w-full" />
+          <Divider>{isVideo ? "视频预览" : "音频预览"}</Divider>
+          {isVideo ? (
+            <video
+              ref={(el) => {
+                mediaRef.current = el;
+              }}
+              controls
+              src={fileApi.getStreamUrl(file.id)}
+              className="w-full max-h-96"
+            />
+          ) : (
+            <audio
+              ref={(el) => {
+                mediaRef.current = el;
+              }}
+              controls
+              src={fileApi.getStreamUrl(file.id)}
+              className="w-full"
+            />
+          )}
 
           <Divider>选择片段</Divider>
           <div className="space-y-4">
-            {audioBuffer ? (
+            {isVideo ? (
+              <div className="h-20 flex items-center justify-center border border-gray-300 rounded bg-gray-50">
+                <Text type="secondary">视频文件请使用上方预览器选择时间点</Text>
+              </div>
+            ) : audioBuffer ? (
               <Waveform
                 audioBuffer={audioBuffer}
                 currentTime={0}

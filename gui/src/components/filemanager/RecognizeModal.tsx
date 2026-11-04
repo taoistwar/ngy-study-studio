@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Modal, Radio, Select, Slider, Typography, message } from "antd";
 import { asrApi, type ASRTaskProgress } from "@/services/api";
-import type { FileRecord } from "@/types";
+import type { FileRecord, LongAudioASRResult } from "@/types";
 
 const { Text } = Typography;
 
@@ -20,6 +20,12 @@ interface RecognizeModalProps {
   onBusyChange: (busy: boolean) => void;
   /** 识别成功后由页面刷新列表 */
   onDone: () => void;
+  /** 由调用方判定的长文件，优先于内部按 600 秒推断 */
+  forceLongFile?: boolean;
+  /** 生成选项的初始值，不同页面默认值不同 */
+  defaultGenerate?: { lyrics?: boolean; subtitle?: boolean; text?: boolean };
+  /** 自定义识别成功后的提示；不传则用默认的 summary 提示 */
+  onRecognized?: (result: LongAudioASRResult) => void;
 }
 
 /** 单文件语音识别：选模型、选产出文件类型，长音频可自动拆分。 */
@@ -30,16 +36,20 @@ export function RecognizeModal({
   onProgress,
   onBusyChange,
   onDone,
+  forceLongFile,
+  defaultGenerate,
+  onRecognized,
 }: RecognizeModalProps) {
   const [model, setModel] = useState("Qwen3-ASR-1.7B");
-  const [generateLyrics, setGenerateLyrics] = useState(true);
-  const [generateSubtitle, setGenerateSubtitle] = useState(false);
-  const [generateText, setGenerateText] = useState(true);
+  const [generateLyrics, setGenerateLyrics] = useState(defaultGenerate?.lyrics ?? true);
+  const [generateSubtitle, setGenerateSubtitle] = useState(defaultGenerate?.subtitle ?? false);
+  const [generateText, setGenerateText] = useState(defaultGenerate?.text ?? true);
   const [maxSplitDuration, setMaxSplitDuration] = useState(300);
   const [submitting, setSubmitting] = useState(false);
 
   const isLongFile =
-    (file?.children_count ?? 0) === 0 && (file?.duration ?? 0) > LONG_FILE_SECONDS;
+    forceLongFile ??
+    ((file?.children_count ?? 0) === 0 && (file?.duration ?? 0) > LONG_FILE_SECONDS);
 
   const handleConfirm = async () => {
     if (!file) return;
@@ -60,10 +70,8 @@ export function RecognizeModal({
         (progress) => onProgress(progress),
       );
 
-      message.success(result.summary || "识别完成");
-      if (result.warnings?.length) {
-        message.warning(`部分分段失败：${result.warnings[0]}`);
-      }
+      if (onRecognized) onRecognized(result);
+      else message.success(result.summary || "识别完成");
       onDone();
     } catch (err) {
       message.error("识别失败: " + (err as Error).message);
