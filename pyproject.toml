@@ -37,10 +37,19 @@ override-dependencies = [
     "transformers==4.57.6",
 ]
 
+[tool.pytest.ini_options]
+# tests/ 是 pytest 套件；test/ 仍是临时调试脚本，不进套件
+testpaths = ["tests"]
+
 [[tool.uv.index]]
 name = "pypi"
 url = "https://pypi.tuna.tsinghua.edu.cn/simple"
 default = true
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
 
 [[tool.uv.index]]
 name = "pytorch"

@@ -19,7 +19,7 @@ from api.db.file_manager import FileRecord, get_db
 from api.languages import to_tts_name
 
 from . import speaker
-from .dub import mix_timeline
+from .dub import mix_timeline, plan_slots
 
 logger = logging.getLogger(__name__)
 
@@ -219,18 +219,9 @@ def build_dub_audio(
                 f"正在合成配音（{len(items)} 句，{len(set(labels))} 位说话人）…"
             )
 
-        # 每句只在自己那一格里出声：最迟在下一句开始前结束。
-        # 长句（偶发的超长生成）若不裁，会叠到下一句上，末尾还会把音轨拖到视频之后。
+        # 每句只在自己那一格里出声，长句裁到格内，避免叠句或把音轨拖到视频之后
         media_duration = float(getattr(media, "duration", 0.0) or 0.0)
-        slots: List[tuple] = []
-        for pos, (_cue_index, cue, _text) in enumerate(items):
-            start = float(cue["start"])
-            end = float(cue["end"] or start)
-            if pos + 1 < len(items):
-                end = max(end, float(items[pos + 1][1]["start"]))
-            if media_duration > start:
-                end = min(end, media_duration)
-            slots.append((start, max(end, start)))
+        slots = plan_slots(items, media_duration)
 
         segments = []
         failed = 0

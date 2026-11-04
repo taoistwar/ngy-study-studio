@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""关键路径快速验证：后端可导入 + 临时库核心链路 + 前端 typecheck/lint/打包。
+"""关键路径快速验证：后端可导入 + 临时库核心链路 + pytest 单测 + 前端 typecheck/lint/打包。
 
 用法：
     uv run python scripts/verify.py              # 全量（含 vite 打包）
@@ -141,6 +141,13 @@ def main() -> int:
             ok = False
         print(f"    {name}：{'通过' if ok else '失败'}，{time.perf_counter() - started:.1f}s")
         results.append((name, ok))
+
+    results.append(
+        (
+            "单元测试",
+            run_step("单元测试（pytest）", [sys.executable, "-m", "pytest", "-q"], ROOT),
+        )
+    )
 
     print("\n== 前端 ==")
     results.append(("类型检查", run_step("类型检查（tsc）", [npm, "run", "-s", "typecheck"], GUI)))

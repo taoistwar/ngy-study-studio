@@ -31,6 +31,24 @@ def _resample(audio: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
     return librosa.resample(audio, orig_sr=orig_sr, target_sr=target_sr)
 
 
+def plan_slots(items: List[tuple], media_duration: float) -> List[Tuple[float, float]]:
+    """给每句算它的时间格 (start, end)：最迟在下一句开始前结束。
+
+    ``items`` 是过滤掉空译文后的 ``(cue_index, cue, text)`` 列表。长句（偶发的
+    超长生成）若不裁，会叠到下一句上，末尾还会把音轨拖到视频之后。
+    """
+    slots: List[Tuple[float, float]] = []
+    for pos, (_cue_index, cue, _text) in enumerate(items):
+        start = float(cue["start"])
+        end = float(cue["end"] or start)
+        if pos + 1 < len(items):
+            end = max(end, float(items[pos + 1][1]["start"]))
+        if media_duration > start:
+            end = min(end, media_duration)
+        slots.append((start, max(end, start)))
+    return slots
+
+
 def mix_timeline(
     segments: List[Tuple[float, bytes, int] | Tuple[float, float, bytes, int]],
     target_sr: int = None,
