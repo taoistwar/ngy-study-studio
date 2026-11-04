@@ -64,7 +64,8 @@ gui/src/
 ├── App.tsx                唯一路由表（无集中路由常量）
 ├── services/api/          唯一请求层：index.ts 汇总，按域拆成 files/asr/tts/courses/client …
 ├── pages/                 26 个页面（PascalCase 单文件）
-├── components/            Layout、AudioPlayer、course/、tts/
+├── components/            Layout、AudioPlayer；按页面域分包：course/、tts/、files/、
+│                          filemanager/、history/、offline-asr/、merge/
 ├── stores/index.ts        zustand：useAppStore / useFileStore / useHistoryStore
 └── types/index.ts         前端类型集中处
 gui/electron/              main.ts + preload.ts，产物 dist-electron/，electron-builder 打包
