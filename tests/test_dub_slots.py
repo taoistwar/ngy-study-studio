@@ -16,9 +16,15 @@ def test_slot_extends_to_next_start():
     assert plan_slots(items, media_duration=10.0)[0] == (0.0, 2.0)
 
 
-def test_slot_keeps_later_end_when_cues_overlap():
+def test_slot_is_clamped_to_next_start_when_cues_overlap():
+    """重叠字幕不能保留更长的结束时间，否则两句配音会叠在一起。"""
     items = [_item(0, 0.0, 5.0), _item(1, 2.0, 3.0)]
-    assert plan_slots(items, media_duration=10.0)[0] == (0.0, 5.0)
+    assert plan_slots(items, media_duration=10.0)[0] == (0.0, 2.0)
+
+
+def test_negative_start_is_clamped_to_zero():
+    items = [_item(0, -1.0, 2.0), _item(1, 3.0, 4.0)]
+    assert plan_slots(items, media_duration=10.0)[0] == (0.0, 3.0)
 
 
 def test_last_slot_is_clipped_to_media_duration():

@@ -122,9 +122,13 @@ def _compose_record_audio(db, record: dict) -> dict:
         pieces.append((seg, full_path))
 
     if _is_dub_record(record):
-        wav_bytes, _ = mix_timeline_files(
-            [(float(seg.get("start") or 0.0), path) for seg, path in pieces]
-        )
+        # 每行带自己的时间格终点，长句裁进格内；旧记录没有 end 时保持原来的不裁剪行为
+        timeline = []
+        for seg, path in pieces:
+            start = float(seg.get("start") or 0.0)
+            end = seg.get("end")
+            timeline.append((start, end, path) if end is not None else (start, path))
+        wav_bytes, _ = mix_timeline_files(timeline)
     else:
         wav_bytes, _ = concat_wav_files([path for _seg, path in pieces])
     safe_title = re.sub(r'[\\/:*?"<>|\s]+', "_", record.get("title") or "").strip("_")[:24]

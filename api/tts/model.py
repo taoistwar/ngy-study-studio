@@ -112,6 +112,24 @@ TTS_CHUNK_MAX_CHARS = 100
 # 既不会截断正常语句，又能挡住复读式无限生成（实测有句子卡 20 分钟）。
 _TTS_MAX_NEW_TOKENS = 1024
 
+# 所有生成方式共用的采样与防复读参数：内置音色、音色设计过去没带上限，
+# 偶发复读时也会像音色克隆一样卡十几分钟，这里统一兜底。
+_DEFAULT_GENERATE: dict[str, Any] = {
+    "temperature": 0.35,
+    "subtalker_temperature": 0.35,
+    "top_p": 0.95,
+    "do_sample": True,
+    "repetition_penalty": 1.05,
+    "max_new_tokens": _TTS_MAX_NEW_TOKENS,
+}
+
+# 内置音色/音色设计的 generate 接口只保证透传这几个通用采样参数，
+# 不传 subtalker_temperature 等克隆专用参数，避免模型版本差异导致 TypeError。
+_TTS_SAFE_GENERATE: dict[str, Any] = {
+    key: _DEFAULT_GENERATE[key]
+    for key in ("temperature", "repetition_penalty", "max_new_tokens")
+}
+
 # max_chars 是目标值而不是硬上限：句子完整性优先。为了让一句话（或一个从句）不被拦腰断到下一段，
 # 允许超到 SOFT_RATIO；过短的尾巴（一个词、半句话）宁可并回上一段，也不单独成段。
 _TTS_CHUNK_SOFT_RATIO = 1.25
@@ -436,6 +454,7 @@ def generate_speech(
                     language=language,
                     speaker=speaker,
                     instruct=instruct or "",
+                    **_TTS_SAFE_GENERATE,
                 )
                 # wavs is list of numpy arrays, sr is int
                 return wavs[0], sr
@@ -450,17 +469,8 @@ def generate_speech(
     return apply_speed_to_wav(wav_bytes, speed), int(sr)
 
 
-# Qwen3 默认 temperature=0.9 会导致同一人每句听感/音色漂移，此处用较低温度作稳定默认值。
-_DEFAULT_CLONE_GENERATE: dict[str, Any] = {
-    "temperature": 0.35,
-    "subtalker_temperature": 0.35,
-    "top_p": 0.95,
-    "do_sample": True,
-    "repetition_penalty": 1.05,
-    # 兜底上限：一段 100 字的分段按 12Hz 码率通常只要几百 token，
-    # 偶发的复读式生成会一直输出到默认上限，一句就卡十几分钟。
-    "max_new_tokens": _TTS_MAX_NEW_TOKENS,
-}
+# 兼容旧引用：音色克隆与其它生成方式现在共用 _DEFAULT_GENERATE
+_DEFAULT_CLONE_GENERATE: dict[str, Any] = _DEFAULT_GENERATE
 
 
 def precompute_voice_clone_prompts(
@@ -593,6 +603,7 @@ def generate_speech_design(
                     text=chunk,
                     language=language,
                     instruct=instruct or "",
+                    **_TTS_SAFE_GENERATE,
                 )
                 return wavs[0], sr
 

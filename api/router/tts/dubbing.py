@@ -12,7 +12,7 @@ from pydantic import BaseModel
 
 from api.db.file_manager import get_db
 from api.languages import to_tts_name
-from api.utils.subtitle_parser import parse_lrc, parse_srt
+from api.utils.subtitle_parser import parse_lrc, parse_srt_cues
 
 from .common import _resolve_speed
 from .records import _enqueue_record_segment, _refresh_record_summary
@@ -33,8 +33,16 @@ class TTSDubRecordRequest(BaseModel):
     priority: int = 0
 
 
+# 歌词文件没有结束时间，最后一行给一个默认格宽
+_LRC_LAST_LINE_SECONDS = 5.0
+
+
 def _load_dub_lines(db, req: TTSDubRecordRequest):
-    """校验源文件并解析出 (文件记录, 有文本的行[(起始秒, 文本)])。"""
+    """校验源文件并解析出 (文件记录, 有文本的行[(起始秒, 结束秒, 文本)])。
+
+    SRT 用原始 cue 结束时间；LRC 用下一行起始时间当格结束，末行给默认格宽。
+    相邻行重叠时夹紧到下一行起始时间，避免两行配音叠在一起。
+    """
     if not req.subtitle_file_id and not req.lyrics_file_id:
         raise HTTPException(status_code=400, detail="请选择字幕文件或歌词文件（二选一）")
     if req.subtitle_file_id and req.lyrics_file_id:
@@ -56,11 +64,38 @@ def _load_dub_lines(db, req: TTSDubRecordRequest):
         raise HTTPException(status_code=400, detail="请选择 .lrc 歌词文件")
 
     content = path.read_text(encoding="utf-8", errors="replace")
-    parsed = parse_srt(content) if suffix == ".srt" else parse_lrc(content)
+    if suffix == ".srt":
+        parsed = [
+            {"start": cue["start"], "end": cue["end"], "text": cue["text"]}
+            for cue in parse_srt_cues(content)
+        ]
+    else:
+        lrc_lines = parse_lrc(content)
+        parsed = []
+        for index, item in enumerate(lrc_lines):
+            start = float(item["time"])
+            next_start = (
+                float(lrc_lines[index + 1]["time"])
+                if index + 1 < len(lrc_lines)
+                else start + _LRC_LAST_LINE_SECONDS
+            )
+            parsed.append({"start": start, "end": max(start, next_start), "text": item["text"]})
+
+    valid = []
+    for item in parsed:
+        text = (item.get("text") or "").strip()
+        if not text:
+            continue
+        start = max(0.0, float(item["start"]))
+        valid.append((start, max(float(item.get("end") or start), start), text))
+
     lines = [
-        (float(item["time"]), (item.get("text") or "").strip())
-        for item in parsed
-        if (item.get("text") or "").strip()
+        (
+            start,
+            min(end, max(start, valid[index + 1][0])) if index + 1 < len(valid) else end,
+            text,
+        )
+        for index, (start, end, text) in enumerate(valid)
     ]
     if not lines:
         raise HTTPException(status_code=400, detail="字幕/歌词中没有有效文本行")
@@ -93,15 +128,16 @@ async def create_dub_record(req: TTSDubRecordRequest):
             "text": text,
             "chars": len(text),
             "start": round(start_sec, 3),
+            "end": round(end_sec, 3),
             "status": "pending",
             "file_id": None,
             "error": None,
             "task_id": None,
         }
-        for i, (start_sec, text) in enumerate(lines)
+        for i, (start_sec, end_sec, text) in enumerate(lines)
     ]
     record = db.add_tts_synthesis_record(
-        text="\n".join(text for _start, text in lines),
+        text="\n".join(text for _start, _end, text in lines),
         segments=segments,
         title=title,
         voice_id=voice.id,
