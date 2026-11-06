@@ -5,10 +5,16 @@
 这里只测纯函数，不碰真实大模型与数据库。
 """
 
+from types import SimpleNamespace
+
 import api.convert_translate as ct
 import api.llm.translate as tr
 from api.convert_files import write_cues_file
 from api.convert_translate import translation_usable
+from api.router.files.subtitles import (
+    _load_lyrics_or_subtitle_content,
+    _write_srt_from_lines,
+)
 from api.llm.translate import (
     BATCH_MAX_LINES,
     _parse_aligned_lines,
@@ -318,3 +324,55 @@ class TestWriteCuesFile:
         content = out.read_text(encoding="utf-8")
         assert "[00:01.00]" in content
         assert content.count("\n") == 2
+
+
+class TestFileTranslateKeepsSrtTimeline:
+    SRT = (
+        "1\n00:00:01,000 --> 00:00:03,000\n第一句\n\n"
+        "2\n00:00:10,000 --> 00:00:12,000\n第二句\n"
+    )
+
+    @staticmethod
+    def _fake_db(path):
+        return SimpleNamespace(
+            get_file=lambda _id: SimpleNamespace(
+                file_type="subtitles",
+                file_path=path.name,
+                original_filename=path.name,
+            ),
+            get_full_file_path=lambda _p: path,
+        )
+
+    def test_loader_keeps_original_end_times(self, tmp_path):
+        path = tmp_path / "src.srt"
+        path.write_text(self.SRT, encoding="utf-8")
+        _file, lines, fmt, _content = _load_lyrics_or_subtitle_content(self._fake_db(path), "f1")
+        assert fmt == "srt"
+        assert [line["end"] for line in lines] == [3.0, 12.0]
+
+    def test_empty_srt_still_reports_srt_format(self, tmp_path):
+        path = tmp_path / "empty.srt"
+        path.write_text("", encoding="utf-8")
+        _file, lines, fmt, _content = _load_lyrics_or_subtitle_content(self._fake_db(path), "f1")
+        assert (lines, fmt) == ([], "srt")
+
+    def test_writer_keeps_original_end_times(self, tmp_path):
+        out = tmp_path / "out.srt"
+        _write_srt_from_lines(
+            [
+                {"time": 1.0, "end": 3.0, "text": "First"},
+                {"time": 10.0, "end": 12.0, "text": "Second"},
+            ],
+            out,
+        )
+        content = out.read_text(encoding="utf-8")
+        assert "00:00:01,000 --> 00:00:03,000" in content
+        assert "00:00:10,000 --> 00:00:12,000" in content
+        assert "00:00:09,999" not in content
+
+    def test_writer_falls_back_without_end(self, tmp_path):
+        out = tmp_path / "out.srt"
+        _write_srt_from_lines(
+            [{"time": 1.0, "text": "A"}, {"time": 10.0, "text": "B"}], out
+        )
+        assert "00:00:01,000 --> 00:00:09,999" in out.read_text(encoding="utf-8")

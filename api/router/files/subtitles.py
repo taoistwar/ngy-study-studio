@@ -10,7 +10,7 @@ from fastapi import APIRouter, HTTPException
 
 from api.convert_translate import translate_cues, translation_usable
 from api.db.file_manager import get_db
-from api.utils.subtitle_parser import parse_lrc, parse_srt
+from api.utils.subtitle_parser import parse_lrc, parse_srt_cues
 
 from .models import TranslateRequest
 
@@ -28,12 +28,19 @@ def _load_lyrics_or_subtitle_content(db, file_id: str):
     if not path.exists():
         raise HTTPException(status_code=404, detail="文件内容不存在")
     content = path.read_text(encoding="utf-8", errors="replace")
-    if not content:
-        return file, [], "lrc", content
     ext = (path.suffix or "").lower()
     is_srt = ext == ".srt"
-    parsed = parse_srt(content) if is_srt else parse_lrc(content)
-    lines = [{"time": p["time"], "text": p["text"]} for p in parsed]
+    if not content:
+        return file, [], "srt" if is_srt else "lrc", content
+    if is_srt:
+        # SRT 的结束时间是原文件给的，不能靠「下一句开始时间」反推，
+        # 否则字幕之间的空白会被填满，译文在屏幕上停留得比原文久
+        lines = [
+            {"time": p["start"], "end": p["end"], "text": p["text"]}
+            for p in parse_srt_cues(content)
+        ]
+    else:
+        lines = [{"time": p["time"], "text": p["text"]} for p in parse_lrc(content)]
     fmt = "srt" if is_srt else "lrc"
     return file, lines, fmt, content
 
@@ -54,7 +61,7 @@ def _write_lrc_from_lines(lines: List[dict], output_path: Path) -> None:
 
 
 def _write_srt_from_lines(lines: List[dict], output_path: Path) -> None:
-    """Write SRT from list of {time, text}. Use time as start, next time - 0.001 as end."""
+    """Write SRT from {time, text, end?}; 有原始 end 就沿用，否则用下一句开始前 1ms。"""
 
     def fmt_ts(seconds: float) -> str:
         h = int(seconds // 3600)
@@ -66,7 +73,10 @@ def _write_srt_from_lines(lines: List[dict], output_path: Path) -> None:
     with open(output_path, "w", encoding="utf-8") as f:
         for idx, seg in enumerate(lines):
             start = seg["time"]
-            if idx + 1 < len(lines):
+            original_end = seg.get("end")
+            if isinstance(original_end, (int, float)) and original_end > start:
+                end = float(original_end)
+            elif idx + 1 < len(lines):
                 end = max(start + 0.01, lines[idx + 1]["time"] - 0.001)
             else:
                 end = start + 5.0
@@ -155,11 +165,12 @@ async def translate_file(file_id: str, req: TranslateRequest):
         lines_bilingual = []  # 仅当 req.bilingual 时使用
         for orig, trans in zip(lines, translated):
             target = (trans or "").strip()
-            lines_target_only.append({"time": orig["time"], "text": target})
+            # 连同 end 等原时间轴字段一起带下去，翻译后字幕显示时长不变
+            lines_target_only.append(dict(orig, text=target))
             if req.bilingual:
                 src = orig.get("text") or ""
                 line_text = f"{src} / {target}" if (src and target) else (target or src)
-                lines_bilingual.append({"time": orig["time"], "text": line_text})
+                lines_bilingual.append(dict(orig, text=line_text))
 
         # 1) 仅目标语言
         _save(lines_target_only, f"{stem}_{lang}{ext}")
