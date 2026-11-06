@@ -194,6 +194,50 @@ class TestFillMissingLines:
         ) == ["A", "旧译文"]
 
 
+class TestResumeSkipsFinishedBatches:
+    def test_skips_batch_when_only_placeholders_are_blank(self, monkeypatch):
+        """音效行的空译文是合法的，不该让已译完的批次在重试时重新请求。"""
+        calls = []
+
+        def fake_batch(*args, **kwargs):
+            calls.append(args[3])
+            return ["新译文", "", "新译文"]
+
+        monkeypatch.setattr(ct, "_translate_batch", fake_batch)
+        monkeypatch.setattr(ct, "_fill_missing_lines", lambda *a, **k: None)
+        cues = [{"text": "第一句"}, {"text": "[Music]"}, {"text": "第三句"}]
+        progress = []
+        out = ct.translate_cues(
+            None, "m", "en", cues,
+            on_batch=lambda *args: progress.append(args[0]),
+            initial=["已译", "", "已译完"],
+        )
+        assert out == ["已译", "", "已译完"]
+        assert calls == []
+        assert progress == [1]
+
+    def test_still_requests_batch_when_real_line_is_missing(self, monkeypatch):
+        calls = []
+
+        def fake_batch(*args, **kwargs):
+            calls.append(args[3])
+            return ["A", ""]
+
+        monkeypatch.setattr(ct, "_translate_batch", fake_batch)
+        monkeypatch.setattr(ct, "_fill_missing_lines", lambda *a, **k: None)
+        cues = [{"text": "第一句"}, {"text": "[Music]"}]
+        assert ct.translate_cues(None, "m", "en", cues, initial=["", ""]) == ["A", ""]
+        assert calls == [["第一句", "[Music]"]]
+
+    def test_skips_batch_with_no_translatable_lines(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(ct, "_translate_batch", lambda *a, **k: calls.append(a[3]))
+        monkeypatch.setattr(ct, "_fill_missing_lines", lambda *a, **k: None)
+        cues = [{"text": "[Music]"}, {"text": "♪"}]
+        assert ct.translate_cues(None, "m", "en", cues) == ["", ""]
+        assert calls == []
+
+
 class TestTranslatableAndUsable:
     def test_placeholder_lines_are_not_translatable(self):
         assert is_translatable("♪") is False

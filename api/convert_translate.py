@@ -140,7 +140,13 @@ def translate_cues(
         # 翻译是逐批的 HTTP 调用，长视频会拖很久；每批前响应一次取消
         if callable(check_cancelled):
             check_cancelled()
-        if all(translated[start + j].strip() for j in range(len(batch))):
+        # 纯标点/音效行的空译文是合法的，只按需要翻译的行判断是否已译完；
+        # 否则含「[Music]」的批次在每次重试时都会重新请求大模型，白白消耗配额
+        if all(
+            not translate.is_translatable(c.get("text") or "")
+            or (translated[start + j] or "").strip()
+            for j, c in enumerate(batch)
+        ):
             # 这批上次已经译完，不必再花一次大模型调用
             if callable(on_batch):
                 on_batch(
