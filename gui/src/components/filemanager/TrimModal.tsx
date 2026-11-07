@@ -120,8 +120,8 @@ export function TrimModal({ open, file, onClose, onDone, isVideo = false }: Trim
       message.success(result.message || "剪切成功");
       onClose();
       onDone();
-    } catch {
-      message.error("剪切失败");
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : "剪切失败");
     } finally {
       setTrimming(false);
     }

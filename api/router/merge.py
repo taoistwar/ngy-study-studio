@@ -346,7 +346,7 @@ async def cancel_merge(task_id: str):
     
     task = _merge_tasks[task_id]
     if task["status"] in ["completed", "failed", "cancelled"]:
-        return {"success": False, "message": f"任务已{task['status']}，无法取消"}
+        raise HTTPException(status_code=400, detail=f"任务已{task['status']}，无法取消")
     
     # 标记为取消（后台任务会检查此状态）
     task["status"] = "cancelled"

@@ -4,7 +4,7 @@
 
 import type { ApiResponse, FileRecord, PaginatedResponse } from "@/types";
 
-import { API_BASE_URL, api } from "./client";
+import { API_BASE_URL, api, handleApiError } from "./client";
 import { pollOfflineTask } from "./polling";
 
 // ==================== 文件管理 API ====================
@@ -195,23 +195,35 @@ export const fileApi = {
     maxDuration: number = 300,
     snapSearchSec: number = 2.5
   ): Promise<ApiResponse> => {
-    const response = await api.post(`/files/${fileId}/split`, {
-      max_duration: maxDuration,
-      snap_search_sec: snapSearchSec,
-    });
-    return response.data;
+    try {
+      const response = await api.post(`/files/${fileId}/split`, {
+        max_duration: maxDuration,
+        snap_search_sec: snapSearchSec,
+      });
+      return response.data;
+    } catch (error) {
+      handleApiError(error);
+    }
   },
 
   // 剪切音频
   trim: async (fileId: string, startTime: number, endTime: number): Promise<ApiResponse<{ new_file_id: string; duration: number }>> => {
-    const response = await api.post(`/files/${fileId}/trim`, { start_time: startTime, end_time: endTime });
-    return response.data;
+    try {
+      const response = await api.post(`/files/${fileId}/trim`, { start_time: startTime, end_time: endTime });
+      return response.data;
+    } catch (error) {
+      handleApiError(error);
+    }
   },
 
   // 格式转换
   convert: async (fileId: string, targetFormat: string, bitrate: string = "192k"): Promise<ApiResponse> => {
-    const response = await api.post(`/files/${fileId}/convert`, { target_format: targetFormat, bitrate });
-    return response.data;
+    try {
+      const response = await api.post(`/files/${fileId}/convert`, { target_format: targetFormat, bitrate });
+      return response.data;
+    } catch (error) {
+      handleApiError(error);
+    }
   },
 
   // 获取音频流URL

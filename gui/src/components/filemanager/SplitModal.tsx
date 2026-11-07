@@ -46,8 +46,8 @@ export function SplitModal({ open, fileId, onClose, onDone }: SplitModalProps) {
       setExistingChildren(0);
       onClose();
       onDone();
-    } catch {
-      message.error("拆分失败");
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : "拆分失败");
     } finally {
       setSplitting(false);
     }

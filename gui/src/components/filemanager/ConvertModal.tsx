@@ -30,8 +30,8 @@ export function ConvertModal({ open, fileId, onClose, onDone }: ConvertModalProp
       message.success(result.message || "转换成功");
       onClose();
       onDone();
-    } catch {
-      message.error("转换失败");
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : "转换失败");
     } finally {
       setConverting(false);
     }

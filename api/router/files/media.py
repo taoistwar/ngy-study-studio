@@ -1,5 +1,7 @@
 """文件删除、子文件管理，以及音频拆分/剪切/格式转换。"""
 
+import asyncio
+import logging
 from pathlib import Path
 from typing import Optional
 
@@ -17,6 +19,7 @@ from api.utils import format_duration
 from .models import ConvertRequest, SplitRequest, TrimRequest
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 @router.delete("/{file_id}")
@@ -127,10 +130,10 @@ async def split_file(file_id: str, request: SplitRequest):
         raise HTTPException(status_code=400, detail="只能拆分音频文件")
 
     if file.duration and file.duration <= request.max_duration:
-        return {
-            "success": False,
-            "message": f"文件时长 ({format_duration(file.duration)}) 已在限制范围内，无需拆分",
-        }
+        raise HTTPException(
+            status_code=400,
+            detail=f"文件时长 ({format_duration(file.duration)}) 已在限制范围内，无需拆分",
+        )
 
     # Check and delete existing child files before splitting
     existing_children = db.get_child_files(file_id)
@@ -143,7 +146,9 @@ async def split_file(file_id: str, request: SplitRequest):
         original_ext = Path(file.original_filename).suffix.lower()
         # When max is small (e.g. 30s), default min=30 would drop short tail segments
         min_seg = min(30.0, max(request.max_duration * 0.5, 1.0))
-        output_files = split_audio_by_silence(
+        # ffmpeg 会跑几十秒到几分钟，放线程里避免阻塞整个事件循环
+        output_files = await asyncio.to_thread(
+            split_audio_by_silence,
             str(full_file_path),
             min_segment_duration=min_seg,
             max_segment_duration=request.max_duration,
@@ -153,10 +158,10 @@ async def split_file(file_id: str, request: SplitRequest):
         )
 
         if len(output_files) < 1:
-            return {"success": False, "message": "拆分失败：未生成任何文件"}
+            raise HTTPException(status_code=500, detail="拆分失败：未生成任何文件")
 
         if len(output_files) == 1:
-            return {"success": False, "message": "文件已足够短，无需拆分"}
+            raise HTTPException(status_code=400, detail="文件已足够短，无需拆分")
 
         for output_path in output_files:
             db.add_file(
@@ -171,8 +176,11 @@ async def split_file(file_id: str, request: SplitRequest):
             "message": f"已拆分为 {len(output_files)} 个文件",
         }
 
-    except Exception as e:
-        return {"success": False, "message": f"拆分失败: {str(e)}"}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("拆分音频失败：%s", file_id)
+        raise HTTPException(status_code=500, detail=f"拆分失败：{exc}") from exc
 
 
 @router.post("/{file_id}/trim")
@@ -208,7 +216,8 @@ async def trim_file(file_id: str, request: TrimRequest):
         # Get full file path for processing
         full_file_path = db.get_full_file_path(file.file_path)
         original_ext = Path(file.original_filename).suffix.lower()
-        output_path, error = trim_audio(
+        output_path, error = await asyncio.to_thread(
+            trim_audio,
             file_path=str(full_file_path),
             start_time=request.start_time,
             end_time=request.end_time,
@@ -216,7 +225,7 @@ async def trim_file(file_id: str, request: TrimRequest):
         )
 
         if error:
-            return {"success": False, "message": f"剪切失败：{error}"}
+            raise HTTPException(status_code=500, detail=f"剪切失败：{error}")
 
         # Create as new original file
         duration = request.end_time - request.start_time
@@ -235,8 +244,11 @@ async def trim_file(file_id: str, request: TrimRequest):
             "duration": duration,
         }
 
-    except Exception as e:
-        return {"success": False, "message": f"剪切失败：{str(e)}"}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("剪切文件失败：%s", file_id)
+        raise HTTPException(status_code=500, detail=f"剪切失败：{exc}") from exc
 
 
 @router.post("/{file_id}/convert")
@@ -257,7 +269,8 @@ async def convert_file(file_id: str, request: ConvertRequest):
     try:
         # Get full file path for processing
         full_file_path = db.get_full_file_path(file.file_path)
-        output_path, error = convert_audio_format(
+        output_path, error = await asyncio.to_thread(
+            convert_audio_format,
             file_path=str(full_file_path),
             target_format=request.target_format,
             bitrate=request.bitrate,
@@ -265,7 +278,7 @@ async def convert_file(file_id: str, request: ConvertRequest):
         )
 
         if error:
-            return {"success": False, "message": f"转换失败：{error}"}
+            raise HTTPException(status_code=500, detail=f"转换失败：{error}")
 
         # Create as new original file
         new_file = db.add_file(
@@ -281,5 +294,8 @@ async def convert_file(file_id: str, request: ConvertRequest):
             "new_file_id": new_file.id,
         }
 
-    except Exception as e:
-        return {"success": False, "message": f"转换失败：{str(e)}"}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("转换音频格式失败：%s", file_id)
+        raise HTTPException(status_code=500, detail=f"转换失败：{exc}") from exc
