@@ -5,6 +5,7 @@
 import type { ApiResponse, FileRecord, PaginatedResponse } from "@/types";
 
 import { API_BASE_URL, api } from "./client";
+import { pollOfflineTask } from "./polling";
 
 // ==================== 文件管理 API ====================
 
@@ -19,6 +20,16 @@ export interface Folder {
 export interface FolderTreeResponse {
   folders: Folder[];
   all_folders: Folder[];
+}
+
+/** 文件翻译任务：进度字段 + handler 写入的生成文件列表 */
+export interface FileTranslateTask {
+  status: string;
+  progress?: number;
+  message?: string;
+  done?: number;
+  error?: string | null;
+  result?: { files?: { id: string; original_filename: string }[] } | null;
 }
 
 export const fileApi = {
@@ -216,7 +227,7 @@ export const fileApi = {
     return response.data;
   },
 
-  // 翻译歌词/字幕为多种目标语言，返回新生成的文件列表
+  // 翻译歌词/字幕：分钟级调用交给离线任务，这里只拿任务号
   translate: async (
     fileId: string,
     body: {
@@ -226,10 +237,16 @@ export const fileApi = {
       target_languages: string[];
       bilingual?: boolean;
     }
-  ): Promise<{ files: { id: string; original_filename: string }[] }> => {
+  ): Promise<{ task_id: string; status: string; reused?: boolean }> => {
     const response = await api.post(`/files/${fileId}/translate`, body);
     return response.data;
   },
+  // 轮询到结束，从任务 result 里取生成的文件
+  waitTranslateTask: async (
+    taskId: string,
+    onProgress?: (task: FileTranslateTask) => void
+  ): Promise<FileTranslateTask> =>
+    pollOfflineTask(`/offline-tasks/${taskId}`, "字幕/歌词翻译失败", onProgress),
 
   // ==================== 文件夹 API ====================
 

@@ -12,6 +12,7 @@ import {
   Checkbox,
   message,
   Space,
+  Progress,
 } from "antd";
 import { ArrowLeftOutlined, TranslationOutlined } from "@ant-design/icons";
 import type { ColumnsType } from "antd/es/table";
@@ -53,6 +54,9 @@ export default function TranslateLyrics() {
   const [bilingual, setBilingual] = useState(false);
   const [translating, setTranslating] = useState(false);
   const [resultFiles, setResultFiles] = useState<{ id: string; original_filename: string }[]>([]);
+  const [taskId, setTaskId] = useState("");
+  const [taskProgress, setTaskProgress] = useState(0);
+  const [taskMessage, setTaskMessage] = useState("");
 
   useEffect(() => {
     if (!fileId) return;
@@ -99,6 +103,9 @@ export default function TranslateLyrics() {
     setTranslating(true);
     setError("");
     setResultFiles([]);
+    setTaskId("");
+    setTaskProgress(0);
+    setTaskMessage("任务已提交，等待执行…");
     try {
       const res = await fileApi.translate(fileId, {
         provider_id: selectedProviderId,
@@ -107,8 +114,14 @@ export default function TranslateLyrics() {
         target_languages: [targetLanguage],
         bilingual,
       });
-      setResultFiles(res.files ?? []);
-      message.success(`已生成 ${res.files?.length ?? 0} 个翻译文件`);
+      setTaskId(res.task_id);
+      const task = await fileApi.waitTranslateTask(res.task_id, (t) => {
+        setTaskProgress(Math.round(t.progress ?? 0));
+        setTaskMessage(t.message ?? "");
+      });
+      const files = task.result?.files ?? [];
+      setResultFiles(files);
+      message.success(`已生成 ${files.length} 个翻译文件`);
     } catch (e) {
       setError(e instanceof Error ? e.message : "翻译失败");
     } finally {
@@ -267,13 +280,33 @@ export default function TranslateLyrics() {
                   icon={<TranslationOutlined />}
                   loading={translating}
                   onClick={handleTranslate}
-                  disabled={lines.length === 0}
+                  disabled={lines.length === 0 || translating}
                 >
                   开始翻译
                 </Button>
               </div>
             </div>
           </Card>
+
+          {taskId && (
+            <Card title="翻译任务" size="small">
+              <Space direction="vertical" className="w-full">
+                <Text type="secondary">{taskMessage || "任务排队中…"}</Text>
+                <Progress
+                  percent={taskProgress}
+                  status={error ? "exception" : translating ? "active" : "success"}
+                />
+                <Button
+                  type="link"
+                  size="small"
+                  className="!p-0"
+                  onClick={() => navigate("/offline-tasks")}
+                >
+                  在「离线任务」页查看进度或取消任务
+                </Button>
+              </Space>
+            </Card>
+          )}
 
           {resultFiles.length > 0 && (
             <Card title="生成的文件" size="small">

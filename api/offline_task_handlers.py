@@ -5,7 +5,7 @@ from typing import Callable, Dict
 
 from api.db.file_manager import get_db
 from api.languages import to_tts_name
-from api.offline_task_manager import ChildState
+from api.offline_task_manager import ChildState, TaskCancelled
 from api.telemetry import get_tracer, record_exception
 
 logger = logging.getLogger(__name__)
@@ -164,6 +164,24 @@ def _handle_lesson_convert(state: dict, payload: dict) -> None:
             span.set_attribute("lesson.error_count", len(result.get("errors") or []))
 
 
+def _handle_file_translate(state: dict, payload: dict) -> None:
+    """翻译某个字幕/歌词文件，按原时间轴写出目标语言文件。"""
+    from api.router.files.translate_job import run_file_translate_job
+
+    with get_tracer(__name__).start_as_current_span("file.translate") as span:
+        span.set_attribute("file.id", payload.get("file_id") or "")
+        try:
+            run_file_translate_job(state, payload)
+        except TaskCancelled:
+            raise  # 取消是正常结束，不当异常记进 trace
+        except Exception as exc:
+            record_exception(exc)
+            raise
+        finally:
+            result = state.get("result") or {}
+            span.set_attribute("file.generated_file_count", len(result.get("files") or []))
+
+
 def _handle_interpret(state: dict, payload: dict) -> None:
     from api.interpretation import run_interpret_job
 
@@ -202,6 +220,7 @@ HANDLERS: Dict[str, Callable[[dict, dict], None]] = {
     "tts_preview": _handle_tts_preview,
     "lesson_subtitle": _handle_lesson_subtitle,
     "lesson_convert": _handle_lesson_convert,
+    "file_translate": _handle_file_translate,
     "interpret": _handle_interpret,
     "interpret_qa": _handle_interpret_qa,
 }

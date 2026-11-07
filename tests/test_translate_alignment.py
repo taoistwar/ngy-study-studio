@@ -5,10 +5,16 @@
 这里只测纯函数，不碰真实大模型与数据库。
 """
 
+import asyncio
+from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 import api.convert_translate as ct
 import api.llm.translate as tr
+import api.router.files.subtitles as st
+import api.router.files.translate_job as jt
 from api.convert_files import write_cues_file
 from api.convert_translate import translation_usable
 from api.router.files.subtitles import (
@@ -376,3 +382,184 @@ class TestFileTranslateKeepsSrtTimeline:
             [{"time": 1.0, "text": "A"}, {"time": 10.0, "text": "B"}], out
         )
         assert "00:00:01,000 --> 00:00:09,999" in out.read_text(encoding="utf-8")
+
+
+SRT_SOURCE = (
+    "1\n00:00:01,000 --> 00:00:03,000\n第一句\n\n"
+    "2\n00:00:10,000 --> 00:00:12,000\n第二句\n"
+)
+
+
+class _JobState(dict):
+    def __init__(self):
+        super().__init__()
+        self.messages = []
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        if key == "message":
+            self.messages.append(value)
+
+    def set_stage(self, key, label):
+        self["stage"] = (key, label)
+
+    def check_cancelled(self):
+        pass
+
+
+class _FakeFileDB:
+    def __init__(self, path, saved, active=None):
+        self.path = path
+        self.saved = saved
+        self.active = active or []
+
+    def get_file(self, _file_id):
+        return SimpleNamespace(
+            file_type="subtitles",
+            original_filename="a.srt",
+            file_path=self.path.name,
+            folder_id=None,
+        )
+
+    def get_full_file_path(self, _path):
+        return self.path
+
+    def get_llm_provider(self, _provider_id):
+        return SimpleNamespace(models_json='[{"id":"m"}]')
+
+    def list_offline_tasks(self, **_kwargs):
+        return self.active
+
+    def add_file(self, **kwargs):
+        self.saved.append(
+            (
+                kwargs["original_filename"],
+                Path(kwargs["source_path"]).read_text(encoding="utf-8"),
+            )
+        )
+        return SimpleNamespace(
+            id=f"f{len(self.saved)}", original_filename=kwargs["original_filename"]
+        )
+
+
+class TestFileTranslateEnqueue:
+    @staticmethod
+    def _setup(monkeypatch, tmp_path, active=None):
+        path = tmp_path / "a.srt"
+        path.write_text(SRT_SOURCE, encoding="utf-8")
+        monkeypatch.setattr(st, "get_db", lambda: _FakeFileDB(path, [], active))
+
+    @staticmethod
+    def _request():
+        return st.TranslateRequest(
+            provider_id="p", model_id="m", source_language="zh", target_languages=["en"]
+        )
+
+    def test_enqueues_instead_of_translating_synchronously(self, monkeypatch, tmp_path):
+        self._setup(monkeypatch, tmp_path)
+        captured = {}
+
+        def fake_enqueue(task_type, title, payload=None, priority=0):
+            captured.update(type=task_type, title=title, payload=payload)
+            return {"id": "task123"}
+
+        monkeypatch.setattr(st, "enqueue_task", fake_enqueue)
+        assert asyncio.run(st.translate_file("f1", self._request())) == {
+            "task_id": "task123",
+            "status": "pending",
+        }
+        assert captured["type"] == "file_translate"
+        assert captured["payload"]["target_languages"] == ["en"]
+        assert "a.srt" in captured["title"]
+
+    def test_reuses_active_task(self, monkeypatch, tmp_path):
+        active = [
+            {
+                "id": "task9",
+                "status": "processing",
+                "payload": {
+                    "file_id": "f1",
+                    "target_languages": ["en"],
+                    "bilingual": False,
+                },
+            }
+        ]
+        self._setup(monkeypatch, tmp_path, active)
+        monkeypatch.setattr(
+            st, "enqueue_task", lambda *a, **k: pytest.fail("同参数任务不应重复入队")
+        )
+        assert asyncio.run(st.translate_file("f1", self._request())) == {
+            "task_id": "task9",
+            "status": "processing",
+            "reused": True,
+        }
+
+
+class TestRunFileTranslateJob:
+    @staticmethod
+    def _run(monkeypatch, tmp_path, translated, bilingual=False, languages=None):
+        languages = languages or ["en"]
+        path = tmp_path / "a.srt"
+        path.write_text(SRT_SOURCE, encoding="utf-8")
+        saved = []
+        monkeypatch.setattr(jt, "get_db", lambda: _FakeFileDB(path, saved))
+
+        def fake_translate(provider, model_id, lang, cues, on_batch=None, **_kwargs):
+            if on_batch:
+                on_batch(1, 0, ["First", "Second"], 2, 1)
+            value = translated.get(lang, ["First", "Second"]) if isinstance(translated, dict) else translated
+            return list(value)
+
+        monkeypatch.setattr(jt, "translate_cues", fake_translate)
+        state = _JobState()
+        payload = {
+            "file_id": "f1",
+            "provider_id": "p",
+            "model_id": "m",
+            "target_languages": languages,
+            "bilingual": bilingual,
+        }
+        error = None
+        try:
+            jt.run_file_translate_job(state, payload)
+        except Exception as exc:
+            error = exc
+        return state, saved, error
+
+    def test_writes_file_with_original_timeline_and_progress(self, monkeypatch, tmp_path):
+        state, saved, error = self._run(monkeypatch, tmp_path, ["First", "Second"])
+        assert error is None
+        assert len(saved) == 1
+        filename, content = saved[0]
+        assert filename == "a_en.srt"
+        assert "00:00:01,000 --> 00:00:03,000" in content
+        assert "00:00:10,000 --> 00:00:12,000" in content
+        assert "First" in content
+        assert state["result"]["files"][0]["original_filename"] == "a_en.srt"
+        assert (state["done"], state["progress"]) == (1, 100.0)
+        assert any("分片" in m for m in state.messages)
+
+    def test_bilingual_generates_second_file(self, monkeypatch, tmp_path):
+        _state, saved, error = self._run(
+            monkeypatch, tmp_path, ["First", "Second"], bilingual=True
+        )
+        assert error is None
+        assert [name for name, _content in saved] == ["a_en.srt", "a_en_bilingual.srt"]
+        assert "第一句 / First" in saved[1][1]
+
+    def test_missing_translations_fail_without_files(self, monkeypatch, tmp_path):
+        state, saved, error = self._run(monkeypatch, tmp_path, ["", ""])
+        assert isinstance(error, RuntimeError)
+        assert "译文缺失过多" in str(error)
+        assert saved == []
+        assert state["result"] == {"files": []}
+
+    def test_partial_files_remain_in_result_when_later_language_fails(
+        self, monkeypatch, tmp_path
+    ):
+        state, saved, error = self._run(
+            monkeypatch, tmp_path, {"ja": ["", ""]}, languages=["en", "ja"]
+        )
+        assert isinstance(error, RuntimeError)
+        assert len(saved) == 1
+        assert len(state["result"]["files"]) == 1

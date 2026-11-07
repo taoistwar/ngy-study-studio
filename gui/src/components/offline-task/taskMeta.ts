@@ -18,6 +18,7 @@ export const TYPE_OPTIONS = [
   { value: "tts_preview", label: "音色预览生成" },
   { value: "lesson_subtitle", label: "课节字幕生成" },
   { value: "lesson_convert", label: "课节语言转换" },
+  { value: "file_translate", label: "字幕/歌词翻译" },
   { value: "interpret", label: "逐句解读" },
   { value: "interpret_qa", label: "解读问答" },
 ];
