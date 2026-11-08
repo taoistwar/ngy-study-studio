@@ -27,6 +27,8 @@ TASK_TYPE_LABELS = {
     "lesson_subtitle": "课节字幕生成",
     "lesson_convert": "课节语言转换",
     "file_translate": "字幕/歌词翻译",
+    "media_merge": "媒体文件合并",
+    "media_replace_audio": "替换音轨",
     "interpret": "逐句解读",
     "interpret_qa": "解读问答",
 }

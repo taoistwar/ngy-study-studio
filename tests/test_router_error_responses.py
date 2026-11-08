@@ -115,7 +115,14 @@ class TestTrimAndConvertFailures:
 
 class TestMergeCancel:
     def test_finished_task_is_rejected_with_400(self, monkeypatch):
-        monkeypatch.setattr(merge, "_merge_tasks", {"t1": {"status": "completed"}})
+        db = SimpleNamespace(
+            get_offline_task=lambda _id: {
+                "id": "t1",
+                "type": "media_merge",
+                "status": "completed",
+            }
+        )
+        monkeypatch.setattr(merge, "get_db", lambda: db)
         with pytest.raises(HTTPException) as exc:
             asyncio.run(merge.cancel_merge("t1"))
         assert exc.value.status_code == 400

@@ -19,6 +19,8 @@ export const TYPE_OPTIONS = [
   { value: "lesson_subtitle", label: "课节字幕生成" },
   { value: "lesson_convert", label: "课节语言转换" },
   { value: "file_translate", label: "字幕/歌词翻译" },
+  { value: "media_merge", label: "媒体文件合并" },
+  { value: "media_replace_audio", label: "替换音轨" },
   { value: "interpret", label: "逐句解读" },
   { value: "interpret_qa", label: "解读问答" },
 ];

@@ -182,6 +182,42 @@ def _handle_file_translate(state: dict, payload: dict) -> None:
             span.set_attribute("file.generated_file_count", len(result.get("files") or []))
 
 
+def _handle_media_merge(state: dict, payload: dict) -> None:
+    """把多个音视频文件合并成一个文件。"""
+    from api.router.merge_job import run_media_merge_job
+
+    with get_tracer(__name__).start_as_current_span("media.merge") as span:
+        span.set_attribute("media.input_count", len(payload.get("file_ids") or []))
+        try:
+            run_media_merge_job(state, payload)
+        except TaskCancelled:
+            raise
+        except Exception as exc:
+            record_exception(exc)
+            raise
+        finally:
+            result = state.get("result") or {}
+            span.set_attribute("media.output_file_id", result.get("output_file_id") or "")
+
+
+def _handle_media_replace_audio(state: dict, payload: dict) -> None:
+    """把视频文件的音轨替换成指定音频。"""
+    from api.router.merge_job import run_replace_audio_job
+
+    with get_tracer(__name__).start_as_current_span("media.replace_audio") as span:
+        span.set_attribute("media.video_file_id", payload.get("video_file_id") or "")
+        try:
+            run_replace_audio_job(state, payload)
+        except TaskCancelled:
+            raise
+        except Exception as exc:
+            record_exception(exc)
+            raise
+        finally:
+            result = state.get("result") or {}
+            span.set_attribute("media.output_file_id", result.get("new_file_id") or "")
+
+
 def _handle_interpret(state: dict, payload: dict) -> None:
     from api.interpretation import run_interpret_job
 
@@ -221,6 +257,8 @@ HANDLERS: Dict[str, Callable[[dict, dict], None]] = {
     "lesson_subtitle": _handle_lesson_subtitle,
     "lesson_convert": _handle_lesson_convert,
     "file_translate": _handle_file_translate,
+    "media_merge": _handle_media_merge,
+    "media_replace_audio": _handle_media_replace_audio,
     "interpret": _handle_interpret,
     "interpret_qa": _handle_interpret_qa,
 }

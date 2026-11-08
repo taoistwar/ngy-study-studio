@@ -3,6 +3,7 @@
  */
 
 import { api, handleApiError } from "./client";
+import { pollOfflineTask } from "./polling";
 
 // ==================== 媒体合并 API ====================
 
@@ -47,11 +48,18 @@ export interface MergeValidationResult {
   errors: string[];
 }
 
-export interface ReplaceAudioResult {
-  success: boolean;
-  message: string;
-  new_file_id: string;
-  original_filename: string;
+/** 替换音轨任务：进度字段 + handler 写入的新文件结果 */
+export interface ReplaceAudioTask {
+  status: string;
+  progress?: number;
+  message?: string;
+  done?: number;
+  error?: string | null;
+  result?: {
+    new_file_id?: string;
+    original_filename?: string;
+    message?: string;
+  } | null;
 }
 
 export interface SupportedFormats {
@@ -106,14 +114,26 @@ export const mergeApi = {
     }
   },
 
-  // 把视频文件的音轨替换为指定音频，生成新视频文件
-  replaceAudio: async (videoFileId: string, audioFileId: string): Promise<ReplaceAudioResult> => {
-    const response = await api.post(`/merge/replace-audio`, {
-      video_file_id: videoFileId,
-      audio_file_id: audioFileId,
-    });
-    return response.data;
+  // 替换音轨：分钟级 ffmpeg 交给离线任务，这里只拿任务号
+  replaceAudio: async (
+    videoFileId: string,
+    audioFileId: string
+  ): Promise<{ task_id: string; status: string }> => {
+    try {
+      const response = await api.post(`/merge/replace-audio`, {
+        video_file_id: videoFileId,
+        audio_file_id: audioFileId,
+      });
+      return response.data;
+    } catch (error) {
+      handleApiError(error);
+    }
   },
+  waitReplaceAudioTask: async (
+    taskId: string,
+    onProgress?: (task: ReplaceAudioTask) => void
+  ): Promise<ReplaceAudioTask> =>
+    pollOfflineTask(`/offline-tasks/${taskId}`, "替换音轨失败", onProgress),
 
   // 验证文件是否可以合并
   validateFiles: async (fileIds: string[]): Promise<MergeValidationResult> => {
