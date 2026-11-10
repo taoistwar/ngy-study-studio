@@ -127,21 +127,34 @@ def _save_output(wav_bytes: bytes, voice_id: str) -> Path:
 
 @mcp.tool()
 def list_voices() -> dict:
-    """列出所有可用的 TTS 音色（内置 / 克隆 / 设计）。
+    """列出所有可用的 TTS 音色（内置 / 克隆 / 设计），结构与 Web 端「音色管理」页一致。
 
-    返回音色列表，每项包含 id、name、type。默认合成音色为「薇薇安」（id: Vivian）。
+    返回音色列表，每项包含：id、name、type、ref_audio_file_id、ref_text、instruct、
+    created_at；克隆音色额外带 ref_audio_missing（参考音频已被删除时为 true，合成会失败）。
+    默认合成音色为「薇薇安」（id: Vivian）。
     调用 text_to_speech 时可用这里返回的 id 或 name 作为 voice 参数。
     """
     from api.db.file_manager import get_db
 
     db = get_db()
     voices = db.list_tts_voices()
-    return {
-        "voices": [
-            {"id": v.id, "name": v.name, "type": v.type} for v in voices
-        ],
-        "default_voice": DEFAULT_VOICE,
-    }
+    payload = []
+    for v in voices:
+        item = {
+            "id": v.id,
+            "name": v.name,
+            "type": v.type,
+            "ref_audio_file_id": v.ref_audio_file_id,
+            "ref_text": v.ref_text,
+            "instruct": getattr(v, "instruct", None),
+            "created_at": v.created_at,
+        }
+        # 克隆音色的参考音频被删时，合成会失败，提前在列表里标出（与 Web 端一致）
+        if v.type == "cloned":
+            ref = v.ref_audio_file_id
+            item["ref_audio_missing"] = not ref or db.get_file(ref) is None
+        payload.append(item)
+    return {"voices": payload, "default_voice": DEFAULT_VOICE}
 
 
 @mcp.tool()
