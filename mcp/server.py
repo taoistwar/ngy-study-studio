@@ -1,0 +1,236 @@
+"""Study Studio MCP server：把本地 TTS 能力以 MCP 工具暴露给 MCP 客户端。
+
+两个工具：
+- ``list_voices``：列出所有可用音色（内置/克隆/设计）。
+- ``text_to_speech``：把文本合成为语音音频，返回生成的音频文件。
+
+运行方式（stdio，本地 MCP 客户端如 Claude Desktop 直接拉起）：
+    uv run python mcp/server.py
+
+或显式指定传输：
+    uv run python mcp/server.py --transport stdio
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import sys
+import time
+import uuid
+from pathlib import Path
+from typing import Optional
+
+# 让 `import api.*` 能找到项目根（mcp/ 的上级目录）
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from mcp.server.fastmcp import FastMCP  # noqa: E402
+
+logger = logging.getLogger(__name__)
+
+# 生成音频的落盘目录（可用环境变量覆盖；data/ 已在 .gitignore）
+_DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "data" / "mcp" / "tts"
+
+# 默认音色：薇薇安（内置音色 id 为 Vivian）
+DEFAULT_VOICE = "薇薇安"
+
+# 语速合法范围，与 api/tts/model.py 保持一致
+SPEED_MIN = 0.5
+SPEED_MAX = 2.0
+
+
+mcp = FastMCP(
+    "study-studio-tts",
+    instructions=(
+        "Study Studio 本地语音合成服务。提供「列出音色」与「文本转语音」两个工具："
+        "先调用 list_voices 拿到可用音色，再用 text_to_speech 合成音频并取回文件。"
+    ),
+)
+
+
+def _get_output_dir() -> Path:
+    raw = (os.environ.get("MCP_TTS_OUTPUT_DIR") or "").strip()
+    out = Path(raw).expanduser() if raw else _DEFAULT_OUTPUT_DIR
+    out.mkdir(parents=True, exist_ok=True)
+    return out
+
+
+def _resolve_voice(name_or_id: str):
+    """按 id（精确）或名称（包含）解析音色；找不到返回 None。"""
+    from api.db.file_manager import get_db
+
+    target = (name_or_id or "").strip() or DEFAULT_VOICE
+    db = get_db()
+    voices = db.list_tts_voices()
+
+    lowered = target.lower()
+    for voice in voices:
+        if voice.id.lower() == lowered:
+            return voice
+    for voice in voices:
+        if lowered in voice.name.lower():
+            return voice
+    return None
+
+
+def _synthesize(text: str, voice, language: str, speed: float):
+    """按音色类型分派到对应的 TTS 生成函数，返回 (wav_bytes, sample_rate)。"""
+    from api.tts.model import (
+        generate_speech,
+        generate_speech_clone,
+        generate_speech_design,
+    )
+
+    if voice.type == "builtin":
+        return generate_speech(
+            text=text, speaker=voice.id, language=language, speed=speed
+        )
+    if voice.type == "designed":
+        instruct = getattr(voice, "instruct", None) or ""
+        return generate_speech_design(
+            text=text, language=language, instruct=instruct, speed=speed
+        )
+    # 克隆音色：需要参考音频文件存在
+    from api.db.file_manager import get_db
+
+    db = get_db()
+    ref_file = db.get_file(voice.ref_audio_file_id) if voice.ref_audio_file_id else None
+    if not ref_file:
+        raise RuntimeError("该克隆音色的参考音频文件不存在，无法合成")
+    ref_path = db.get_full_file_path(ref_file.file_path)
+    if not ref_path or not Path(ref_path).exists():
+        raise RuntimeError("该克隆音色的参考音频文件已丢失，无法合成")
+    return generate_speech_clone(
+        text=text,
+        language=language,
+        ref_audio_path=str(ref_path),
+        ref_text=voice.ref_text or "",
+        speed=speed,
+    )
+
+
+def _save_output(wav_bytes: bytes, voice_id: str) -> Path:
+    out_dir = _get_output_dir()
+    stamp = int(time.time() * 1000)
+    fname = f"tts_{voice_id}_{stamp}_{uuid.uuid4().hex[:6]}.wav"
+    path = out_dir / fname
+    path.write_bytes(wav_bytes)
+    return path
+
+
+@mcp.tool()
+def list_voices() -> dict:
+    """列出所有可用的 TTS 音色（内置 / 克隆 / 设计）。
+
+    返回音色列表，每项包含 id、name、type。默认合成音色为「薇薇安」（id: Vivian）。
+    调用 text_to_speech 时可用这里返回的 id 或 name 作为 voice 参数。
+    """
+    from api.db.file_manager import get_db
+
+    db = get_db()
+    voices = db.list_tts_voices()
+    return {
+        "voices": [
+            {"id": v.id, "name": v.name, "type": v.type} for v in voices
+        ],
+        "default_voice": DEFAULT_VOICE,
+    }
+
+
+@mcp.tool()
+def text_to_speech(
+    text: str,
+    voice: str = DEFAULT_VOICE,
+    language: str = "Chinese",
+    speed: float = 1.0,
+) -> dict:
+    """语音合成：把文本合成为语音音频，返回生成的音频文件。
+
+    Args:
+        text: 要合成的文本（必填）。超过约 100 字会自动分段合成后拼接。
+        voice: 音色名称或 id，默认「薇薇安」。可用 list_voices 查询全部音色。
+        language: 语言，默认 Chinese（内置中文音色用 Chinese；英文/日文/韩文音色对应 English/Japanese/Korean）。
+        speed: 语速倍率，0.5~2.0，1.0 为原始速度（变速保持音高）。
+
+    Returns:
+        成功: {"success": True, "file_path": ..., "voice": {...}, "language": ...,
+               "duration_seconds": ..., "sample_rate": ..., "file_size_bytes": ...}
+        失败: {"success": False, "error": "错误信息"}
+    """
+    try:
+        if not text or not text.strip():
+            return {"success": False, "error": "文本不能为空"}
+
+        if not SPEED_MIN <= speed <= SPEED_MAX:
+            return {
+                "success": False,
+                "error": f"语速需在 {SPEED_MIN}~{SPEED_MAX} 之间（1.0 为原始速度）",
+            }
+
+        resolved = _resolve_voice(voice)
+        if resolved is None:
+            from api.db.file_manager import get_db
+
+            available = [
+                {"id": v.id, "name": v.name, "type": v.type}
+                for v in get_db().list_tts_voices()
+            ]
+            return {
+                "success": False,
+                "error": f"未找到音色「{voice}」，请先用 list_voices 查看可用音色",
+                "available_voices": available,
+            }
+
+        logger.info(
+            "MCP 语音合成：voice=%s text=%d字 language=%s speed=%.2f",
+            resolved.id,
+            len(text),
+            language,
+            speed,
+        )
+        wav_bytes, sample_rate = _synthesize(
+            text.strip(), resolved, language, speed
+        )
+
+        path = _save_output(wav_bytes, resolved.id)
+
+        import soundfile as sf
+
+        duration = None
+        try:
+            duration = round(float(sf.info(str(path)).duration), 3)
+        except Exception:  # noqa: BLE001 - 时长只是辅助信息，失败不影响返回
+            duration = None
+
+        return {
+            "success": True,
+            "file_path": str(path),
+            "voice": {
+                "id": resolved.id,
+                "name": resolved.name,
+                "type": resolved.type,
+            },
+            "language": language,
+            "duration_seconds": round(duration, 3),
+            "sample_rate": int(sample_rate),
+            "file_size_bytes": path.stat().st_size,
+        }
+    except Exception as exc:  # noqa: BLE001 - 统一转成工具返回，不让 MCP 调用方看到异常栈
+        logger.exception("MCP 语音合成失败：%s", exc)
+        return {"success": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _entrypoint() -> None:
+    # 日志统一走 stderr + 文件，避免污染 stdio 的 JSON-RPC 流
+    from api.telemetry import setup_logging
+
+    setup_logging()
+
+    transport = os.environ.get("MCP_TRANSPORT", "stdio")
+    mcp.run(transport=transport)
+
+
+if __name__ == "__main__":
+    _entrypoint()

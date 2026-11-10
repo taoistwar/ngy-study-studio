@@ -30,6 +30,7 @@ dependencies = [
     "addict>=2.4.0",
     "simplejson>=4.2.0",
     "demucs>=4.0.1",
+    "mcp>=1.30.0",
 ]
 
 [tool.uv]
@@ -41,15 +42,15 @@ override-dependencies = [
 # tests/ 是 pytest 套件；test/ 仍是临时调试脚本，不进套件
 testpaths = ["tests"]
 
-[[tool.uv.index]]
-name = "pypi"
-url = "https://pypi.tuna.tsinghua.edu.cn/simple"
-default = true
-
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
 ]
+
+[[tool.uv.index]]
+name = "pypi"
+url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+default = true
 
 [[tool.uv.index]]
 name = "pytorch"
