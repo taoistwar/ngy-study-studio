@@ -9,11 +9,17 @@
 （``<MODELS_DIR>/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice`` 等）。MCP 进程在本进程内
 直接加载模型，不依赖后端在运行，但会与后端各自占一份显存（二者互斥）。
 
-运行方式（stdio，本地 MCP 客户端如 Claude Desktop 直接拉起）：
-    uv run python mcp/server.py
+运行方式：
+- stdio（默认，本地 MCP 客户端如 Claude Desktop 直接以子进程拉起）：
+      uv run python mcp/server.py
+      uv run python mcp/server.py --transport stdio
+- SSE（常驻 HTTP 服务，供远程/多客户端连接，默认 127.0.0.1:8000，挂载 /sse）：
+      uv run python mcp/server.py --transport sse
+      uv run python mcp/server.py --transport sse --host 0.0.0.0 --port 8000
+- streamable-http（默认挂载 /mcp）：
+      uv run python mcp/server.py --transport streamable-http
 
-或显式指定传输：
-    uv run python mcp/server.py --transport stdio
+传输方式也可用环境变量 MCP_TRANSPORT（及 MCP_HOST / MCP_PORT）控制。
 """
 
 from __future__ import annotations
@@ -241,13 +247,38 @@ def text_to_speech(
 
 
 def _entrypoint() -> None:
+    import argparse
+
     # 日志统一走 stderr + 文件，避免污染 stdio 的 JSON-RPC 流
     from api.telemetry import setup_logging
 
     setup_logging()
 
-    transport = os.environ.get("MCP_TRANSPORT", "stdio")
-    mcp.run(transport=transport)
+    parser = argparse.ArgumentParser(description="Study Studio TTS MCP server")
+    parser.add_argument(
+        "--transport",
+        default=os.environ.get("MCP_TRANSPORT", "stdio"),
+        choices=["stdio", "sse", "streamable-http"],
+        help="MCP 传输方式（默认 stdio）",
+    )
+    parser.add_argument(
+        "--host",
+        default=os.environ.get("MCP_HOST", "127.0.0.1"),
+        help="SSE / streamable-http 监听地址（默认 127.0.0.1）",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=int(os.environ.get("MCP_PORT", "8000")),
+        help="SSE / streamable-http 监听端口（默认 8000）",
+    )
+    args = parser.parse_args()
+
+    if args.transport in ("sse", "streamable-http"):
+        mcp.settings.host = args.host
+        mcp.settings.port = args.port
+
+    mcp.run(transport=args.transport)
 
 
 if __name__ == "__main__":
