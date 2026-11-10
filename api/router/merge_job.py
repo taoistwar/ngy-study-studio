@@ -168,9 +168,23 @@ def run_replace_audio_job(state: dict, payload: dict) -> None:
     ext = Path(video.original_filename).suffix.lower() or ".mp4"
     stem = Path(video.original_filename).stem or video.id
 
+    task_id = getattr(state, "_task_id", "")
+
+    def _cancel_requested() -> bool:
+        return bool(task_id) and db.is_offline_task_cancel_requested(task_id)
+
     with tempfile.TemporaryDirectory(prefix="replace_audio_") as temp_dir:
         temp_output = Path(temp_dir) / f"{video.id}{ext}"
-        error = replace_audio_track(str(video_path), str(audio_path), str(temp_output))
+        try:
+            # ffmpeg 最长跑 10 分钟，按取消请求随时杀掉子进程
+            error = replace_audio_track(
+                str(video_path),
+                str(audio_path),
+                str(temp_output),
+                should_cancel=_cancel_requested,
+            )
+        except CancelledError as exc:
+            raise TaskCancelled("任务已取消") from exc
         if error:
             raise RuntimeError(f"替换音频失败：{error}")
         _check_cancelled(state)

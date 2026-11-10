@@ -5,14 +5,19 @@ worker 把产物与进度写回 TaskState。全程用假的 ffmpeg 与临时目�
 """
 
 import asyncio
+import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
 
+import api.media_merger.replace_audio as replace_mod
 import api.router.merge as merge
 import api.router.merge_job as job
+from api.media_merger.exceptions import CancelledError
+from api.offline_task_manager import TaskCancelled
 
 
 class _FakeDB:
@@ -223,7 +228,7 @@ class TestMergeJobs:
         )
         monkeypatch.setattr(job, "get_db", lambda: db)
 
-        def fake_replace(_video, _audio, output):
+        def fake_replace(_video, _audio, output, should_cancel=None):
             Path(output).write_bytes(b"fake")
             return None
 
@@ -255,8 +260,57 @@ class TestMergeJobs:
             },
         )
         monkeypatch.setattr(job, "get_db", lambda: db)
-        monkeypatch.setattr(job, "replace_audio_track", lambda *a: "ffmpeg 挂了")
+        monkeypatch.setattr(job, "replace_audio_track", lambda *a, **k: "ffmpeg 挂了")
         with pytest.raises(RuntimeError, match="ffmpeg 挂了"):
             job.run_replace_audio_job(
                 _JobState(), {"video_file_id": "v1", "audio_file_id": "a1"}
             )
+
+    def test_replace_audio_job_maps_ffmpeg_cancel(self, monkeypatch, tmp_path):
+        db = _FakeDB(
+            tmp_path=tmp_path / "a.mp4",
+            files={
+                "v1": SimpleNamespace(
+                    id="v1",
+                    file_type="video",
+                    original_filename="a.mp4",
+                    file_path="a.mp4",
+                    folder_id=None,
+                ),
+                "a1": SimpleNamespace(
+                    id="a1",
+                    file_type="audio",
+                    original_filename="b.mp3",
+                    file_path="b.mp3",
+                    folder_id=None,
+                ),
+            },
+        )
+        monkeypatch.setattr(job, "get_db", lambda: db)
+
+        def fake_replace(*_args, **_kwargs):
+            raise CancelledError("替换音频已取消")
+
+        monkeypatch.setattr(job, "replace_audio_track", fake_replace)
+        with pytest.raises(TaskCancelled):
+            job.run_replace_audio_job(
+                _JobState(), {"video_file_id": "v1", "audio_file_id": "a1"}
+            )
+        assert db.added == []
+
+
+class TestFfmpegCancel:
+    def test_cancel_kills_running_ffmpeg(self):
+        cmd = [sys.executable, "-c", "import time; time.sleep(10)"]
+        started = time.monotonic()
+        with pytest.raises(CancelledError):
+            replace_mod._run_ffmpeg(cmd, "替换音频", should_cancel=lambda: True)
+        assert time.monotonic() - started < 5
+
+    def test_failure_returns_last_stderr_line(self):
+        cmd = [
+            sys.executable,
+            "-c",
+            "import sys; sys.stderr.write('boom\\n'); sys.exit(2)",
+        ]
+        assert replace_mod._run_ffmpeg(cmd, "替换音频") == "boom"

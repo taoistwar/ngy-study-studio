@@ -5,8 +5,12 @@ becomes the only audio track, and the result keeps the video's duration.
 """
 
 import subprocess
+import tempfile
+import time
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
+
+from .exceptions import CancelledError
 
 # 输出容器 -> 音频编码参数；视频流始终直接复制
 _AUDIO_CODEC_BY_EXT = {
@@ -28,16 +32,36 @@ _FASTSTART_EXTENSIONS = {".mp4", ".m4v", ".mov"}
 _TIMEOUT_SECONDS = 600
 
 
-def _run_ffmpeg(cmd: list, error_prefix: str) -> Optional[str]:
+def _run_ffmpeg(
+    cmd: list,
+    error_prefix: str,
+    should_cancel: Optional[Callable[[], bool]] = None,
+) -> Optional[str]:
+    """Run ffmpeg; 传了 should_cancel 时边跑边轮询，取消就立即杀掉子进程。"""
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=_TIMEOUT_SECONDS)
+        with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as stderr_file:
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=stderr_file)
+            deadline = time.monotonic() + _TIMEOUT_SECONDS
+            while proc.poll() is None:
+                if should_cancel and should_cancel():
+                    proc.kill()
+                    proc.wait()
+                    raise CancelledError(f"{error_prefix}已取消")
+                if time.monotonic() > deadline:
+                    proc.kill()
+                    proc.wait()
+                    return f"{error_prefix}超时"
+                time.sleep(0.2)
+            if proc.returncode != 0:
+                stderr_file.seek(0)
+                lines = [
+                    line
+                    for line in (stderr_file.read() or "").strip().splitlines()
+                    if line.strip()
+                ]
+                return lines[-1] if lines else "ffmpeg 执行失败"
     except FileNotFoundError:
         return "ffmpeg 未安装或不可用"
-    except subprocess.TimeoutExpired:
-        return f"{error_prefix}超时"
-    if result.returncode != 0:
-        lines = [line for line in (result.stderr or "").strip().splitlines() if line.strip()]
-        return lines[-1] if lines else "ffmpeg 执行失败"
     return None
 
 
@@ -136,13 +160,19 @@ def mix_audio_files(
     return _run_ffmpeg(cmd, "合成配音音轨")
 
 
-def replace_audio_track(video_path: str, audio_path: str, output_path: str) -> Optional[str]:
+def replace_audio_track(
+    video_path: str,
+    audio_path: str,
+    output_path: str,
+    should_cancel: Optional[Callable[[], bool]] = None,
+) -> Optional[str]:
     """替换视频文件里的音轨，写出一份新的视频文件。
 
     Args:
         video_path: 原视频路径（提供画面）。
         audio_path: 新音轨的音频路径。
         output_path: 输出路径，扩展名决定容器与音频编码。
+        should_cancel: 可选取消检查，返回 True 时终止 ffmpeg 并抛 CancelledError。
 
     Returns:
         None 表示成功；否则返回可展示给用户的错误信息。
@@ -181,20 +211,4 @@ def replace_audio_track(video_path: str, audio_path: str, output_path: str) -> O
     if ext in _FASTSTART_EXTENSIONS:
         cmd.extend(["-movflags", "+faststart"])
     cmd.append(str(output))
-
-    try:
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=_TIMEOUT_SECONDS,
-        )
-    except FileNotFoundError:
-        return "ffmpeg 未安装或不可用"
-    except subprocess.TimeoutExpired:
-        return "替换音频超时"
-
-    if result.returncode != 0:
-        lines = [line for line in (result.stderr or "").strip().splitlines() if line.strip()]
-        return lines[-1] if lines else "ffmpeg 执行失败"
-    return None
+    return _run_ffmpeg(cmd, "替换音频", should_cancel)
