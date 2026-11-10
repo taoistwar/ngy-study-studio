@@ -4,6 +4,11 @@
 - ``list_voices``：列出所有可用音色（内置/克隆/设计）。
 - ``text_to_speech``：把文本合成为语音音频，返回生成的音频文件。
 
+模型位置复用：合成走 ``api.tts.model``，其导入时即读取 ``api.config.MODELS_DIR``，
+因此与 Web 端 offline-tts 页面用的是同一份 ``.env``、同一模型目录
+（``<MODELS_DIR>/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice`` 等）。MCP 进程在本进程内
+直接加载模型，不依赖后端在运行，但会与后端各自占一份显存（二者互斥）。
+
 运行方式（stdio，本地 MCP 客户端如 Claude Desktop 直接拉起）：
     uv run python mcp/server.py
 
