@@ -1,5 +1,6 @@
 """离线合成记录：一条记录 + N 个片段任务（可按段重做、重新提交、拼接整段）。"""
 
+import asyncio
 import logging
 import re
 import threading
@@ -594,7 +595,8 @@ async def compose_synthesis_record(record_id: str):
         raise HTTPException(status_code=400, detail="还有片段未合成，无法生成整段音频")
 
     try:
-        _compose_record_once(record_id)
+        # 混音/拼接是 numpy 全量运算，长配音记录能跑几十秒，放线程里避免阻塞事件循环
+        await asyncio.to_thread(_compose_record_once, record_id)
     except HTTPException:
         raise
     except Exception as e:

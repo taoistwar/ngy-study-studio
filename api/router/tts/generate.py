@@ -1,5 +1,6 @@
 """单句合成接口：提交合成任务、文本分段、手工拼接、任务进度查询。"""
 
+import asyncio
 import logging
 import uuid
 from typing import List, Optional
@@ -211,7 +212,8 @@ async def tts_compose(req: TTSComposeRequest):
         paths.append(full_path)
 
     try:
-        wav_bytes, _ = concat_wav_files(paths)
+        # 拼接是 numpy 全量运算，长音频可能跑几秒，放线程里避免阻塞事件循环
+        wav_bytes, _ = await asyncio.to_thread(concat_wav_files, paths)
     except Exception as e:
         logger.exception(f"Compose failed: {e}")
         raise HTTPException(status_code=500, detail=f"拼接音频失败: {e}")
