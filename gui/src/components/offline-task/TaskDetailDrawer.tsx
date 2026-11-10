@@ -15,7 +15,7 @@ import {
 } from "antd";
 import { CopyOutlined } from "@ant-design/icons";
 import dayjs from "dayjs";
-import { offlineTaskApi, type OfflineTask } from "@/services/api";
+import { fileApi, offlineTaskApi, type OfflineTask } from "@/services/api";
 import {
   STATUS_META,
   TYPE_OPTIONS,
@@ -166,6 +166,13 @@ export default function TaskDetailDrawer({ task, open, onClose }: TaskDetailDraw
     : [];
   const resultEntries = Object.entries(view?.result ?? {}).filter(([key]) => key !== "errors");
   const hasResult = resultEntries.length > 0 || resultErrors.length > 0;
+  // 合成片段等任务的结果里带音频文件信息，有 id 就能通过 /media 接口播放
+  const resultFileType = view?.result?.file_type;
+  const resultFileId = view?.result?.id;
+  const audioResultUrl =
+    resultFileType === "audio" && typeof resultFileId === "string"
+      ? fileApi.getStreamUrl(resultFileId)
+      : null;
   const stateEntries = Object.entries(view?.state ?? {}).filter(([key]) => key !== "message_log");
 
   return (
@@ -367,6 +374,9 @@ export default function TaskDetailDrawer({ task, open, onClose }: TaskDetailDraw
                     </ul>
                   }
                 />
+              )}
+              {audioResultUrl && (
+                <audio controls src={audioResultUrl} preload="none" className="w-full mb-2" />
               )}
               {resultEntries.length > 0 && (
                 <Descriptions
