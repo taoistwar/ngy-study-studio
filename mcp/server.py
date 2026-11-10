@@ -1,8 +1,9 @@
 """Study Studio MCP server：把本地 TTS 能力以 MCP 工具暴露给 MCP 客户端。
 
-两个工具：
+三个工具：
 - ``list_voices``：列出所有可用音色（内置/克隆/设计）。
 - ``text_to_speech``：把文本合成为语音音频，返回生成的音频文件。
+- ``get_file``：根据文件路径（或文件管理里的文件 id）读取文件内容。
 
 模型位置复用：合成走 ``api.tts.model``，其导入时即读取 ``api.config.MODELS_DIR``，
 因此与 Web 端 offline-tts 页面用的是同一份 ``.env``、同一模型目录
@@ -24,11 +25,14 @@
 
 from __future__ import annotations
 
+import base64
 import logging
+import mimetypes
 import os
 import sys
 import time
 import uuid
+from mimetypes import guess_type
 from pathlib import Path
 from typing import Optional
 
@@ -51,12 +55,16 @@ DEFAULT_VOICE = "薇薇安"
 SPEED_MIN = 0.5
 SPEED_MAX = 2.0
 
+# 读取文件返回内容时的体积上限，避免大文件撑爆 MCP 响应
+MAX_FILE_SIZE = 50 * 1024 * 1024
+
 
 mcp = FastMCP(
     "study-studio-tts",
     instructions=(
-        "Study Studio 本地语音合成服务。提供「列出音色」与「文本转语音」两个工具："
-        "先调用 list_voices 拿到可用音色，再用 text_to_speech 合成音频并取回文件。"
+        "Study Studio 本地语音合成服务。提供「列出音色 / 文本转语音 / 获取文件」三个工具："
+        "先调用 list_voices 拿到可用音色，再用 text_to_speech 合成音频并拿到文件路径，"
+        "最后用 get_file 按路径取回文件内容。"
     ),
 )
 
@@ -243,6 +251,72 @@ def text_to_speech(
         }
     except Exception as exc:  # noqa: BLE001 - 统一转成工具返回，不让 MCP 调用方看到异常栈
         logger.exception("MCP 语音合成失败：%s", exc)
+        return {"success": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+@mcp.tool()
+def get_file(path: str) -> dict:
+    """根据文件路径（或文件管理里的文件 id）获取文件内容。
+
+    常用于取回 text_to_speech 生成的音频，或读取文件管理中的任意文件。
+    出于安全，仅允许读取项目根目录（PROJECT_ROOT）内的文件；传入文件 id 时会
+    走文件管理库按 id 取到真实路径。超过 50MB 的文件会被拒绝，避免撑爆响应。
+
+    Args:
+        path: 服务器本地绝对/相对路径，或文件管理库中的文件 id
+              （text_to_speech 返回的 file_path 可直接传入）。
+
+    Returns:
+        {"success": True, "name": ..., "size": ..., "mime_type": ..., "content_base64": ...}
+        或 {"success": False, "error": ...}
+    """
+    try:
+        resolved: Optional[Path] = None
+
+        # 1) 先当文件系统路径处理，限制在项目根目录内
+        candidate = Path(path)
+        if not candidate.is_absolute():
+            candidate = PROJECT_ROOT / candidate
+        candidate = candidate.resolve()
+        root = PROJECT_ROOT.resolve()
+        if candidate.is_file() and (root in candidate.parents or candidate == root):
+            resolved = candidate
+
+        # 2) 否则当文件管理库里的 id 处理
+        if resolved is None:
+            try:
+                from api.db.file_manager import get_db
+
+                db = get_db()
+                rec = db.get_file(path)
+                if rec is not None:
+                    full = db.get_full_file_path(rec.file_path)
+                    if full and Path(full).exists():
+                        resolved = Path(full)
+            except Exception:  # noqa: BLE001 - id 解析失败就当作路径无效
+                resolved = None
+
+        if resolved is None or not resolved.is_file():
+            return {"success": False, "error": f"文件不存在或不在允许目录内：{path}"}
+
+        size = resolved.stat().st_size
+        if size > MAX_FILE_SIZE:
+            return {
+                "success": False,
+                "error": f"文件过大（{size} 字节，超过 {MAX_FILE_SIZE} 字节上限）",
+            }
+
+        data = resolved.read_bytes()
+        mime, _ = guess_type(str(resolved))
+        return {
+            "success": True,
+            "name": resolved.name,
+            "size": len(data),
+            "mime_type": mime or "application/octet-stream",
+            "content_base64": base64.b64encode(data).decode("ascii"),
+        }
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("MCP 获取文件失败：%s", exc)
         return {"success": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
