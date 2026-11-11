@@ -5,6 +5,7 @@ FastAPI server providing REST API for React/Electron frontend.
 """
 
 import logging
+import os
 import traceback
 import warnings
 from contextlib import asynccontextmanager
@@ -318,7 +319,20 @@ if __name__ == "__main__":
         action="store_true",
         help="监听 .py 改动自动重载，仅用于开发调试",
     )
+    parser.add_argument(
+        "--client",
+        action="store_true",
+        help="客户端模式：模型加载后空闲一段时间自动卸载，释放显存与内存（启动不预热）",
+    )
     args = parser.parse_args()
+
+    # 客户端模式开关：写入环境变量（reload 子进程靠它继承），再显式设置给空闲回收模块
+    from api.gpu_idle import set_client_mode
+
+    os.environ["STUDY_CLIENT_MODE"] = "1" if args.client else "0"
+    set_client_mode(args.client)
+    if args.client:
+        logger.info("已开启客户端模式：模型空闲后将自动卸载，避免长期占用显存 / 内存")
 
     if args.reload:
         # watchfiles 会对 logs/、data/ 的写入也打 INFO（离线任务 worker 持续写库时刷屏），

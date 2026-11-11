@@ -9,9 +9,14 @@
 
 判断「没有任务」的口径：GPU 锁空闲、没有排队/执行中的识别与合成任务、没有进行中的流式会话。
 解读类任务跑在远端大模型上，不算本地 GPU 任务。
+
+启动参数 ``--client`` 用于「个人电脑 / 客户端」场景：开启后**强制**空闲卸载（覆盖全局配置里
+可能关闭的开关），并且启动不预热模型，保证不用模型时把显存 / 内存让出来。
+未带 ``--client`` 时按全局配置走（默认开启空闲卸载，但可被配置关闭）。
 """
 
 import logging
+import os
 import threading
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -35,6 +40,21 @@ _stop_event = threading.Event()
 _watcher_lock = threading.Lock()
 _watcher_thread: Optional[threading.Thread] = None
 _last_release_at: Optional[str] = None
+
+# 客户端模式（启动参数 --client）：强制空闲卸载 + 启动不预热。
+# 优先取程序显式设置的开关；未设置时回退到环境变量（reload 子进程靠它继承）。
+_client_mode = os.environ.get("STUDY_CLIENT_MODE") == "1"
+
+
+def set_client_mode(value: bool) -> None:
+    """设置客户端模式（由 main.py 解析 --client 后调用）。"""
+    global _client_mode
+    _client_mode = bool(value)
+
+
+def is_client_mode() -> bool:
+    """是否以客户端模式运行：开启时空闲卸载被强制启用。"""
+    return _client_mode
 
 
 # ==================== 模型现状 ====================
@@ -137,7 +157,10 @@ def _active_streaming_sessions() -> int:
 def tick() -> List[str]:
     """一次空闲检查；返回本次释放的模型（空列表表示还不到时候或不该释放）。"""
     settings = get_settings()
-    if not settings["gpu_idle_unload_enabled"]:
+    # 客户端模式（--client）强制开启空闲卸载，覆盖全局配置里可能关闭的开关，
+    # 让个人电脑在不用模型时把显存 / 内存让出来；非客户端模式仍按全局配置走。
+    enabled = _client_mode or settings["gpu_idle_unload_enabled"]
+    if not enabled:
         return []
     minutes = int(settings["gpu_idle_unload_minutes"])
     if minutes <= 0:
@@ -171,6 +194,7 @@ def gpu_status() -> Dict[str, Any]:
         "streaming_sessions": _active_streaming_sessions(),
         "last_release_at": _last_release_at,
         "check_interval_seconds": CHECK_INTERVAL_SEC,
+        "client_mode": _client_mode,
     }
 
 
@@ -178,7 +202,12 @@ def gpu_status() -> Dict[str, Any]:
 
 
 def _loop() -> None:
-    logger.info("GPU 空闲回收线程已启动（检查间隔 %.0f 秒）", CHECK_INTERVAL_SEC)
+    mode = "客户端模式（强制空闲卸载）" if _client_mode else "按全局配置"
+    logger.info(
+        "GPU 空闲回收线程已启动（%s，检查间隔 %.0f 秒）",
+        mode,
+        CHECK_INTERVAL_SEC,
+    )
     while not _stop_event.is_set():
         try:
             tick()
@@ -280,7 +309,13 @@ def warmup_on_startup() -> None:
 
     默认不预热；即使开启，没有排队任务也不加载 —— 没活干就不占显存。
     预热放在后台线程里做，避免模型加载拖慢服务启动。
+
+    客户端模式（--client）下不预热：模型本就按需加载、空闲后自动卸载，
+    启动预热只会加载完再等空闲卸载，白白浪费一次加载时间。
     """
+    if _client_mode:
+        logger.info("客户端模式：启动不预热模型，模型按需加载、空闲后自动卸载")
+        return
     settings = get_settings()
     if not settings["gpu_startup_load_models"]:
         logger.info("启动不加载模型（全局配置已关闭启动预热），有任务时按需加载")
