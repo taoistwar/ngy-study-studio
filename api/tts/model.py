@@ -112,17 +112,6 @@ TTS_CHUNK_MAX_CHARS = 100
 # 既不会截断正常语句，又能挡住复读式无限生成（实测有句子卡 20 分钟）。
 _TTS_MAX_NEW_TOKENS = 1024
 
-# 所有生成方式共用的采样与防复读参数：内置音色、音色设计过去没带上限，
-# 偶发复读时也会像音色克隆一样卡十几分钟，这里统一兜底。
-_DEFAULT_GENERATE: dict[str, Any] = {
-    "temperature": 0.35,
-    "subtalker_temperature": 0.35,
-    "top_p": 0.95,
-    "do_sample": True,
-    "repetition_penalty": 1.05,
-    "max_new_tokens": _TTS_MAX_NEW_TOKENS,
-}
-
 # 长文本分段合成（逐段独立生成）用的「确定性」解码参数。
 # 根因：每段都走一次独立的随机采样（do_sample=True），同一音色在每段的声学实现
 # 都是一次新的随机抽样，段与段之间音色/语气漂移，首尾拼接后差异明显可闻。
@@ -475,10 +464,6 @@ def generate_speech(
     return apply_speed_to_wav(wav_bytes, speed), int(sr)
 
 
-# 兼容旧引用：音色克隆与其它生成方式现在共用 _DEFAULT_GENERATE
-_DEFAULT_CLONE_GENERATE: dict[str, Any] = _DEFAULT_GENERATE
-
-
 def precompute_voice_clone_prompts(
     speaker_refs: dict[str, Tuple[str, str]],
     *,
@@ -529,7 +514,7 @@ def generate_speech_clone(
     Returns:
         Tuple of (wav_bytes, sample_rate).
     """
-    gen: dict[str, Any] = {**_DEFAULT_CLONE_GENERATE}
+    gen: dict[str, Any] = {**_TTS_DETERMINISTIC_GENERATE}
     if generate_overrides:
         gen.update(generate_overrides)
 
