@@ -123,11 +123,17 @@ _DEFAULT_GENERATE: dict[str, Any] = {
     "max_new_tokens": _TTS_MAX_NEW_TOKENS,
 }
 
-# 内置音色/音色设计的 generate 接口只保证透传这几个通用采样参数，
-# 不传 subtalker_temperature 等克隆专用参数，避免模型版本差异导致 TypeError。
-_TTS_SAFE_GENERATE: dict[str, Any] = {
-    key: _DEFAULT_GENERATE[key]
-    for key in ("temperature", "repetition_penalty", "max_new_tokens")
+# 长文本分段合成（逐段独立生成）用的「确定性」解码参数。
+# 根因：每段都走一次独立的随机采样（do_sample=True），同一音色在每段的声学实现
+# 都是一次新的随机抽样，段与段之间音色/语气漂移，首尾拼接后差异明显可闻。
+# 关掉随机采样（do_sample 与 subtalker_dosample 都设 False）后，给定相同的音色条件，
+# 声学实现稳定一致，跨段不再漂移；repetition_penalty 保留以防复读。
+# 只透传这几个通用参数，不传 subtalker_temperature 等克隆专用参数，避免模型版本差异导致 TypeError。
+_TTS_DETERMINISTIC_GENERATE: dict[str, Any] = {
+    "do_sample": False,
+    "subtalker_dosample": False,
+    "repetition_penalty": 1.05,
+    "max_new_tokens": _TTS_MAX_NEW_TOKENS,
 }
 
 # max_chars 是目标值而不是硬上限：句子完整性优先。为了让一句话（或一个从句）不被拦腰断到下一段，
@@ -454,7 +460,7 @@ def generate_speech(
                     language=language,
                     speaker=speaker,
                     instruct=instruct or "",
-                    **_TTS_SAFE_GENERATE,
+                    **_TTS_DETERMINISTIC_GENERATE,
                 )
                 # wavs is list of numpy arrays, sr is int
                 return wavs[0], sr
@@ -603,7 +609,7 @@ def generate_speech_design(
                     text=chunk,
                     language=language,
                     instruct=instruct or "",
-                    **_TTS_SAFE_GENERATE,
+                    **_TTS_DETERMINISTIC_GENERATE,
                 )
                 return wavs[0], sr
 
