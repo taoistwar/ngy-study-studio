@@ -107,6 +107,22 @@ class SchemaMixin:
         """)
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_tts_voice_preview_voice ON tts_voice_preview_files(voice_id)")
 
+        # 设计音色「候选试听」：同一 (音色, 预览文本) 可生成多版不同种子的候选，供挑选后锁定
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS tts_voice_auditions (
+                voice_id TEXT NOT NULL,
+                preview_text_id TEXT NOT NULL,
+                take_index INTEGER NOT NULL,
+                file_id TEXT NOT NULL,
+                seed INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (voice_id, preview_text_id, take_index),
+                FOREIGN KEY (voice_id) REFERENCES tts_voices(id) ON DELETE CASCADE,
+                FOREIGN KEY (preview_text_id) REFERENCES tts_preview_texts(id) ON DELETE CASCADE,
+                FOREIGN KEY (file_id) REFERENCES files(id) ON DELETE CASCADE
+            )
+        """)
+
         # LLM providers (OpenAI-compatible)；rpm 为提供方级限流（provider + base_url）
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS llm_providers (

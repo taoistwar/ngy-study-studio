@@ -341,3 +341,80 @@ class TtsVoicesMixin:
         rows = cursor.fetchall()
         conn.close()
         return [(row["voice_id"], row["preview_text_id"], row["file_id"]) for row in rows]
+
+    def set_audition(
+        self,
+        voice_id: str,
+        preview_text_id: str,
+        take_index: int,
+        file_id: str,
+        seed: int,
+    ) -> None:
+        """记录一次设计音色候选试听：同一 (voice_id, preview_text_id, take_index) 覆盖写。"""
+        now = datetime.now().isoformat()
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO tts_voice_auditions (voice_id, preview_text_id, take_index, file_id, seed, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(voice_id, preview_text_id, take_index) DO UPDATE SET
+                file_id=excluded.file_id, seed=excluded.seed, created_at=excluded.created_at
+            """,
+            (voice_id, preview_text_id, take_index, file_id, seed, now),
+        )
+        conn.commit()
+        conn.close()
+
+    def list_auditions(
+        self, voice_id: str, preview_text_id: str
+    ) -> List[Tuple[int, str, int]]:
+        """返回 (take_index, file_id, seed) 列表，按 take_index 升序。"""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT take_index, file_id, seed FROM tts_voice_auditions "
+            "WHERE voice_id=? AND preview_text_id=? ORDER BY take_index ASC",
+            (voice_id, preview_text_id),
+        )
+        rows = cursor.fetchall()
+        conn.close()
+        return [(row["take_index"], row["file_id"], row["seed"]) for row in rows]
+
+    def delete_auditions_by_voice(self, voice_id: str, keep_file_id: Optional[str] = None) -> int:
+        """删除该音色的所有候选试听记录；对应的音频文件一并删除（keep_file_id 指向的被锁定参考音频则保留）。"""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute("SELECT file_id FROM tts_voice_auditions WHERE voice_id=?", (voice_id,))
+        file_ids = [row["file_id"] for row in cursor.fetchall()]
+        cursor.execute("DELETE FROM tts_voice_auditions WHERE voice_id=?", (voice_id,))
+        conn.commit()
+        conn.close()
+        removed = 0
+        for fid in file_ids:
+            if fid == keep_file_id:
+                continue
+            try:
+                self.delete_file(fid, delete_children=False)
+                removed += 1
+            except Exception as exc:
+                logger.warning("清理 audition 文件失败 %s: %s", fid, exc)
+        return removed
+
+    def lock_design_voice_to_clone(self, voice_id: str, preview_file_id: str, ref_text: str):
+        """把设计音色锁定为克隆音色：用挑中的候选试听音频作为参考音频，后续合成走克隆路径，音色稳定锁定。"""
+        now = datetime.now().isoformat()
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute("SELECT type FROM tts_voices WHERE id=?", (voice_id,))
+        row = cursor.fetchone()
+        if not row or row["type"] != "designed":
+            conn.close()
+            raise ValueError("只有设计音色可以锁定为克隆")
+        cursor.execute(
+            "UPDATE tts_voices SET type='cloned', ref_audio_file_id=?, ref_text=?, instruct=NULL, created_at=? WHERE id=?",
+            (preview_file_id, ref_text or "", now, voice_id),
+        )
+        conn.commit()
+        conn.close()
+        return self.get_tts_voice(voice_id)

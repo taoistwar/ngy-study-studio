@@ -80,6 +80,19 @@ def _handle_tts_preview(state: dict, payload: dict) -> None:
     )
 
 
+def _handle_tts_audition(state: dict, payload: dict) -> None:
+    from api.router.tts.preview import _run_audition_job
+
+    _run_audition_job(
+        state,
+        payload.get("voice_id"),
+        payload.get("preview_text_id"),
+        payload.get("language") or "Chinese",
+        int(payload.get("n") or 3),
+        int(payload.get("base_seed") or 0),
+    )
+
+
 def _handle_lesson_subtitle(state: dict, payload: dict) -> None:
     """Generate .srt for each video of a lesson and attach it to the lesson."""
     from api.router.asr import RecognizeRequest, _run_offline_job
@@ -254,6 +267,7 @@ HANDLERS: Dict[str, Callable[[dict, dict], None]] = {
     "tts_generate": _handle_tts_generate,
     "tts_synthesis_segment": _handle_tts_synthesis_segment,
     "tts_preview": _handle_tts_preview,
+    "tts_audition": _handle_tts_audition,
     "lesson_subtitle": _handle_lesson_subtitle,
     "lesson_convert": _handle_lesson_convert,
     "file_translate": _handle_file_translate,

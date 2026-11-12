@@ -20,6 +20,7 @@ import {
   MoreOutlined,
   SoundOutlined,
   FileTextOutlined,
+  ExperimentOutlined,
 } from "@ant-design/icons";
 import type { ColumnsType } from "antd/es/table";
 import type { MenuProps } from "antd";
@@ -29,6 +30,7 @@ import {
   type TTSVoice,
   type TTSPreviewText,
   type TTSPreviewStatusItem,
+  type TTSAuditionItem,
 } from "@/services/api";
 import VoiceEditorModal, {
   type VoiceEditorMode,
@@ -72,6 +74,14 @@ export default function VoiceManagement() {
   const [selectedPreviewTextIds, setSelectedPreviewTextIds] = useState<string[]>([]);
   const [generateSpecifiedLoading, setGenerateSpecifiedLoading] = useState(false);
   const [generateOnePreviewLoading, setGenerateOnePreviewLoading] = useState<string | null>(null);
+
+  // 设计音色「候选试听 → 锁定」相关状态
+  const [auditionModalVisible, setAuditionModalVisible] = useState(false);
+  const [auditionVoice, setAuditionVoice] = useState<TTSVoice | null>(null);
+  const [auditions, setAuditions] = useState<TTSAuditionItem[]>([]);
+  const [auditionRunning, setAuditionRunning] = useState(false);
+  const [auditionBusy, setAuditionBusy] = useState(false);
+  const [auditionProgress, setAuditionProgress] = useState("");
 
   const loadPreviewTexts = () => {
     setPreviewTextsLoading(true);
@@ -216,6 +226,76 @@ export default function VoiceManagement() {
     }
   };
 
+  const loadAuditions = (voiceId: string, previewTextId?: string) => {
+    if (!voiceId) return;
+    ttsApi
+      .getAuditions(voiceId, previewTextId)
+      .then((res) => setAuditions(res.items))
+      .catch(() => setAuditions([]));
+  };
+
+  const handleOpenAudition = (record: TTSVoice) => {
+    setAuditionVoice(record);
+    setAuditions([]);
+    setAuditionProgress("");
+    setAuditionModalVisible(true);
+    if (selectedPreviewTextId) loadAuditions(record.id, selectedPreviewTextId);
+  };
+
+  const handleStartAudition = async () => {
+    if (!auditionVoice) return;
+    if (previewTexts.length === 0) {
+      setError("请先在音色预览页添加预览文本");
+      return;
+    }
+    setAuditionRunning(true);
+    setAuditionProgress("正在生成候选…");
+    setError("");
+    try {
+      const { task_id } = await ttsApi.auditionVoice(auditionVoice.id, {
+        preview_text_id: selectedPreviewTextId ?? undefined,
+        n: 3,
+      });
+      for (;;) {
+        await new Promise((r) => setTimeout(r, 1000));
+        const p = await ttsApi.getPreviewGenerateProgress(task_id);
+        setAuditionProgress(p.message || p.status);
+        if (p.status === "completed") {
+          if (selectedPreviewTextId) await loadAuditions(auditionVoice.id, selectedPreviewTextId);
+          break;
+        }
+        if (p.status === "failed" || p.status === "canceled") {
+          setError(p.error || "试听生成失败");
+          break;
+        }
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "试听生成失败");
+    } finally {
+      setAuditionRunning(false);
+    }
+  };
+
+  const handleLockAudition = async (item: TTSAuditionItem) => {
+    if (!auditionVoice) return;
+    setAuditionBusy(true);
+    try {
+      await ttsApi.lockVoice(auditionVoice.id, {
+        preview_file_id: item.file_id,
+        preview_text_id: selectedPreviewTextId ?? undefined,
+      });
+      setAuditionModalVisible(false);
+      setAuditionVoice(null);
+      setAuditions([]);
+      setError("");
+      await loadVoices();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "锁定失败");
+    } finally {
+      setAuditionBusy(false);
+    }
+  };
+
   const voiceTypeLabel: Record<string, string> = {
     builtin: "内置",
     designed: "设计",
@@ -302,6 +382,15 @@ export default function VoiceManagement() {
             onClick: () => handleOpenSelectPreviewModal(record),
           },
         ];
+        if (record.type === "designed") {
+          moreItems.push({
+            key: "audition",
+            icon: <ExperimentOutlined />,
+            label: "试听多种候选",
+            disabled: previewTexts.length === 0,
+            onClick: () => handleOpenAudition(record),
+          });
+        }
         return (
           <span className="flex items-center gap-1">
             <Button
@@ -480,6 +569,54 @@ export default function VoiceManagement() {
                 ))}
               </div>
             </div>
+          )}
+        </div>
+      </Modal>
+
+      {/* 设计音色：生成多种候选并锁定为稳定克隆音色 */}
+      <Modal
+        title={`试听多种候选 - ${auditionVoice?.name ?? ""}`}
+        open={auditionModalVisible}
+        onCancel={() => {
+          setAuditionModalVisible(false);
+          setAuditionVoice(null);
+          setAuditions([]);
+          setAuditionProgress("");
+        }}
+        footer={null}
+        width={660}
+      >
+        <div className="py-2">
+          <p className="text-gray-500 text-sm mb-2">
+            基于当前预览文本生成 3 版不同候选，挑一版「锁定」为稳定音色（转为克隆，后续合成不再漂移）。
+          </p>
+          <Button type="primary" loading={auditionRunning} onClick={handleStartAudition}>
+            {auditions.length > 0 ? "重新生成 3 版候选" : "生成 3 版候选"}
+          </Button>
+          {auditionRunning && auditionProgress && (
+            <span className="ml-2 text-gray-500 text-sm">{auditionProgress}</span>
+          )}
+          <div className="mt-4 space-y-3">
+            {auditions.map((item) => (
+              <div
+                key={item.take_index}
+                className="flex items-center gap-2 border border-gray-200 rounded p-2"
+              >
+                <span className="text-sm w-14 shrink-0">第 {item.take_index + 1} 版</span>
+                <audio controls src={fileApi.getStreamUrl(item.file_id)} className="flex-1 max-h-8" />
+                <Button
+                  type="primary"
+                  size="small"
+                  loading={auditionBusy}
+                  onClick={() => handleLockAudition(item)}
+                >
+                  锁定
+                </Button>
+              </div>
+            ))}
+          </div>
+          {auditions.length === 0 && !auditionRunning && (
+            <p className="text-gray-400 text-sm mt-3">尚未生成候选，点击上方按钮生成。</p>
           )}
         </div>
       </Modal>

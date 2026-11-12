@@ -15,6 +15,7 @@ from api.languages import to_tts_name
 from api.offline_task_manager import TaskCancelled, enqueue_task
 
 from .common import _generate_one_segment, _resolve_speed
+from api.tts.model import generate_speech_design_variant
 
 router = APIRouter(prefix="/api/tts", tags=["tts"])
 logger = logging.getLogger(__name__)
@@ -153,6 +154,70 @@ async def preview_generate(req: PreviewGenerateRequest):
     return {"task_id": task["id"], "status": "pending", "total": total}
 
 
+class AuditionRequest(BaseModel):
+    preview_text_id: Optional[str] = None  # 不传则用第一条预览文本
+    language: Optional[str] = "zh"
+    n: Optional[int] = 3  # 候选数量 1~10
+    base_seed: Optional[int] = 0
+
+
+@router.post("/voices/{voice_id}/audition")
+async def voice_audition(voice_id: str, req: AuditionRequest):
+    """
+    设计音色「候选试听」：针对选定预览文本，用不同随机种子生成 n 版不同实现供挑选。
+    任务在后台跑（每版要数分钟），前端拿 task_id 轮询 /preview/generate/progress/{task_id}。
+    """
+    db = get_db()
+    voice = db.get_tts_voice(voice_id)
+    if not voice:
+        raise HTTPException(status_code=404, detail="音色不存在")
+    if voice.type != "designed":
+        raise HTTPException(status_code=400, detail="只有设计音色可以试听多种候选")
+    n = req.n or 3
+    if not (1 <= n <= 10):
+        raise HTTPException(status_code=400, detail="候选数量需在 1~10 之间")
+    preview_texts = db.list_preview_texts()
+    if not preview_texts:
+        raise HTTPException(status_code=400, detail="没有预览文本，请先在音色预览页添加")
+    pt = db.get_preview_text(req.preview_text_id) if req.preview_text_id else preview_texts[0]
+    if not pt:
+        raise HTTPException(status_code=404, detail="预览文本不存在")
+    language = to_tts_name(req.language or "zh")
+    task = enqueue_task(
+        "tts_audition",
+        f"设计音色候选试听（{n} 版）",
+        payload={
+            "voice_id": voice_id,
+            "preview_text_id": pt.id,
+            "language": language,
+            "n": n,
+            "base_seed": req.base_seed or 0,
+        },
+    )
+    return {"task_id": task["id"], "status": "pending", "total": n}
+
+
+@router.get("/voices/{voice_id}/auditions")
+async def list_voice_auditions(voice_id: str, preview_text_id: Optional[str] = None):
+    """返回设计音色的候选试听列表（不传 preview_text_id 则返回全部预览文本的候选）。"""
+    db = get_db()
+    if not db.get_tts_voice(voice_id):
+        raise HTTPException(status_code=404, detail="音色不存在")
+    items = []
+    if preview_text_id:
+        for take_index, file_id, seed in db.list_auditions(voice_id, preview_text_id):
+            items.append(
+                {"preview_text_id": preview_text_id, "take_index": take_index, "file_id": file_id, "seed": seed}
+            )
+    else:
+        for pt in db.list_preview_texts():
+            for take_index, file_id, seed in db.list_auditions(voice_id, pt.id):
+                items.append(
+                    {"preview_text_id": pt.id, "take_index": take_index, "file_id": file_id, "seed": seed}
+                )
+    return {"items": items}
+
+
 def _run_preview_job(
     state: dict,
     mode: str,
@@ -238,6 +303,81 @@ def _run_preview_job(
     state["progress"] = 100.0
     state["status"] = "completed"
     state["message"] = f"生成完成：新增 {state['generated']} 条，跳过 {state['skipped']} 条"
+
+
+def _run_audition_job(
+    state: dict,
+    voice_id: str,
+    preview_text_id: str,
+    language: str = "Chinese",
+    n: int = 3,
+    base_seed: int = 0,
+) -> None:
+    """逐版生成设计音色候选试听音频并记录；单版失败只记错误，不中断整个任务。"""
+    state["status"] = "processing"
+    if "generated" not in state:
+        state["generated"] = 0
+    if "errors" not in state:
+        state["errors"] = []
+    db = get_db()
+    voice = db.get_tts_voice(voice_id)
+    pt = db.get_preview_text(preview_text_id)
+    if not voice or not pt:
+        state["status"] = "failed"
+        state["error"] = "音色或预览文本不存在"
+        return
+    instruct = getattr(voice, "instruct", None) or ""
+    total = n
+    done = 0
+    try:
+        for i in range(n):
+            if hasattr(state, "check_cancelled"):
+                state.check_cancelled()
+            state["message"] = f"正在试听第 {i + 1}/{n} 版…"
+            try:
+                wav_bytes, _ = generate_speech_design_variant(
+                    text=pt.text,
+                    language=language,
+                    instruct=instruct,
+                    seed=base_seed + i,
+                )
+                unique_name = f"audition_{uuid.uuid4().hex[:12]}.wav"
+                with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+                    f.write(wav_bytes)
+                    temp_path = f.name
+                try:
+                    new_file = db.add_file(
+                        source_path=temp_path,
+                        original_filename=unique_name,
+                        file_type="audio",
+                        file_category="tts_audition",
+                        folder_id=None,
+                        metadata={
+                            "voice_id": voice_id,
+                            "preview_text_id": preview_text_id,
+                            "tts_seed": base_seed + i,
+                            "tts_language": language,
+                        },
+                    )
+                    db.set_audition(voice_id, preview_text_id, i, new_file.id, base_seed + i)
+                    state["generated"] += 1
+                finally:
+                    Path(temp_path).unlink(missing_ok=True)
+            except Exception as e:
+                logger.exception(f"Audition take failed voice={voice_id} take={i}: {e}")
+                state["errors"].append({"take": i, "error": str(e)})
+            done += 1
+            state["progress"] = round(done / total * 100, 1) if total else 100.0
+    except TaskCancelled:
+        raise
+    except Exception as e:
+        logger.exception(f"Audition task failed: {e}")
+        state["status"] = "failed"
+        state["error"] = str(e)
+        return
+    state["progress"] = 100.0
+    state["status"] = "completed"
+    state["message"] = f"试听生成完成：新增 {state['generated']} 版"
 
 
 @router.get("/preview/generate/progress/{task_id}")

@@ -40,6 +40,20 @@ export interface TTSPreviewStatusItem {
   language?: string | null;
 }
 
+export interface TTSAuditionItem {
+  preview_text_id: string;
+  take_index: number;
+  file_id: string;
+  seed: number;
+}
+
+export interface TTSAuditionParams {
+  preview_text_id?: string;
+  language?: string;
+  n?: number;
+  base_seed?: number;
+}
+
 export interface TTSPreviewGenerateParams {
   mode: "all" | "voice" | "one" | "texts";
   voice_id?: string;
@@ -257,6 +271,43 @@ export const ttsApi = {
   },
   getPreviewStatus: async (): Promise<{ items: TTSPreviewStatusItem[] }> => {
     const response = await api.get("/tts/preview/status");
+    return response.data;
+  },
+
+  // 设计音色「候选试听」：提交后台任务生成多版不同种子的候选，轮询进度复用预览任务接口
+  auditionVoice: async (
+    voiceId: string,
+    params: TTSAuditionParams
+  ): Promise<{ task_id: string; status: string; total: number }> => {
+    const response = await api.post(`/tts/voices/${voiceId}/audition`, {
+      preview_text_id: params.preview_text_id ?? undefined,
+      language: params.language ?? "zh",
+      n: params.n ?? 3,
+      base_seed: params.base_seed ?? 0,
+    });
+    return response.data;
+  },
+
+  // 查询某设计音色的候选试听列表（不传 preview_text_id 返回全部预览文本的候选）
+  getAuditions: async (
+    voiceId: string,
+    previewTextId?: string
+  ): Promise<{ items: TTSAuditionItem[] }> => {
+    const response = await api.get(`/tts/voices/${voiceId}/auditions`, {
+      params: previewTextId ? { preview_text_id: previewTextId } : {},
+    });
+    return response.data;
+  },
+
+  // 把设计音色锁定为克隆：用挑中的候选试听音频作为参考音频，后续合成走克隆路径，音色长期稳定
+  lockVoice: async (
+    voiceId: string,
+    params: { preview_file_id: string; preview_text_id?: string }
+  ): Promise<TTSVoice> => {
+    const response = await api.post(`/tts/voices/${voiceId}/lock`, {
+      preview_file_id: params.preview_file_id,
+      preview_text_id: params.preview_text_id ?? undefined,
+    });
     return response.data;
   },
   startPreviewGenerate,

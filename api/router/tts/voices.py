@@ -31,6 +31,11 @@ class TTSUpdateVoiceRequest(BaseModel):
     instruct: Optional[str] = None
 
 
+class TTSLockVoiceRequest(BaseModel):
+    preview_file_id: str  # 挑中的候选试听音频（将作为克隆参考音频）
+    preview_text_id: Optional[str] = None
+
+
 def _voice_payload(voice, db=None) -> dict:
     """Serialize a voice record for the HTTP layer.
 
@@ -169,6 +174,29 @@ async def update_voice(voice_id: str, req: TTSUpdateVoiceRequest):
     return _voice_payload(db.get_tts_voice(voice_id))
 
 
+@router.post("/voices/{voice_id}/lock")
+async def lock_voice(voice_id: str, req: TTSLockVoiceRequest):
+    """把设计音色锁定为克隆音色：用挑中的候选试听音频作为参考音频，后续合成走克隆路径，音色长期稳定。"""
+    db = get_db()
+    voice = db.get_tts_voice(voice_id)
+    if not voice:
+        raise HTTPException(status_code=404, detail="音色不存在")
+    if voice.type != "designed":
+        raise HTTPException(status_code=400, detail="只有设计音色可以锁定为克隆")
+    ref_file = db.get_file(req.preview_file_id)
+    if not ref_file:
+        raise HTTPException(status_code=404, detail="预览音频不存在")
+    ref_text = ""
+    if req.preview_text_id:
+        pt = db.get_preview_text(req.preview_text_id)
+        ref_text = pt.text if pt else ""
+    try:
+        updated = db.lock_design_voice_to_clone(voice_id, req.preview_file_id, ref_text)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return _voice_payload(updated, db)
+
+
 def _voice_usage_reasons(db, voice_id: str) -> list:
     """列出该音色所有仍在使用的地方，避免删掉后让排队任务/合成记录悬空。"""
     reasons = []
@@ -213,6 +241,9 @@ async def delete_voice(voice_id: str):
             detail="该音色仍被使用（" + "、".join(reasons) + "），请先处理后再删除",
         )
 
+    # 先清理候选试听音频（锁定的参考音频由 keep_file_id 保留，避免删除后克隆悬空）；
+    # 行级 FK 会随音色删除级联，但音频文件需显式删，否则变成孤儿。
+    db.delete_auditions_by_voice(voice_id, keep_file_id=voice.ref_audio_file_id)
     preview_file_ids = {f for _text_id, f in db.list_preview_files_by_voice(voice_id)}
     if not db.delete_tts_voice(voice_id):
         raise HTTPException(status_code=400, detail="删除失败")

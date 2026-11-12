@@ -125,6 +125,18 @@ _TTS_DETERMINISTIC_GENERATE: dict[str, Any] = {
     "max_new_tokens": _TTS_MAX_NEW_TOKENS,
 }
 
+# 设计音色「试听候选」用的采样参数：同一种子可复现，不同种子给出不同音色实现，便于挑选。
+# 注意模型库不接收 seed 参数，随机性由调用方用 torch.manual_seed 控制全局 RNG。
+_TTS_VARIANT_GENERATE: dict[str, Any] = {
+    "do_sample": True,
+    "temperature": 0.8,
+    "top_p": 0.95,
+    "subtalker_dosample": True,
+    "subtalker_temperature": 0.8,
+    "repetition_penalty": 1.05,
+    "max_new_tokens": _TTS_MAX_NEW_TOKENS,
+}
+
 # max_chars 是目标值而不是硬上限：句子完整性优先。为了让一句话（或一个从句）不被拦腰断到下一段，
 # 允许超到 SOFT_RATIO；过短的尾巴（一个词、半句话）宁可并回上一段，也不单独成段。
 _TTS_CHUNK_SOFT_RATIO = 1.25
@@ -595,6 +607,54 @@ def generate_speech_design(
                     language=language,
                     instruct=instruct or "",
                     **_TTS_DETERMINISTIC_GENERATE,
+                )
+                return wavs[0], sr
+
+            audio, sr = _synthesize_by_chunks(text, _synthesize_one, on_progress)
+            wav_bytes = _write_wav_bytes(audio, sr)
+            span.set_attribute(
+                "tts.audio.duration_s",
+                round(len(audio) / sr, 3) if sr else 0.0,
+            )
+    # 变速在锁外做（ffmpeg 子进程，不需要占用 GPU）
+    return apply_speed_to_wav(wav_bytes, speed), int(sr)
+
+
+def generate_speech_design_variant(
+    text: str,
+    language: str,
+    instruct: str,
+    seed: int,
+    speed: float = 1.0,
+    on_progress: Optional[Callable[[int, int], None]] = None,
+) -> Tuple[bytes, int]:
+    """
+    设计音色的一次「候选试听」（采样）：同一 seed 可复现，不同 seed 给出不同音色实现，便于挑选。
+
+    模型库的 generate 不接收 seed，所以随机性由调用方用 ``torch.manual_seed`` 控制全局 RNG。
+    每个分片都用同一个 seed 起点，保证整段在该 seed 下确定性可复现。
+    """
+    import torch
+
+    with gpu_guard("tts.synthesize", model="voice_design"):
+        model = get_tts_design_model()
+        with get_tracer(__name__).start_as_current_span(
+            "tts.synthesize",
+            attributes={
+                "tts.model": "voice_design",
+                "tts.language": language,
+                "tts.chars": len(text),
+                "tts.seed": seed,
+            },
+        ) as span:
+            def _synthesize_one(chunk: str) -> Tuple[Any, int]:
+                # 同一 seed 起点：整段在这个 seed 下可复现，不同 seed 才是不同候选
+                torch.manual_seed(seed)
+                wavs, sr = model.generate_voice_design(
+                    text=chunk,
+                    language=language,
+                    instruct=instruct or "",
+                    **_TTS_VARIANT_GENERATE,
                 )
                 return wavs[0], sr
 
