@@ -331,6 +331,38 @@ class OfflineTasksMixin:
             "total": int(canceled or 0) + int(requested or 0),
         }
 
+    def delete_offline_tasks(
+        self,
+        task_ids: Optional[List[str]] = None,
+        statuses: Optional[List[str]] = None,
+        task_type: Optional[str] = None,
+        search: Optional[str] = None,
+    ) -> dict:
+        """Batch delete finished tasks; queued/running rows are always kept.
+
+        Returns the deleted ids so the caller can clean up their derived data
+        (逐句工程、配音片段缓存).
+        """
+        if task_ids is not None and not task_ids:
+            return {"deleted": 0, "ids": []}
+        conditions, params = self._offline_task_conditions(statuses, task_type, search)
+        if task_ids is not None:
+            placeholders = ", ".join("?" for _ in task_ids)
+            conditions.append(f"id IN ({placeholders})")
+            params.extend(task_ids)
+        conditions.append("status IN ('completed', 'failed', 'canceled')")
+        where = " AND ".join(conditions)
+
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(f"SELECT id FROM offline_tasks WHERE {where}", params)
+        ids = [row["id"] for row in cursor.fetchall()]
+        if ids:
+            cursor.execute(f"DELETE FROM offline_tasks WHERE {where}", params)
+        conn.commit()
+        conn.close()
+        return {"deleted": len(ids), "ids": ids}
+
     def retry_offline_task(self, task_id: str) -> Optional[dict]:
         """Requeue a failed/canceled task (or a task whose worker died)."""
         task = self.get_offline_task(task_id)

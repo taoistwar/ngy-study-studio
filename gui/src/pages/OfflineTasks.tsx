@@ -202,18 +202,53 @@ export default function OfflineTasks() {
     }
   };
 
-  const handleBatchCancelSelected = () =>
-    runBatchCancel({ ids: selectedRowKeys.map((key) => String(key)) });
+  // 批量删除只对已结束的任务生效，排队中/执行中的会被后端跳过
+  const runBatchDelete = async (params: {
+    ids?: string[];
+    status?: string | string[];
+    type?: string;
+    search?: string;
+    all?: boolean;
+  }) => {
+    setBatchRunning(true);
+    try {
+      const result = await offlineTaskApi.deleteBatch(params);
+      if (result.deleted) {
+        message.success(`已删除 ${result.deleted} 条任务记录`);
+      } else {
+        message.info("没有可删除的任务：只有已完成、失败或已取消的任务能删除");
+      }
+      setSelectedRowKeys([]);
+      await Promise.all([refreshTasks(true), refreshWorker()]);
+    } catch (error) {
+      message.error((error as Error).message);
+    } finally {
+      setBatchRunning(false);
+    }
+  };
 
   const hasFilter = Boolean(statusFilters.length || typeFilter || search);
+  const batchFilterParams = () => ({
+    status: statusFilters.length ? statusFilters : undefined,
+    type: typeFilter,
+    search: search || undefined,
+    all: !hasFilter,
+  });
+  const selectedIds = selectedRowKeys.map((key) => String(key));
 
-  const handleBatchCancelFiltered = () =>
-    runBatchCancel({
-      status: statusFilters.length ? statusFilters : undefined,
-      type: typeFilter,
-      search: search || undefined,
-      all: !hasFilter,
-    });
+  const handleBatchCancelSelected = () => runBatchCancel({ ids: selectedIds });
+  const handleBatchCancelFiltered = () => runBatchCancel(batchFilterParams());
+  const handleBatchDeleteSelected = () => runBatchDelete({ ids: selectedIds });
+  const handleBatchDeleteFiltered = () => runBatchDelete(batchFilterParams());
+
+  // 勾选框状态决定两个批量按钮是否出现：排队中能取消，已结束能删除
+  const selectedTasks = tasks.filter((task) => selectedRowKeys.includes(task.id));
+  const selectedCancelable = selectedTasks.filter(
+    (task) => task.status === "pending" || task.status === "processing"
+  ).length;
+  const selectedDeletable = selectedTasks.filter(
+    (task) => task.status === "completed" || task.status === "failed" || task.status === "canceled"
+  ).length;
 
   const columns: ColumnsType<OfflineTask> = [
     {
@@ -464,15 +499,26 @@ export default function OfflineTasks() {
             options={TYPE_OPTIONS}
           />
           <span className="text-gray-500 text-sm self-center">共 {total} 条</span>
-          <div className="ml-auto flex items-center gap-2">
-            {selectedRowKeys.length > 0 && (
+          <div className="ml-auto flex flex-wrap items-center gap-2">
+            {selectedCancelable > 0 && (
               <Popconfirm
-                title={`取消选中的 ${selectedRowKeys.length} 个任务？`}
+                title={`取消选中的 ${selectedCancelable} 个任务？`}
                 description="排队中的立即取消，执行中的会在当前步骤结束后停止。"
                 onConfirm={handleBatchCancelSelected}
               >
                 <Button danger icon={<StopOutlined />} loading={batchRunning}>
-                  批量取消（{selectedRowKeys.length}）
+                  批量取消（{selectedCancelable}）
+                </Button>
+              </Popconfirm>
+            )}
+            {selectedDeletable > 0 && (
+              <Popconfirm
+                title={`删除选中的 ${selectedDeletable} 条任务记录？`}
+                description="删除后不可恢复，逐句工程与配音片段缓存会一并清理。"
+                onConfirm={handleBatchDeleteSelected}
+              >
+                <Button danger icon={<DeleteOutlined />} loading={batchRunning}>
+                  批量删除（{selectedDeletable}）
                 </Button>
               </Popconfirm>
             )}
@@ -485,6 +531,17 @@ export default function OfflineTasks() {
                 {hasFilter ? "取消筛选结果" : "取消全部任务"}
               </Button>
             </Popconfirm>
+            <Popconfirm
+              title={
+                hasFilter ? "删除当前筛选下已结束的任务记录？" : "删除全部已完成/失败/已取消的任务？"
+              }
+              description="删除后不可恢复；排队中与执行中的任务不受影响。"
+              onConfirm={handleBatchDeleteFiltered}
+            >
+              <Button danger type="link" disabled={batchRunning} className="!px-0">
+                {hasFilter ? "删除筛选结果" : "清理已结束任务"}
+              </Button>
+            </Popconfirm>
           </div>
         </div>
 
@@ -493,10 +550,6 @@ export default function OfflineTasks() {
           rowSelection={{
             selectedRowKeys,
             onChange: (keys) => setSelectedRowKeys(keys),
-            // 只有排队中/执行中的任务能取消，其余行不给勾
-            getCheckboxProps: (record) => ({
-              disabled: record.status !== "pending" && record.status !== "processing",
-            }),
           }}
           columns={columns}
           dataSource={tasks}
@@ -512,6 +565,8 @@ export default function OfflineTasks() {
             onChange: (nextPage, nextPageSize) => {
               setPage(nextPage);
               setPageSize(nextPageSize);
+              // 勾选只在本页内生效，翻页后清空，避免按钮数字和列表对不上
+              setSelectedRowKeys([]);
             },
             showTotal: (value) => `共 ${value} 条`,
           }}

@@ -147,6 +147,23 @@ export const offlineTaskApi = {
     });
     return response.data;
   },
+  /** 批量删除：只有已完成/失败/已取消的任务会被删除，返回实际删除条数 */
+  deleteBatch: async (params: {
+    ids?: string[];
+    status?: string | string[];
+    type?: string;
+    search?: string;
+    /** 无筛选条件时显式确认「全部已结束任务」 */
+    all?: boolean;
+  }): Promise<{ deleted: number }> => {
+    const { status, ...rest } = params;
+    const statusParam = Array.isArray(status) ? (status.length ? status.join(",") : undefined) : status;
+    const response = await api.post("/offline-tasks/delete-batch", {
+      ...rest,
+      status: statusParam,
+    });
+    return response.data;
+  },
   retry: async (taskId: string): Promise<OfflineTask> => {
     const response = await api.post(`/offline-tasks/${taskId}/retry`);
     return response.data;

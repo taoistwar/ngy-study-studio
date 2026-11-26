@@ -54,14 +54,14 @@ class UpdateTaskRequest(BaseModel):
     priority: Optional[int] = None
 
 
-class BatchCancelRequest(BaseModel):
-    """批量取消：指定任务 id，或按列表筛选条件取消当前筛选下可取消的任务。"""
+class BatchTaskRequest(BaseModel):
+    """批量操作（取消/删除）：指定任务 id，或按列表筛选条件作用于当前筛选结果。"""
 
     ids: Optional[List[str]] = None
     status: Optional[str] = None
     type: Optional[str] = None
     search: Optional[str] = None
-    # 前端在没有任何筛选条件时显式传 true，避免空请求体误解成「取消全部」
+    # 前端在没有任何筛选条件时显式传 true，避免空请求体误解成「操作全部」
     all: bool = False
 
 
@@ -74,6 +74,20 @@ def _parse_statuses(raw: Optional[str]) -> Optional[List[str]]:
     if invalid:
         raise HTTPException(status_code=400, detail=f"无效的任务状态：{'、'.join(invalid)}")
     return statuses or None
+
+
+def _batch_statuses(req: BatchTaskRequest) -> Optional[List[str]]:
+    """Validate a batch request; returns its parsed statuses."""
+    statuses = _parse_statuses(req.status)
+    if (
+        not req.ids
+        and not statuses
+        and not req.type
+        and not (req.search or "").strip()
+        and not req.all
+    ):
+        raise HTTPException(status_code=400, detail="请选择任务或指定筛选条件")
+    return statuses
 
 
 def _summary(task: dict) -> dict:
@@ -176,25 +190,31 @@ async def offline_task_worker_status():
 
 
 @router.post("/cancel-batch")
-async def cancel_offline_tasks(req: BatchCancelRequest):
+async def cancel_offline_tasks(req: BatchTaskRequest):
     """批量取消：排队中的直接置为已取消，执行中的提交取消请求。"""
-    statuses = _parse_statuses(req.status)
-    if (
-        not req.ids
-        and not statuses
-        and not req.type
-        and not (req.search or "").strip()
-        and not req.all
-    ):
-        raise HTTPException(status_code=400, detail="请选择任务或指定筛选条件")
     result = get_db().cancel_offline_tasks(
         task_ids=req.ids,
-        statuses=statuses,
+        statuses=_batch_statuses(req),
         task_type=req.type,
         search=req.search,
     )
     if result["requested"]:
         wake_worker()
+    return result
+
+
+@router.post("/delete-batch")
+async def delete_offline_tasks(req: BatchTaskRequest):
+    """批量删除已结束的任务记录；排队中/执行中的任务不会被删掉。"""
+    result = get_db().delete_offline_tasks(
+        task_ids=req.ids,
+        statuses=_batch_statuses(req),
+        task_type=req.type,
+        search=req.search,
+    )
+    # 任务没了，逐句工程和配音片段缓存也没必要留着
+    for task_id in result.pop("ids", []):
+        purge_convert_project(task_id)
     return result
 
 
