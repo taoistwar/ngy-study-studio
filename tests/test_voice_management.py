@@ -50,6 +50,9 @@ class _FakeDB:
     def list_all_preview_status(self):
         return [("other-voice", "text1", "file2")]
 
+    def delete_auditions_by_voice(self, _voice_id, keep_file_id=None):
+        return 0
+
     def delete_tts_voice(self, _voice_id):
         return True
 
