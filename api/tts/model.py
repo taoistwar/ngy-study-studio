@@ -116,11 +116,27 @@ _TTS_MAX_NEW_TOKENS = 1024
 # 根因：每段都走一次独立的随机采样（do_sample=True），同一音色在每段的声学实现
 # 都是一次新的随机抽样，段与段之间音色/语气漂移，首尾拼接后差异明显可闻。
 # 关掉随机采样（do_sample 与 subtalker_dosample 都设 False）后，给定相同的音色条件，
-# 声学实现稳定一致，跨段不再漂移；repetition_penalty 保留以防复读。
+# 声学实现稳定一致，跨段不再漂移。
+# 注意 repetition_penalty 必须给足（实测 1.05 会退化）：贪心解码偶尔掉进「静音环」——
+# 一句话还没说完就不再出声，只反复吐静音码直到 max_new_tokens，产出一段 81.84 秒、
+# 后 78 秒全静音的音频（2026-11-26 记录 a573fef90811 里 25 段有 14 段如此）。
+# 提到 1.3 后这些句子都能正常收尾，且仍是确定性解码，不影响跨段音色一致性。
 # 只透传这几个通用参数，不传 subtalker_temperature 等克隆专用参数，避免模型版本差异导致 TypeError。
 _TTS_DETERMINISTIC_GENERATE: dict[str, Any] = {
     "do_sample": False,
     "subtalker_dosample": False,
+    "repetition_penalty": 1.3,
+    "max_new_tokens": _TTS_MAX_NEW_TOKENS,
+}
+
+# 兜底：万一确定性解码仍然退化，用采样解码重试这一段（采样不会卡在静音环里，
+# 代价是这一段的音色实现与相邻段略有差异，但总比整句没声音、文件长 80 秒好）。
+_TTS_FALLBACK_GENERATE: dict[str, Any] = {
+    "do_sample": True,
+    "temperature": 0.9,
+    "top_p": 1.0,
+    "subtalker_dosample": True,
+    "subtalker_temperature": 0.9,
     "repetition_penalty": 1.05,
     "max_new_tokens": _TTS_MAX_NEW_TOKENS,
 }
@@ -261,16 +277,103 @@ def _write_wav_bytes(audio: np.ndarray, sr: int) -> bytes:
     return buf.getvalue()
 
 
+# ==================== 退化音频（静音环）检测与兜底 ====================
+# 正常一句话的收尾静音不到 0.3 秒；退化时尾部静音长达几十秒（见 _TTS_DETERMINISTIC_GENERATE 注释）。
+_SILENCE_FRAME_SEC = 0.05
+_VOICED_RMS_THRESHOLD = 1e-3
+_DEGENERATE_TAIL_SEC = 3.0
+_KEEP_TAIL_SEC = 0.3
+
+
+def _voiced_end_sec(audio: Any, sr: int) -> float:
+    """返回最后一个有声帧的结束时间（秒）；整段静音返回 0.0。
+
+    用 50ms 帧 RMS 判断有声/静音，退化音频的尾巴是数字静音（RMS ~1e-4），
+    与正常语音差两个数量级以上，阈值很好分。
+    """
+    if sr <= 0:
+        return 0.0
+    samples = np.asarray(audio, dtype=np.float32).reshape(-1)
+    frame = max(int(sr * _SILENCE_FRAME_SEC), 1)
+    usable = len(samples) - len(samples) % frame
+    if usable <= 0:
+        return 0.0
+    rms = np.sqrt(np.mean(samples[:usable].reshape(-1, frame) ** 2, axis=1))
+    voiced = np.flatnonzero(rms > _VOICED_RMS_THRESHOLD)
+    if voiced.size == 0:
+        return 0.0
+    return (int(voiced[-1]) + 1) * frame / float(sr)
+
+
+def _trim_tail_silence(
+    audio: Any, sr: int, keep_sec: float = _KEEP_TAIL_SEC
+) -> Tuple[Any, bool]:
+    """裁掉尾部超长静音（模型退化时一直吐静音帧），返回 (音频, 是否裁剪过)。
+
+    只有「收尾静音超过 _DEGENERATE_TAIL_SEC」才动手，正常语句的短暂停顿原样保留。
+    """
+    if sr <= 0:
+        return audio, False
+    total_sec = len(np.asarray(audio).reshape(-1)) / float(sr)
+    voiced_end = _voiced_end_sec(audio, sr)
+    if voiced_end <= 0.0 or total_sec - voiced_end <= _DEGENERATE_TAIL_SEC:
+        return audio, False
+    keep = max(int(round((voiced_end + keep_sec) * sr)), 1)
+    return np.asarray(audio, dtype=np.float32).reshape(-1)[:keep], True
+
+
+def _ensure_audible(audio: Any, sr: int, position: int, chunk: str) -> None:
+    """整段静音说明这句根本没合成出来：直接报错，不要把无声文件当成功交付。"""
+    if _voiced_end_sec(audio, sr) > 0.0:
+        return
+    raise RuntimeError(f"第 {position} 段语音合成为空（整段静音）：{chunk[:30]}")
+
+
+def _synthesize_chunk_guarded(
+    chunk: str,
+    position: int,
+    total: int,
+    synthesize_one: Callable[[str], Tuple[Any, int]],
+    synthesize_retry: Optional[Callable[[str], Tuple[Any, int]]] = None,
+) -> Tuple[Any, int]:
+    """合成一段并挡住「静音环」退化：先裁尾部超长静音，再尽量用采样解码重试一次。"""
+    audio, sr = synthesize_one(chunk)
+    audio, trimmed = _trim_tail_silence(audio, sr)
+    _ensure_audible(audio, sr, position, chunk)
+    if not trimmed:
+        return audio, sr
+
+    if synthesize_retry is None:
+        logger.warning(
+            "第 %d/%d 段合成退化（%.1fs 后是超长静音），已裁掉尾部静音：%r",
+            position, total, _voiced_end_sec(audio, sr), chunk[:30],
+        )
+        return audio, sr
+
+    logger.warning(
+        "第 %d/%d 段合成退化（%.1fs 后是超长静音），改用采样解码重试：%r",
+        position, total, _voiced_end_sec(audio, sr), chunk[:30],
+    )
+    retry_audio, retry_sr = synthesize_retry(chunk)
+    retry_audio, retry_trimmed = _trim_tail_silence(retry_audio, retry_sr)
+    if retry_trimmed:
+        logger.warning("第 %d/%d 段重试后仍然退化，保留裁剪结果", position, total)
+    _ensure_audible(retry_audio, retry_sr, position, chunk)
+    return retry_audio, retry_sr
+
+
 def _synthesize_by_chunks(
     text: str,
     synthesize_one: Callable[[str], Tuple[Any, int]],
     on_progress: Optional[Callable[[int, int], None]] = None,
+    synthesize_retry: Optional[Callable[[str], Tuple[Any, int]]] = None,
 ) -> Tuple[np.ndarray, int]:
     """
     按段合成再拼接：`synthesize_one` 每次只收到不超过 TTS_CHUNK_MAX_CHARS 字的文本。
 
     逐段串行调用（不批量），避免多段同时进 CUDA —— 1.7B 模型显存已接近占满。
     on_progress(done, total) 用于把段进度透出给任务轮询。
+    synthesize_retry 是退化段的兜底合成（一般是同一段改用采样解码），不传则只裁静音。
     """
     chunks = split_text_for_tts(text)
     if not chunks:
@@ -279,7 +382,9 @@ def _synthesize_by_chunks(
     audios: List[np.ndarray] = []
     sr = 0
     for idx, chunk in enumerate(chunks, start=1):
-        audio, sr = synthesize_one(chunk)
+        audio, sr = _synthesize_chunk_guarded(
+            chunk, idx, len(chunks), synthesize_one, synthesize_retry
+        )
         audios.append(audio)
         if on_progress is not None:
             on_progress(idx, len(chunks))
@@ -455,18 +560,23 @@ def generate_speech(
                 "tts.chars": len(text),
             },
         ) as span:
-            def _synthesize_one(chunk: str) -> Tuple[Any, int]:
+            def _synthesize_one(chunk: str, *, sampling: bool = False) -> Tuple[Any, int]:
                 wavs, sr = model.generate_custom_voice(
                     text=chunk,
                     language=language,
                     speaker=speaker,
                     instruct=instruct or "",
-                    **_TTS_DETERMINISTIC_GENERATE,
+                    **(_TTS_FALLBACK_GENERATE if sampling else _TTS_DETERMINISTIC_GENERATE),
                 )
                 # wavs is list of numpy arrays, sr is int
                 return wavs[0], sr
 
-            audio, sr = _synthesize_by_chunks(text, _synthesize_one, on_progress)
+            audio, sr = _synthesize_by_chunks(
+                text,
+                _synthesize_one,
+                on_progress,
+                synthesize_retry=lambda chunk: _synthesize_one(chunk, sampling=True),
+            )
             wav_bytes = _write_wav_bytes(audio, sr)
             span.set_attribute(
                 "tts.audio.duration_s",
@@ -541,14 +651,16 @@ def generate_speech_clone(
                 "tts.x_vector_only": x_vector_only_mode,
             },
         ) as span:
-            def _synthesize_one(chunk: str) -> Tuple[Any, int]:
-                # 同一段 voice clone 提示在所有分段间复用，保证音色一致
+            def _synthesize_one(chunk: str, *, sampling: bool = False) -> Tuple[Any, int]:
+                # 同一段 voice clone 提示在所有分段间复用，保证音色一致；
+                # 退化段重试时换成采样解码（generate_overrides 优先于确定性参数）。
+                params = {**gen, **(_TTS_FALLBACK_GENERATE if sampling else {})}
                 if voice_clone_prompt is not None:
                     wavs, sr = model.generate_voice_clone(
                         text=chunk,
                         language=language,
                         voice_clone_prompt=voice_clone_prompt,
-                        **gen,
+                        **params,
                     )
                 else:
                     wavs, sr = model.generate_voice_clone(
@@ -557,11 +669,16 @@ def generate_speech_clone(
                         ref_audio=ref_audio_path,
                         ref_text=ref_text or "",
                         x_vector_only_mode=x_vector_only_mode,
-                        **gen,
+                        **params,
                     )
                 return wavs[0], sr
 
-            audio, sr = _synthesize_by_chunks(text, _synthesize_one, on_progress)
+            audio, sr = _synthesize_by_chunks(
+                text,
+                _synthesize_one,
+                on_progress,
+                synthesize_retry=lambda chunk: _synthesize_one(chunk, sampling=True),
+            )
             wav_bytes = _write_wav_bytes(audio, sr)
             span.set_attribute(
                 "tts.audio.duration_s",
@@ -601,16 +718,21 @@ def generate_speech_design(
                 "tts.chars": len(text),
             },
         ) as span:
-            def _synthesize_one(chunk: str) -> Tuple[Any, int]:
+            def _synthesize_one(chunk: str, *, sampling: bool = False) -> Tuple[Any, int]:
                 wavs, sr = model.generate_voice_design(
                     text=chunk,
                     language=language,
                     instruct=instruct or "",
-                    **_TTS_DETERMINISTIC_GENERATE,
+                    **(_TTS_FALLBACK_GENERATE if sampling else _TTS_DETERMINISTIC_GENERATE),
                 )
                 return wavs[0], sr
 
-            audio, sr = _synthesize_by_chunks(text, _synthesize_one, on_progress)
+            audio, sr = _synthesize_by_chunks(
+                text,
+                _synthesize_one,
+                on_progress,
+                synthesize_retry=lambda chunk: _synthesize_one(chunk, sampling=True),
+            )
             wav_bytes = _write_wav_bytes(audio, sr)
             span.set_attribute(
                 "tts.audio.duration_s",
@@ -647,9 +769,10 @@ def generate_speech_design_variant(
                 "tts.seed": seed,
             },
         ) as span:
-            def _synthesize_one(chunk: str) -> Tuple[Any, int]:
-                # 同一 seed 起点：整段在这个 seed 下可复现，不同 seed 才是不同候选
-                torch.manual_seed(seed)
+            def _synthesize_one(chunk: str, *, sampling: bool = False) -> Tuple[Any, int]:
+                # 同一 seed 起点：整段在这个 seed 下可复现，不同 seed 才是不同候选；
+                # 退化重试换个 seed，避免又抽回同一条静音轨迹。
+                torch.manual_seed(seed + 1 if sampling else seed)
                 wavs, sr = model.generate_voice_design(
                     text=chunk,
                     language=language,
@@ -658,7 +781,12 @@ def generate_speech_design_variant(
                 )
                 return wavs[0], sr
 
-            audio, sr = _synthesize_by_chunks(text, _synthesize_one, on_progress)
+            audio, sr = _synthesize_by_chunks(
+                text,
+                _synthesize_one,
+                on_progress,
+                synthesize_retry=lambda chunk: _synthesize_one(chunk, sampling=True),
+            )
             wav_bytes = _write_wav_bytes(audio, sr)
             span.set_attribute(
                 "tts.audio.duration_s",
