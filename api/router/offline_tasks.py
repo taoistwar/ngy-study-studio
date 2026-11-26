@@ -54,6 +54,17 @@ class UpdateTaskRequest(BaseModel):
     priority: Optional[int] = None
 
 
+class BatchCancelRequest(BaseModel):
+    """批量取消：指定任务 id，或按列表筛选条件取消当前筛选下可取消的任务。"""
+
+    ids: Optional[List[str]] = None
+    status: Optional[str] = None
+    type: Optional[str] = None
+    search: Optional[str] = None
+    # 前端在没有任何筛选条件时显式传 true，避免空请求体误解成「取消全部」
+    all: bool = False
+
+
 def _parse_statuses(raw: Optional[str]) -> Optional[List[str]]:
     """Parse comma separated statuses; invalid values raise 400."""
     if not raw or not raw.strip():
@@ -162,6 +173,29 @@ async def offline_task_worker_status():
         task = get_db().get_offline_task(worker["running_task_id"])
         running = _summary(task) if task else None
     return {**worker, "running_task": running}
+
+
+@router.post("/cancel-batch")
+async def cancel_offline_tasks(req: BatchCancelRequest):
+    """批量取消：排队中的直接置为已取消，执行中的提交取消请求。"""
+    statuses = _parse_statuses(req.status)
+    if (
+        not req.ids
+        and not statuses
+        and not req.type
+        and not (req.search or "").strip()
+        and not req.all
+    ):
+        raise HTTPException(status_code=400, detail="请选择任务或指定筛选条件")
+    result = get_db().cancel_offline_tasks(
+        task_ids=req.ids,
+        statuses=statuses,
+        task_type=req.type,
+        search=req.search,
+    )
+    if result["requested"]:
+        wake_worker()
+    return result
 
 
 @router.get("/{task_id}")

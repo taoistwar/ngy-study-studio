@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type Key } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   Button,
@@ -15,7 +15,13 @@ import {
   Typography,
   message,
 } from "antd";
-import { DeleteOutlined, ProfileOutlined, ReloadOutlined, UndoOutlined } from "@ant-design/icons";
+import {
+  DeleteOutlined,
+  ProfileOutlined,
+  ReloadOutlined,
+  StopOutlined,
+  UndoOutlined,
+} from "@ant-design/icons";
 import type { ColumnsType } from "antd/es/table";
 import dayjs from "dayjs";
 import {
@@ -49,6 +55,8 @@ export default function OfflineTasks() {
   const [worker, setWorker] = useState<OfflineTaskWorkerStatus | null>(null);
   const [actionKey, setActionKey] = useState<string | null>(null);
   const [detailTask, setDetailTask] = useState<OfflineTask | null>(null);
+  const [selectedRowKeys, setSelectedRowKeys] = useState<Key[]>([]);
+  const [batchRunning, setBatchRunning] = useState(false);
 
   const refreshTasks = useCallback(
     async (silent: boolean = false) => {
@@ -165,6 +173,47 @@ export default function OfflineTasks() {
       setActionKey(null);
     }
   };
+
+  // 批量取消的统一入口：勾选的任务传 ids，未勾选时按当前筛选条件交给后端
+  const runBatchCancel = async (params: {
+    ids?: string[];
+    status?: string | string[];
+    type?: string;
+    search?: string;
+    all?: boolean;
+  }) => {
+    setBatchRunning(true);
+    try {
+      const result = await offlineTaskApi.cancelBatch(params);
+      const parts: string[] = [];
+      if (result.canceled) parts.push(`已取消 ${result.canceled} 个排队任务`);
+      if (result.requested) parts.push(`${result.requested} 个执行中任务已提交取消请求`);
+      if (parts.length) {
+        message.success(parts.join("，"));
+      } else {
+        message.info("没有可取消的任务");
+      }
+      setSelectedRowKeys([]);
+      await Promise.all([refreshTasks(true), refreshWorker()]);
+    } catch (error) {
+      message.error((error as Error).message);
+    } finally {
+      setBatchRunning(false);
+    }
+  };
+
+  const handleBatchCancelSelected = () =>
+    runBatchCancel({ ids: selectedRowKeys.map((key) => String(key)) });
+
+  const hasFilter = Boolean(statusFilters.length || typeFilter || search);
+
+  const handleBatchCancelFiltered = () =>
+    runBatchCancel({
+      status: statusFilters.length ? statusFilters : undefined,
+      type: typeFilter,
+      search: search || undefined,
+      all: !hasFilter,
+    });
 
   const columns: ColumnsType<OfflineTask> = [
     {
@@ -381,6 +430,7 @@ export default function OfflineTasks() {
             style={{ width: 260 }}
             onSearch={(value) => {
               setSearch(value.trim());
+              setSelectedRowKeys([]);
               setPage(1);
             }}
           />
@@ -393,6 +443,7 @@ export default function OfflineTasks() {
             value={statusFilters}
             onChange={(value: string[]) => {
               setStatusFilters(value);
+              setSelectedRowKeys([]);
               setPage(1);
             }}
             options={Object.entries(STATUS_META).map(([value, meta]) => ({
@@ -407,15 +458,46 @@ export default function OfflineTasks() {
             value={typeFilter}
             onChange={(value) => {
               setTypeFilter(value);
+              setSelectedRowKeys([]);
               setPage(1);
             }}
             options={TYPE_OPTIONS}
           />
           <span className="text-gray-500 text-sm self-center">共 {total} 条</span>
+          <div className="ml-auto flex items-center gap-2">
+            {selectedRowKeys.length > 0 && (
+              <Popconfirm
+                title={`取消选中的 ${selectedRowKeys.length} 个任务？`}
+                description="排队中的立即取消，执行中的会在当前步骤结束后停止。"
+                onConfirm={handleBatchCancelSelected}
+              >
+                <Button danger icon={<StopOutlined />} loading={batchRunning}>
+                  批量取消（{selectedRowKeys.length}）
+                </Button>
+              </Popconfirm>
+            )}
+            <Popconfirm
+              title={hasFilter ? "取消当前筛选下的全部任务？" : "取消全部排队中和执行中的任务？"}
+              description="排队中的立即取消，执行中的会在当前步骤结束后停止。"
+              onConfirm={handleBatchCancelFiltered}
+            >
+              <Button danger type="link" disabled={batchRunning} className="!px-0">
+                {hasFilter ? "取消筛选结果" : "取消全部任务"}
+              </Button>
+            </Popconfirm>
+          </div>
         </div>
 
         <Table<OfflineTask>
           rowKey="id"
+          rowSelection={{
+            selectedRowKeys,
+            onChange: (keys) => setSelectedRowKeys(keys),
+            // 只有排队中/执行中的任务能取消，其余行不给勾
+            getCheckboxProps: (record) => ({
+              disabled: record.status !== "pending" && record.status !== "processing",
+            }),
+          }}
           columns={columns}
           dataSource={tasks}
           loading={loading}

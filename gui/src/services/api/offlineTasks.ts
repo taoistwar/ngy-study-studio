@@ -69,6 +69,14 @@ export interface OfflineTaskSettingsResponse {
   worker: OfflineTaskWorkerStatus;
 }
 
+export interface OfflineTaskBatchCancelResult {
+  /** 排队中直接取消的任务数 */
+  canceled: number;
+  /** 执行中、已提交取消请求的任务数 */
+  requested: number;
+  total: number;
+}
+
 export const offlineTaskApi = {
   list: async (params?: {
     /** 单个状态或状态数组，数组会拼成逗号分隔的 status 参数 */
@@ -120,6 +128,23 @@ export const offlineTaskApi = {
   },
   cancel: async (taskId: string): Promise<OfflineTask> => {
     const response = await api.post(`/offline-tasks/${taskId}/cancel`);
+    return response.data;
+  },
+  /** 批量取消：传 ids 取消勾选的任务；或按筛选条件取消当前筛选下全部可取消任务 */
+  cancelBatch: async (params: {
+    ids?: string[];
+    status?: string | string[];
+    type?: string;
+    search?: string;
+    /** 无筛选条件时显式确认「全部任务」 */
+    all?: boolean;
+  }): Promise<OfflineTaskBatchCancelResult> => {
+    const { status, ...rest } = params;
+    const statusParam = Array.isArray(status) ? (status.length ? status.join(",") : undefined) : status;
+    const response = await api.post("/offline-tasks/cancel-batch", {
+      ...rest,
+      status: statusParam,
+    });
     return response.data;
   },
   retry: async (taskId: string): Promise<OfflineTask> => {

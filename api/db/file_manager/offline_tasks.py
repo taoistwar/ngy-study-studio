@@ -90,11 +90,12 @@ class OfflineTasksMixin:
         return self._offline_task_row_to_dict(row) if row else None
 
     @staticmethod
-    def _offline_task_where(
+    def _offline_task_conditions(
         statuses: Optional[List[str]] = None,
         task_type: Optional[str] = None,
         search: Optional[str] = None,
-    ) -> Tuple[str, list]:
+    ) -> Tuple[List[str], list]:
+        """Build the WHERE conditions shared by list / count / batch operations."""
         conditions: List[str] = []
         params: list = []
         if statuses:
@@ -108,6 +109,16 @@ class OfflineTasksMixin:
             keyword = f"%{search.strip()}%"
             conditions.append("(title LIKE ? OR message LIKE ? OR id LIKE ?)")
             params.extend([keyword, keyword, keyword])
+        return conditions, params
+
+    @classmethod
+    def _offline_task_where(
+        cls,
+        statuses: Optional[List[str]] = None,
+        task_type: Optional[str] = None,
+        search: Optional[str] = None,
+    ) -> Tuple[str, list]:
+        conditions, params = cls._offline_task_conditions(statuses, task_type, search)
         where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
         return where, params
 
@@ -270,6 +281,55 @@ class OfflineTasksMixin:
         conn.commit()
         conn.close()
         return self.get_offline_task(task_id)
+
+    def cancel_offline_tasks(
+        self,
+        task_ids: Optional[List[str]] = None,
+        statuses: Optional[List[str]] = None,
+        task_type: Optional[str] = None,
+        search: Optional[str] = None,
+    ) -> dict:
+        """Batch cancel: pending tasks turn canceled, running ones get a cancel request.
+
+        `task_ids` narrows the batch to explicit rows; the filter arguments reuse the
+        list page conditions so the UI can cancel everything matching the current
+        filters without shipping thousands of ids from the browser.
+        """
+        if task_ids is not None and not task_ids:
+            return {"canceled": 0, "requested": 0, "total": 0}
+        conditions, params = self._offline_task_conditions(statuses, task_type, search)
+        if task_ids is not None:
+            placeholders = ", ".join("?" for _ in task_ids)
+            conditions.append(f"id IN ({placeholders})")
+            params.extend(task_ids)
+
+        now = datetime.now(timezone.utc).isoformat()
+        pending_where = " AND ".join([*conditions, "status = 'pending'"])
+        processing_where = " AND ".join([*conditions, "status = 'processing'"])
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            f"""UPDATE offline_tasks
+                SET status = 'canceled', message = '已取消', updated_at = ?, finished_at = ?
+                WHERE {pending_where}""",
+            [now, now, *params],
+        )
+        canceled = cursor.rowcount
+        cursor.execute(
+            f"""UPDATE offline_tasks
+                SET cancel_requested = 1, message = '取消请求已提交，等待当前步骤结束…',
+                    updated_at = ?
+                WHERE {processing_where}""",
+            [now, *params],
+        )
+        requested = cursor.rowcount
+        conn.commit()
+        conn.close()
+        return {
+            "canceled": int(canceled or 0),
+            "requested": int(requested or 0),
+            "total": int(canceled or 0) + int(requested or 0),
+        }
 
     def retry_offline_task(self, task_id: str) -> Optional[dict]:
         """Requeue a failed/canceled task (or a task whose worker died)."""
